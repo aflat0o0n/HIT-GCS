@@ -1,0 +1,229 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Config>
+  <_BAUD>115200</_BAUD>
+  <AA_CheckEnableAltitudeAngel>False</AA_CheckEnableAltitudeAngel>
+  <APMFirmware>ArduPlane</APMFirmware>
+  <AUTO_BAUD>115200</AUTO_BAUD>
+  <AutoConnect>[
+  {
+    "Label": "Mavlink default port",
+    "Enabled": true,
+    "Port": 14550,
+    "Protocol": "Udp",
+    "Format": "MAVLink",
+    "Direction": "Inbound",
+    "ConfigString": ""
+  },
+  {
+    "Label": "Mavlink alt port",
+    "Enabled": true,
+    "Port": 14551,
+    "Protocol": "Udp",
+    "Format": "MAVLink",
+    "Direction": "Inbound",
+    "ConfigString": ""
+  },
+  {
+    "Label": "Mavlink sitl port",
+    "Enabled": false,
+    "Port": 5760,
+    "Protocol": "Tcp",
+    "Format": "MAVLink",
+    "Direction": "Outbound",
+    "ConfigString": "127.0.0.1"
+  },
+  {
+    "Label": "Video udp 5000 h264",
+    "Enabled": true,
+    "Port": 5000,
+    "Protocol": "Udp",
+    "Format": "Video",
+    "Direction": "Inbound",
+    "ConfigString": "udpsrc port=5000 buffer-size=90000 ! application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)H264 ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "Video udp 5100 h264",
+    "Enabled": true,
+    "Port": 5100,
+    "Protocol": "Udp",
+    "Format": "Video",
+    "Direction": "Inbound",
+    "ConfigString": "udpsrc port=5100 buffer-size=90000 ! application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)H264 ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "Video udp 5600 h264",
+    "Enabled": true,
+    "Port": 5600,
+    "Protocol": "Udp",
+    "Format": "Video",
+    "Direction": "Inbound",
+    "ConfigString": "udpsrc port=5600 buffer-size=90000 ! application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)H264 ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "Video udp 5601 h265",
+    "Enabled": true,
+    "Port": 5601,
+    "Protocol": "Udp",
+    "Format": "Video",
+    "Direction": "Inbound",
+    "ConfigString": "udpsrc port=5601 buffer-size=90000 ! application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)H265 ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "SkyViper",
+    "Enabled": false,
+    "Port": 554,
+    "Protocol": "Tcp",
+    "Format": "Video",
+    "Direction": "Outbound",
+    "ConfigString": "rtspsrc location=rtsp://192.168.99.1/media/stream2 debug=false buffer-mode=1 latency=100 ntp-time-source=3 ! application/x-rtp ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "HereLink Wifi",
+    "Enabled": false,
+    "Port": 8554,
+    "Protocol": "Tcp",
+    "Format": "Video",
+    "Direction": "Outbound",
+    "ConfigString": "rtspsrc location=rtsp://192.168.43.1:8554/fpv_stream latency=41 udp-reconnect=1 timeout=0 do-retransmission=false ! application/x-rtp ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "HereLink GCS",
+    "Enabled": false,
+    "Port": 8554,
+    "Protocol": "Tcp",
+    "Format": "Video",
+    "Direction": "Outbound",
+    "ConfigString": "rtspsrc location=rtsp://192.168.0.10:8554/H264Video latency=41 udp-reconnect=1 timeout=0 do-retransmission=false ! application/x-rtp ! decodebin3 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink sync=false"
+  },
+  {
+    "Label": "Serial",
+    "Enabled": false,
+    "Port": 57600,
+    "Protocol": "Serial",
+    "Format": "MAVLink",
+    "Direction": "Outbound",
+    "ConfigString": ""
+  }
+]</AutoConnect>
+  <CMB_altmode>Relative</CMB_altmode>
+  <comport>AUTO</comport>
+  <displayview>{
+  "displayRTKInject": true,
+  "displayGPSOrder": true,
+  "displayHWIDs": true,
+  "displayADSB": true,
+  "displayName": 1,
+  "displaySimulation": true,
+  "displayTerminal": true,
+  "displayDonate": true,
+  "displayHelp": true,
+  "displayAnenometer": true,
+  "displayQuickTab": true,
+  "displayPreFlightTab": true,
+  "displayAdvActionsTab": true,
+  "displaySimpleActionsTab": false,
+  "displayGaugesTab": true,
+  "displayStatusTab": true,
+  "displayServoTab": true,
+  "displayScriptsTab": true,
+  "displayTelemetryTab": true,
+  "displayDataflashTab": true,
+  "displayMessagesTab": true,
+  "displayTransponderTab": true,
+  "displayAuxFunctionTab": true,
+  "displayPayloadTab": true,
+  "displayRallyPointsMenu": true,
+  "displayGeoFenceMenu": true,
+  "displaySplineCircleAutoWp": true,
+  "displayTextAutoWp": true,
+  "displayCircleSurveyAutoWp": true,
+  "displayPoiMenu": true,
+  "displayTrackerHomeMenu": true,
+  "displayCheckHeightBox": true,
+  "displayPluginAutoWp": true,
+  "displayInstallFirmware": true,
+  "displayWizard": true,
+  "displayFrameType": true,
+  "displayAccelCalibration": true,
+  "displayCompassConfiguration": true,
+  "displayRadioCalibration": true,
+  "displayEscCalibration": true,
+  "displayFlightModes": true,
+  "displayFailSafe": true,
+  "displaySikRadio": true,
+  "displayBattMonitor": true,
+  "displayCAN": true,
+  "displayCompassMotorCalib": true,
+  "displayRangeFinder": true,
+  "displayAirSpeed": true,
+  "displayPx4Flow": true,
+  "displayOpticalFlow": true,
+  "displayOsd": true,
+  "displayCameraGimbal": true,
+  "displayMotorTest": true,
+  "displayBluetooth": true,
+  "displayParachute": true,
+  "displayEsp": true,
+  "displayAntennaTracker": true,
+  "displaySerialPorts": true,
+  "displayGeoFence": true,
+  "displayBasicTuning": true,
+  "displayExtendedTuning": true,
+  "displayStandardParams": false,
+  "displayAdvancedParams": false,
+  "displayMavFTP": true,
+  "displayFullParamList": true,
+  "displayFullParamTree": true,
+  "displayParamCommitButton": false,
+  "displayBaudCMB": true,
+  "displaySerialPortCMB": true,
+  "standardFlightModesOnly": false,
+  "autoHideMenuForce": false,
+  "displayInitialParams": true,
+  "isAdvancedMode": true,
+  "displayREPL": true,
+  "displayServoOutput": true,
+  "displayJoystick": true,
+  "displayOSD": true,
+  "displayUserParam": true,
+  "displayPlannerSettings": true,
+  "displayFFTSetup": true,
+  "displayPreFlightTabEdit": true,
+  "displayPlannerLayout": true,
+  "lockQuickView": false
+}</displayview>
+  <FPaltmode>3</FPaltmode>
+  <fpcoordmouse>UTM</fpcoordmouse>
+  <fpminaltwarning>0</fpminaltwarning>
+  <fw_check>7/14/2026</fw_check>
+  <GMapMarkerBase_DisplayCOG>True</GMapMarkerBase_DisplayCOG>
+  <GMapMarkerBase_DisplayHeading>True</GMapMarkerBase_DisplayHeading>
+  <GMapMarkerBase_DisplayNavBearing>True</GMapMarkerBase_DisplayNavBearing>
+  <GMapMarkerBase_DisplayRadius>True</GMapMarkerBase_DisplayRadius>
+  <GMapMarkerBase_DisplayTarget>True</GMapMarkerBase_DisplayTarget>
+  <GMapMarkerBase_InactiveDisplayStyle>Normal</GMapMarkerBase_InactiveDisplayStyle>
+  <GMapMarkerBase_length>500</GMapMarkerBase_length>
+  <groundColorToolStripMenuItem>False</groundColorToolStripMenuItem>
+  <guid>09accc5c-5059-4946-956e-44d6b3b715b9</guid>
+  <InputBoxHomeAltHomeAltitude>100</InputBoxHomeAltHomeAltitude>
+  <kindex>2</kindex>
+  <kindexdate>7/14/2026</kindexdate>
+  <logdirectory>C:\Users\elec\Documents\Mission Planner\logs</logdirectory>
+  <maplast_lat>0</maplast_lat>
+  <maplast_lng>0</maplast_lng>
+  <maplast_zoom>3</maplast_zoom>
+  <MapType>GoogleSatelliteMap</MapType>
+  <menu_autohide>false</menu_autohide>
+  <severity>4</severity>
+  <tabcontrolactions>tabQuick;tabActions;tabPagemessages;tabActionsSimple;tabPagePreFlight;tabGauges;tabTransponder;tabStatus;tabServo;tabAuxFunction;tabScripts;tabPayload;tabTLogs;tablogbrowse;</tabcontrolactions>
+  <terminaltheming>True</terminaltheming>
+  <theme>BurntKermit.mpsystheme</theme>
+  <Tuning_Graph_Selected>roll|pitch|nav_roll|nav_pitch|</Tuning_Graph_Selected>
+  <TXT_DefaultAlt>100</TXT_DefaultAlt>
+  <TXT_homealt>100</TXT_homealt>
+  <TXT_homelat />
+  <TXT_homelng />
+  <TXT_loiterrad>45</TXT_loiterrad>
+  <TXT_WPRad>30</TXT_WPRad>
+  <update_check>7/14/2026</update_check>
+</Config>
