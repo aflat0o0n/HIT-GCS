@@ -31,12 +31,15 @@ import time
 import functools
 import threading
 import http.server
+import urllib.request
+import urllib.error
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QGridLayout, QFrame, QComboBox,
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
+    QCheckBox, QPlainTextEdit,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPointF, QRectF
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient
@@ -47,6 +50,21 @@ from pymavlink import mavutil
 
 TILE_MIN_ZOOM = 12
 TILE_MAX_ZOOM = 16
+
+# Offline map tiles are fetched on startup whenever none are present, with no
+# prompt and no button - this block is the only place the behaviour is
+# configured. Set AUTO_TILE_DOWNLOAD to False to disable it entirely. The zoom
+# range follows TILE_MIN_ZOOM..TILE_MAX_ZOOM so every zoom the map UI allows
+# has real tiles behind it rather than blank squares.
+AUTO_TILE_DOWNLOAD = True
+AUTO_TILE_SOURCE = "OpenStreetMap + Esri (no key)"
+# Needed only if AUTO_TILE_SOURCE is a keyed provider such as MapTiler. Set it
+# here: there is no dialog to type it into, by design.
+AUTO_TILE_API_KEY = ""
+# A field GCS often starts with no connectivity and gets it minutes later, so
+# a failed download is retried a bounded number of times. 0 disables retrying.
+AUTO_TILE_RETRIES = 2
+AUTO_TILE_RETRY_SECONDS = 120
 MAP_CENTER_LAT = 33.675   # Taxila/Rawalpindi area (Pakistan)
 MAP_CENTER_LON = 72.95
 LOCAL_TILE_PORT = 8765
@@ -153,6 +171,34 @@ class LocalTileServer:
             self.httpd.shutdown()
 
 
+# Top-down VTOL quadplane, drawn nose-UP at 0 deg so the CSS rotation angle
+# is the compass heading directly. Defined once and injected into both map
+# templates by _fill_map_template, so the Data and Plan maps cannot drift
+# apart. The heavy dark outline keeps it readable over bright satellite
+# imagery as well as the dark street tiles, and the white nose triangle is
+# the primary heading cue at small sizes.
+DRONE_GLYPH_JS = """
+    function droneGlyph(size) {
+        return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
+               'transform:rotate(0deg);transform-origin:50% 50%;' +
+               'transition:transform 120ms linear;">' +
+          '<svg viewBox="0 0 34 34" width="' + size + '" height="' + size + '">' +
+          '<g stroke="#14110D" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">' +
+          '<line x1="8" y1="10" x2="8" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
+          '<line x1="26" y1="10" x2="26" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
+          '<rect x="3" y="14.2" width="28" height="4.6" rx="2.2" fill="#D4B02E"/>' +
+          '<rect x="11.5" y="24.4" width="11" height="3.4" rx="1.6" fill="#D4B02E"/>' +
+          '<path d="M17 2.2 L20 11 L20 27 L17 30.4 L14 27 L14 11 Z" fill="#D4B02E"/>' +
+          '<circle cx="8" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
+          '<circle cx="26" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
+          '<circle cx="8" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
+          '<circle cx="26" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
+          '<path d="M17 2.2 L20.2 9.6 L13.8 9.6 Z" fill="#FFFFFF" stroke-width="1.1"/>' +
+          '</g></svg></div>';
+    }
+"""
+
+
 DATA_MAP_HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
@@ -228,11 +274,29 @@ DATA_MAP_HTML_TEMPLATE = """
         }
     });
     map.addControl(new LayerControl());
+    /* Heading-aware drone marker. The glyph is an SVG dart drawn pointing
+       NORTH at 0 deg, so the CSS rotation angle IS the compass heading -
+       no guessing which way a given font renders the nose of an emoji.
+       Leaflet writes its own transform on the marker's ROOT element to
+       position it, so the rotation must go on an inner div or Leaflet
+       would overwrite it on the next pan. */
+__DRONE_GLYPH_FN__
     var droneIcon = L.divIcon({
-        html: '<div style="font-size:26px; line-height:26px;">\\u2708\\uFE0F</div>',
-        className: '', iconSize: [26,26], iconAnchor: [13,13]
+        html: droneGlyph(32), className: '', iconSize: [32,32], iconAnchor: [16,16]
     });
     var marker = L.marker([__CENTER_LAT__, __CENTER_LON__], {icon: droneIcon}).addTo(map);
+    var droneHeading = 0;
+    function applyDroneHeading(mk) {
+        if (!mk) return;
+        var el = mk.getElement();
+        if (!el) return;                     /* not attached to the DOM yet */
+        var rot = el.querySelector('.drone-rot');
+        if (rot) rot.style.transform = 'rotate(' + droneHeading + 'deg)';
+    }
+    function setDroneHeading(hdg) {
+        droneHeading = hdg;
+        applyDroneHeading(marker);
+    }
     var pathLine = L.polyline([], {color: '#D4B02E', weight: 3}).addTo(map);
     var pathPoints = [];
     var firstFix = true;
@@ -242,9 +306,11 @@ DATA_MAP_HTML_TEMPLATE = """
         return lat >= COVERAGE_MIN_LAT && lat <= COVERAGE_MAX_LAT &&
                lon >= COVERAGE_MIN_LON && lon <= COVERAGE_MAX_LON;
     }
-    function updateDrone(lat, lon) {
+    function updateDrone(lat, lon, hdg) {
         var pos = [lat, lon];
         marker.setLatLng(pos);
+        /* null/undefined heading (no ATTITUDE yet) leaves the last angle */
+        if (typeof hdg === 'number') setDroneHeading(hdg);
         pathPoints.push(pos);
         pathLine.setLatLngs(pathPoints);
         // Only follow the drone if it's inside our downloaded map coverage.
@@ -257,6 +323,26 @@ DATA_MAP_HTML_TEMPLATE = """
     }
     function clearPath() { pathPoints = []; pathLine.setLatLngs(pathPoints); firstFix = true; }
 
+    // --- Mission waypoints mirrored from the Plan screen -------------------
+    var missionMarkers = [];
+    var missionLine = L.polyline([], {color:'#A81818', weight:2, dashArray:'5,5'}).addTo(map);
+    function addMissionWaypoint(index, lat, lon) {
+        var icon = L.divIcon({
+            html: '<div style="background:#A81818;color:white;border-radius:50%;width:20px;height:20px;' +
+                  'display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:bold;' +
+                  'border:2px solid white;">' + index + '</div>',
+            className:'', iconSize:[20,20], iconAnchor:[10,10]
+        });
+        var m = L.marker([lat, lon], {icon: icon}).addTo(map);
+        missionMarkers.push(m);
+        missionLine.setLatLngs(missionMarkers.map(function(mk){ return mk.getLatLng(); }));
+    }
+    function clearMissionWaypoints() {
+        missionMarkers.forEach(function(m){ map.removeLayer(m); });
+        missionMarkers = [];
+        missionLine.setLatLngs([]);
+    }
+
     // --- Right-click context menu: "Go to this position" ---
     var contextMenu = document.createElement('div');
     contextMenu.style.cssText = 'position:absolute; display:none; background:#1E1B1A;' +
@@ -266,6 +352,7 @@ DATA_MAP_HTML_TEMPLATE = """
         'cursor:pointer; border-radius:4px; white-space:nowrap;">Go to this position</div>';
     document.body.appendChild(contextMenu);
     var contextLatLng = null;
+    var gotoSeq = 0, gotoLat = 0, gotoLon = 0;
 
     map.on('contextmenu', function(e) {
         contextLatLng = e.latlng;
@@ -279,9 +366,19 @@ DATA_MAP_HTML_TEMPLATE = """
     gotoItem.addEventListener('mouseenter', function() { this.style.background = '#A81818'; });
     gotoItem.addEventListener('mouseleave', function() { this.style.background = 'transparent'; });
     gotoItem.addEventListener('click', function() {
-        if (contextLatLng) { map.setView(contextLatLng, 16); }
+        // Record a goto request for Python to pick up (it sends the
+        // actual GUIDED command to the vehicle). Do NOT move the map view.
+        if (contextLatLng) {
+            gotoSeq += 1;
+            gotoLat = contextLatLng.lat;
+            gotoLon = contextLatLng.lng;
+        }
         contextMenu.style.display = 'none';
     });
+    // Python polls this to detect a new "go to this position" request.
+    function getGotoRequest() {
+        return JSON.stringify({seq: gotoSeq, lat: gotoLat, lon: gotoLon});
+    }
 
     // --- Graceful "no offline data here" message instead of blank tiles ---
     var noCoverageBanner = document.createElement('div');
@@ -389,21 +486,42 @@ PLAN_MAP_HTML_TEMPLATE = """
     var waypointMarkers = [];
     var waypointLine = L.polyline([], {color:'#D4B02E', weight:2, dashArray:'5,5'}).addTo(map);
     var lastClickSeq = 0, lastClickLat = 0, lastClickLon = 0;
+    var lastDragSeq = 0, dragIndex = -1, dragLat = 0, dragLon = 0;
+    var lastDelSeq = 0, delIndex = -1;
 
     map.on('click', function(e) {
+        hideCtx();
         lastClickSeq += 1;
         lastClickLat = e.latlng.lat;
         lastClickLon = e.latlng.lng;
     });
 
-    function addWaypointMarker(index, lat, lon) {
-        var icon = L.divIcon({
+    function markerIndex(m) { return waypointMarkers.indexOf(m); }
+
+    function makeIcon(index) {
+        return L.divIcon({
             html: '<div style="background:#A81818;color:white;border-radius:50%;width:22px;height:22px;' +
                   'display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:bold;' +
                   'border:2px solid white;">' + index + '</div>',
             className:'', iconSize:[22,22], iconAnchor:[11,11]
         });
-        var m = L.marker([lat, lon], {icon: icon}).addTo(map);
+    }
+
+    function addWaypointMarker(index, lat, lon) {
+        // draggable so waypoints can be repositioned by hand
+        var m = L.marker([lat, lon], {icon: makeIcon(index), draggable: true}).addTo(map);
+        m.on('drag', function() { redrawLine(); });
+        m.on('dragend', function() {
+            var i = markerIndex(m);
+            var ll = m.getLatLng();
+            lastDragSeq += 1; dragIndex = i; dragLat = ll.lat; dragLon = ll.lng;
+            redrawLine();
+        });
+        // right-click a waypoint -> show a Delete menu
+        m.on('contextmenu', function(e) {
+            L.DomEvent.stop(e);
+            showCtx(e, m);
+        });
         waypointMarkers.push(m);
         redrawLine();
     }
@@ -415,8 +533,102 @@ PLAN_MAP_HTML_TEMPLATE = """
         waypointMarkers = [];
         waypointLine.setLatLngs([]);
     }
+
+    // --- right-click "Delete waypoint" context menu ---
+    var ctx = document.createElement('div');
+    ctx.style.cssText = 'position:absolute; display:none; background:#1E1B1A;' +
+        'border:1px solid #3A302E; border-radius:6px; padding:4px; z-index:2000;' +
+        'font-family:sans-serif; font-size:12px; box-shadow:0 2px 8px rgba(0,0,0,0.5);';
+    ctx.innerHTML = '<div id="ctx-del" style="padding:8px 14px; color:#F0EDE8;' +
+        'cursor:pointer; border-radius:4px; white-space:nowrap;">Delete waypoint</div>';
+    document.body.appendChild(ctx);
+    var ctxMarker = null;
+    function showCtx(e, m) {
+        ctxMarker = m;
+        ctx.style.left = e.containerPoint.x + 'px';
+        ctx.style.top = e.containerPoint.y + 'px';
+        ctx.style.display = 'block';
+    }
+    function hideCtx() { ctx.style.display = 'none'; }
+    var delItem = document.getElementById('ctx-del');
+    delItem.addEventListener('mouseenter', function(){ this.style.background = '#A81818'; });
+    delItem.addEventListener('mouseleave', function(){ this.style.background = 'transparent'; });
+    delItem.addEventListener('click', function() {
+        if (ctxMarker) { lastDelSeq += 1; delIndex = markerIndex(ctxMarker); }
+        hideCtx();
+    });
+
+    // Python polls this for click / drag / delete events in one call.
+    function getPlanEvents() {
+        return JSON.stringify({
+            clickSeq: lastClickSeq, clickLat: lastClickLat, clickLon: lastClickLon,
+            dragSeq: lastDragSeq, dragIndex: dragIndex, dragLat: dragLat, dragLon: dragLon,
+            delSeq: lastDelSeq, delIndex: delIndex
+        });
+    }
     function getLastClick() {
         return JSON.stringify({seq: lastClickSeq, lat: lastClickLat, lon: lastClickLon});
+    }
+    // Move the planning map to the drone's real position (first GPS fix),
+    // so waypoints are planned around the vehicle.
+    function recenter(lat, lon) {
+        map.setView([lat, lon], 16);
+    }
+    // --- Live drone marker (same as the Data map) ---
+__DRONE_GLYPH_FN__
+    var planDroneIcon = L.divIcon({
+        html: droneGlyph(30), className: '', iconSize: [30,30], iconAnchor: [15,15]
+    });
+    var droneMarker = null;
+    var droneHeading = 0;
+    function applyDroneHeading(mk) {
+        if (!mk) return;
+        var el = mk.getElement();
+        if (!el) return;
+        var rot = el.querySelector('.drone-rot');
+        if (rot) rot.style.transform = 'rotate(' + droneHeading + 'deg)';
+    }
+    function setDroneHeading(hdg) {
+        droneHeading = hdg;
+        applyDroneHeading(droneMarker);
+    }
+    /* Home marker: a green house, deliberately unlike the gold aircraft
+       and the red numbered waypoints so it cannot be misread at a glance. */
+    var homeMarker = null;
+    function setHomeMarker(lat, lon) {
+        if (homeMarker === null) {
+            var icon = L.divIcon({
+                html: '<div style="width:26px;height:26px;">' +
+                      '<svg viewBox="0 0 26 26" width="26" height="26">' +
+                      '<path d="M13 2.5 L23.5 11.5 L20.5 11.5 L20.5 22.5 L5.5 22.5 ' +
+                      'L5.5 11.5 L2.5 11.5 Z" fill="#37C871" stroke="#0E2B18" ' +
+                      'stroke-width="1.7" stroke-linejoin="round"/>' +
+                      '<text x="13" y="20" text-anchor="middle" font-size="9.5" ' +
+                      'font-weight="bold" fill="#0E2B18">H</text>' +
+                      '</svg></div>',
+                className: '', iconSize: [26,26], iconAnchor: [13,22]
+            });
+            homeMarker = L.marker([lat, lon], {icon: icon, interactive: false,
+                                               zIndexOffset: 900}).addTo(map);
+        } else {
+            homeMarker.setLatLng([lat, lon]);
+        }
+    }
+    function clearHomeMarker() {
+        if (homeMarker !== null) { map.removeLayer(homeMarker); homeMarker = null; }
+    }
+    function updateDrone(lat, lon, hdg) {
+        if (typeof hdg === 'number') droneHeading = hdg;
+        if (droneMarker === null) {
+            droneMarker = L.marker([lat, lon], {icon: planDroneIcon,
+                                                interactive: false,
+                                                zIndexOffset: 1000}).addTo(map);
+        } else {
+            droneMarker.setLatLng([lat, lon]);
+        }
+        /* apply AFTER creation - a brand new marker has no element until
+           Leaflet has added it to the map */
+        applyDroneHeading(droneMarker);
     }
   </script>
 </body>
@@ -435,6 +647,7 @@ def _fill_map_template(template):
     html = html.replace("__COV_MAX_LAT__", str(COVERAGE_MAX_LAT))
     html = html.replace("__COV_MIN_LON__", str(COVERAGE_MIN_LON))
     html = html.replace("__COV_MAX_LON__", str(COVERAGE_MAX_LON))
+    html = html.replace("__DRONE_GLYPH_FN__", DRONE_GLYPH_JS)
     return html
 
 
@@ -1694,18 +1907,69 @@ class MapOverlayContainer(QWidget):
         super().showEvent(event)
 
 
+class ToolWindow(QMainWindow):
+    """A lightweight top-level window that hosts one tab's content widget
+    (the Parameter table, or the Log view). It lets Plan / Parameter / Log
+    open as separate windows while the main window stays on the Data view.
+
+    The content widget is still built by the main window's _build_* method,
+    so all its attributes (param_table, log_view, ...) and signal wiring
+    keep working exactly as before - it just lives here instead of in the
+    in-app stack. Closing hides the window so it can be reopened cheaply."""
+
+    def __init__(self, title, content, main_app):
+        # Tool + a parent = a floating utility window: it hovers above the
+        # main GCS window instead of sinking behind it the moment the map is
+        # clicked, and it gets no separate taskbar entry. It is still a real
+        # window, so it can be dragged onto a second monitor.
+        super().__init__(main_app)
+        self.main_app = main_app
+        self.setWindowTitle(title)
+        self.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.resize(900, 620)
+        self._force_close = False
+        holder = QWidget()
+        lay = QVBoxLayout(holder)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(content)
+        self.setCentralWidget(holder)
+        self.setStyleSheet(f"background-color: {BG};")
+
+    def closeEvent(self, event):
+        # The operator clicking X should only HIDE this window: the built
+        # content (and its live signal connections) is reused next time the
+        # button is pressed. But the same event fires when the application
+        # is shutting down, and refusing it there would strand this window
+        # on screen with a dead backend behind it - so the parent sets
+        # _force_close first and we let it through.
+        if self._force_close:
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+
+
 class MissionPlannerWindow(QMainWindow):
     """Standalone mission planning window: click-to-add waypoints on a map,
     edit them, and Read/Write missions to the vehicle or Load/Save them
     to a file - matching real Mission Planner's Plan screen workflow."""
 
     def __init__(self, main_app):
-        super().__init__()
+        # Same floating semantics as ToolWindow above.
+        super().__init__(main_app)
         self.main_app = main_app  # gives access to main_app.mav_thread
         self.setWindowTitle("HIT - Mission Planning")
+        self.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
         self.resize(1100, 700)
         self.waypoints = []
         self._last_click_seq = 0
+        self._last_drag_seq = 0
+        self._last_del_seq = 0
+        self._centered_on_drone = False
+        self._home_pick_mode = False
+        self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
         central = QWidget()
@@ -1738,26 +2002,76 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
         right.addWidget(self.wp_table, stretch=1)
 
-        # Selected waypoint detail fields
-        detail_frame = QFrame()
-        detail_frame.setStyleSheet(f"background-color: {PANEL}; border: 1px solid {PANEL_EDGE}; border-radius: 6px;")
-        detail_layout = QGridLayout(detail_frame)
-        detail_layout.addWidget(self._field_label("Latitude"), 0, 0)
-        self.detail_lat_edit = QLineEdit()
-        self.detail_lat_edit.setReadOnly(True)
-        self.detail_lat_edit.setStyleSheet(self._edit_style())
-        detail_layout.addWidget(self.detail_lat_edit, 0, 1)
-        detail_layout.addWidget(self._field_label("Longitude"), 1, 0)
-        self.detail_lon_edit = QLineEdit()
-        self.detail_lon_edit.setReadOnly(True)
-        self.detail_lon_edit.setStyleSheet(self._edit_style())
-        detail_layout.addWidget(self.detail_lon_edit, 1, 1)
-        detail_layout.addWidget(self._field_label("Altitude"), 2, 0)
-        self.detail_alt_edit = QLineEdit()
-        self.detail_alt_edit.setStyleSheet(self._edit_style())
-        self.detail_alt_edit.editingFinished.connect(self._on_detail_alt_edited)
-        detail_layout.addWidget(self.detail_alt_edit, 2, 1)
-        right.addWidget(detail_frame)
+        # ---- Home position (compact) --------------------------------------
+        home_frame = QFrame()
+        home_frame.setStyleSheet(
+            f"background-color: {PANEL}; border: 1px solid {PANEL_EDGE}; border-radius: 6px;")
+        home_v = QVBoxLayout(home_frame)
+        home_v.setContentsMargins(8, 6, 8, 6)
+        home_v.setSpacing(4)
+
+        home_head = QHBoxLayout()
+        home_head.setSpacing(6)
+        home_title = QLabel("HOME")
+        home_title.setStyleSheet(
+            f"color: #37C871; font-size: 11px; font-weight: bold;"
+            f" letter-spacing: 1px; border: none;")
+        home_head.addWidget(home_title)
+        self.home_source_label = QLabel("not set")
+        self.home_source_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 9px; border: none;")
+        home_head.addWidget(self.home_source_label)
+        home_head.addStretch()
+        home_v.addLayout(home_head)
+
+        # Lat / Lon / Alt on one line, each field compact
+        fields = QHBoxLayout()
+        fields.setSpacing(4)
+
+        def _compact(placeholder, width):
+            e = QLineEdit()
+            e.setStyleSheet(self._edit_style())
+            e.setPlaceholderText(placeholder)
+            e.setFixedWidth(width)
+            e.setFixedHeight(26)
+            return e
+
+        lat_lbl = self._field_label("Lat"); lat_lbl.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        fields.addWidget(lat_lbl)
+        self.home_lat_edit = _compact("--", 78)
+        fields.addWidget(self.home_lat_edit)
+        lon_lbl = self._field_label("Lon"); lon_lbl.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        fields.addWidget(lon_lbl)
+        self.home_lon_edit = _compact("--", 78)
+        fields.addWidget(self.home_lon_edit)
+        alt_lbl = self._field_label("Alt"); alt_lbl.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        fields.addWidget(alt_lbl)
+        self.home_alt_edit = _compact("m", 56)
+        fields.addWidget(self.home_alt_edit)
+        fields.addStretch()
+        home_v.addLayout(fields)
+
+        # three actions on one compact row
+        home_btns = QHBoxLayout()
+        home_btns.setSpacing(4)
+        self.home_pick_btn = self._make_button("Pick", self.toggle_home_pick)
+        self.home_pick_btn.setFixedHeight(26)
+        home_btns.addWidget(self.home_pick_btn)
+        drone_btn = self._make_button("Drone Pos", self.home_from_drone)
+        drone_btn.setFixedHeight(26)
+        home_btns.addWidget(drone_btn)
+        set_home_btn = self._make_button("Set on Vehicle", self.send_home_to_vehicle)
+        set_home_btn.setFixedHeight(26)
+        home_btns.addWidget(set_home_btn)
+        home_v.addLayout(home_btns)
+
+        right.addWidget(home_frame)
+
+        # Selected waypoint's altitude is edited directly in the table's
+        # Altitude column; no separate detail panel is needed.
 
         clear_row = QHBoxLayout()
         clear_row.addWidget(self._make_button("Clear All", self.clear_waypoints))
@@ -1797,7 +2111,41 @@ class MissionPlannerWindow(QMainWindow):
 
         self.click_poll_timer = QTimer(self)
         self.click_poll_timer.timeout.connect(self._poll_map_click)
+        # Started/stopped by showEvent/hideEvent below. Closing this window
+        # hides it rather than destroying it, so without this the planner
+        # would keep querying the web view 2.5 times a second forever - for
+        # clicks that cannot happen, on the flight-critical machine.
+
+    # ----- window lifecycle ----------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
         self.click_poll_timer.start(400)
+        # Heading is pushed only when it CHANGES by a couple of degrees, so a
+        # window opened between two pushes would otherwise sit at 0 until the
+        # aircraft next turns. Pull the current state on open.
+        self.sync_live_state()
+
+    def sync_live_state(self):
+        """Re-apply drone position, heading and home marker from the main
+        window. Safe to call repeatedly; used on open and after a map reload,
+        both of which start the map with a blank marker layer."""
+        if not self.map_ready:
+            return
+        main = getattr(self, "main_app", None)
+        if main is None:
+            return
+        if main.drone_lat is not None and main.drone_lon is not None:
+            self.update_drone_position(main.drone_lat, main.drone_lon,
+                                       main.drone_heading)
+        elif main.drone_heading is not None:
+            self.set_drone_heading(main.drone_heading)
+        if self.home is not None:
+            self.map_view.page().runJavaScript(
+                f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
+
+    def hideEvent(self, event):
+        self.click_poll_timer.stop()
+        super().hideEvent(event)
 
     # ----- small style helpers (mirroring the main window's look) --------
     def _field_label(self, text):
@@ -1838,22 +2186,201 @@ class MissionPlannerWindow(QMainWindow):
         if ok and self.waypoints:
             for idx, wp in enumerate(self.waypoints, start=1):
                 self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+        # if the drone position was known before the map loaded, draw and
+        # center on it now (once), matching the Data map
+        if ok:
+            main = getattr(self, "main_app", None)
+            self.sync_live_state()
+            main = getattr(self, "main_app", None)
+            if main is not None and getattr(main, "drone_lat", None) is not None:
+                if not self._centered_on_drone and not self.waypoints:
+                    self.center_on_drone(main.drone_lat, main.drone_lon)
+
+    def center_on_drone(self, lat, lon):
+        """Center the plan map on the drone once (first fix). After that the
+        operator can pan freely to plan."""
+        if self.map_ready and not self._centered_on_drone and not self.waypoints:
+            self._centered_on_drone = True
+            self.map_view.page().runJavaScript(f"recenter({lat}, {lon});")
+
+    def update_drone_position(self, lat, lon, heading=None):
+        """Move the live drone marker on the plan map, so the aircraft's
+        location and heading show on both the Data and Plan screens."""
+        if self.map_ready:
+            hdg = "null" if heading is None else f"{float(heading):.1f}"
+            self.map_view.page().runJavaScript(
+                f"updateDrone({lat}, {lon}, {hdg});")
+
+    def set_drone_heading(self, heading):
+        """Rotate the marker without moving it - the aircraft can yaw while
+        holding position, and ATTITUDE arrives far more often than GPS."""
+        if self.map_ready:
+            self.map_view.page().runJavaScript(
+                f"setDroneHeading({float(heading):.1f});")
+
+    # ----- home position ---------------------------------------------------
+    def show_home(self, lat, lon, alt, source="vehicle"):
+        """Display a home position and drop the marker. `source` says where it
+        came from, because an operator must never confuse a home the VEHICLE
+        reported with one that is only typed into this screen."""
+        self.home = {"lat": round(float(lat), 7),
+                     "lon": round(float(lon), 7),
+                     "alt": round(float(alt), 2)}
+        self.home_lat_edit.setText(f"{self.home['lat']:.7f}")
+        self.home_lon_edit.setText(f"{self.home['lon']:.7f}")
+        self.home_alt_edit.setText(f"{self.home['alt']:.2f}")
+        if source == "vehicle":
+            self.home_source_label.setText("from vehicle")
+            self.home_source_label.setStyleSheet(
+                "color: #37C871; font-size: 9px; border: none;")
+        else:
+            self.home_source_label.setText(f"{source} (not sent)")
+            self.home_source_label.setStyleSheet(
+                f"color: {HIT_GOLD}; font-size: 9px; border: none;")
+        if self.map_ready:
+            self.map_view.page().runJavaScript(
+                f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
+
+    def toggle_home_pick(self):
+        """Arm a one-shot map click that proposes a home position instead of
+        adding a waypoint."""
+        self._home_pick_mode = not self._home_pick_mode
+        if self._home_pick_mode:
+            self.home_pick_btn.setText("Click Map...")
+            self.status_label.setText(
+                "Click the map to place home (click this button again to cancel)")
+        else:
+            self.home_pick_btn.setText("Pick")
+            self.status_label.setText("Home pick cancelled")
+
+    def home_from_drone(self):
+        """Propose the vehicle's current fix as home - usually what an
+        operator means by 'home is where we are standing'."""
+        main = self.main_app
+        if main.drone_lat is None or main.drone_lon is None:
+            self.status_label.setText("No GPS fix yet - cannot use the drone position")
+            return
+        alt = main.drone_alt if main.drone_alt is not None else 0.0
+        self.show_home(main.drone_lat, main.drone_lon, alt, source="drone position")
+
+    def send_home_to_vehicle(self):
+        main = self.main_app
+        try:
+            lat = float(self.home_lat_edit.text())
+            lon = float(self.home_lon_edit.text())
+            alt = float(self.home_alt_edit.text())
+        except ValueError:
+            self.status_label.setText("Home latitude, longitude and altitude must all be numbers")
+            return
+        if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
+            self.status_label.setText("Home coordinates are out of range")
+            return
+        if main.mav_thread is None:
+            self.status_label.setText("Not connected - cannot set home")
+            return
+
+        # Home is what RTL and failsafe fly to. Moving it is a safety-relevant
+        # action, so it is confirmed - loudly if the vehicle is armed.
+        msg = (f"Set home to:\n\n  {lat:.7f}, {lon:.7f}\n  {alt:.2f} m AMSL\n\n"
+               "Return-to-launch and failsafe will fly here.")
+        if main.armed:
+            msg = "THE VEHICLE IS ARMED.\n\n" + msg
+            reply = QMessageBox.warning(
+                self, "Confirm Set Home", msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        else:
+            reply = QMessageBox.question(
+                self, "Confirm Set Home", msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # queue_set_home is an optional backend capability; say so plainly
+        # rather than silently doing nothing.
+        if not hasattr(main.mav_thread, "queue_set_home"):
+            note = ("This build's mavlink_thread has no queue_set_home() - "
+                    "home was NOT sent to the vehicle. See the note in "
+                    "send_home_to_vehicle().")
+            self.status_label.setText(note)
+            main.log_message(note, "error")
+            return
+        main.mav_thread.queue_set_home(lat, lon, alt)
+        self.show_home(lat, lon, alt, source="sent, awaiting confirmation")
+        self.status_label.setText("Set-home command sent to the vehicle")
+        main.log_message(f"Set home requested: {lat:.7f}, {lon:.7f}, {alt:.2f} m", "warning")
+
+    def _sync_to_data_map(self):
+        """Mirror the current mission waypoints onto the main Data map, so
+        the same waypoints show on both screens."""
+        main = getattr(self, "main_app", None)
+        if main is not None:
+            main.show_mission_waypoints(self.waypoints)
 
     def _poll_map_click(self):
         if not self.map_ready or not self.isVisible():
             return
-        self.map_view.page().runJavaScript("getLastClick();", self._handle_click_result)
+        self.map_view.page().runJavaScript("getPlanEvents();", self._handle_plan_events)
 
-    def _handle_click_result(self, result_json):
+    def _handle_plan_events(self, result_json):
         if not result_json:
             return
         try:
             data = json.loads(result_json)
         except (TypeError, ValueError):
             return
-        if data.get("seq", 0) != self._last_click_seq and data.get("seq", 0) > 0:
-            self._last_click_seq = data["seq"]
-            self.add_waypoint(data["lat"], data["lon"])
+        # new map click -> add a waypoint
+        if data.get("clickSeq", 0) != self._last_click_seq and data.get("clickSeq", 0) > 0:
+            self._last_click_seq = data["clickSeq"]
+            if self._home_pick_mode:
+                # one-shot: consume the click for home, do NOT also drop a WP
+                self._home_pick_mode = False
+                self.home_pick_btn.setText("Pick")
+                try:
+                    alt = float(self.home_alt_edit.text())
+                except ValueError:
+                    alt = (self.main_app.drone_alt
+                           if self.main_app.drone_alt is not None else 0.0)
+                self.show_home(data["clickLat"], data["clickLon"], alt,
+                               source="picked on map")
+                self.status_label.setText(
+                    "Home proposed - press Set Home on Vehicle to apply it")
+            else:
+                self.add_waypoint(data["clickLat"], data["clickLon"])
+        # waypoint dragged -> update its coordinates (marker already moved)
+        if data.get("dragSeq", 0) != self._last_drag_seq and data.get("dragSeq", 0) > 0:
+            self._last_drag_seq = data["dragSeq"]
+            self._on_waypoint_dragged(data["dragIndex"], data["dragLat"], data["dragLon"])
+        # right-click delete -> remove that waypoint
+        if data.get("delSeq", 0) != self._last_del_seq and data.get("delSeq", 0) > 0:
+            self._last_del_seq = data["delSeq"]
+            self.delete_waypoint(data["delIndex"])
+
+    def _on_waypoint_dragged(self, index, lat, lon):
+        if 0 <= index < len(self.waypoints):
+            self.waypoints[index]["lat"] = round(lat, 6)
+            self.waypoints[index]["lon"] = round(lon, 6)
+            self._refresh_wp_table()
+            self.status_label.setText(f"Waypoint {index + 1} moved (Write to apply)")
+
+    def delete_waypoint(self, index):
+        if 0 <= index < len(self.waypoints):
+            del self.waypoints[index]
+            self._refresh_wp_table()
+            self._redraw_markers()
+            self.status_label.setText(
+                f"Waypoint deleted - {len(self.waypoints)} left (Write to apply)")
+
+    def _redraw_markers(self):
+        """Rebuild all markers from self.waypoints so numbering stays correct
+        after a delete/reorder."""
+        if not self.map_ready:
+            return
+        self.map_view.page().runJavaScript("clearWaypointMarkers();")
+        for idx, wp in enumerate(self.waypoints, start=1):
+            self.map_view.page().runJavaScript(
+                f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
 
     # ----- waypoint list management ------------------------------------------
     def add_waypoint(self, lat, lon, alt=20.0):
@@ -1890,25 +2417,8 @@ class MissionPlannerWindow(QMainWindow):
 
     def _on_wp_selected(self):
         rows = self.wp_table.selectionModel().selectedRows()
-        if not rows:
-            return
-        row = rows[0].row()
-        if 0 <= row < len(self.waypoints):
-            wp = self.waypoints[row]
-            self.detail_lat_edit.setText(f"{wp['lat']:.6f}")
-            self.detail_lon_edit.setText(f"{wp['lon']:.6f}")
-            self.detail_alt_edit.setText(str(wp["alt"]))
-            self._selected_row = row
-
-    def _on_detail_alt_edited(self):
-        row = getattr(self, "_selected_row", None)
-        if row is None or not (0 <= row < len(self.waypoints)):
-            return
-        try:
-            self.waypoints[row]["alt"] = float(self.detail_alt_edit.text())
-            self._refresh_wp_table()
-        except ValueError:
-            pass
+        if rows:
+            self._selected_row = rows[0].row()
 
     def clear_waypoints(self):
         self.waypoints = []
@@ -1936,6 +2446,9 @@ class MissionPlannerWindow(QMainWindow):
             return
         mav_thread.queue_mission_upload(list(self.waypoints))
         self.status_label.setText("Writing...")
+        # Waypoints appear on the Data map only once they are committed to
+        # the vehicle with Write - not while being edited on the Plan map.
+        self._sync_to_data_map()
 
     def read_mission(self):
         mav_thread = self.main_app.mav_thread
@@ -1955,6 +2468,7 @@ class MissionPlannerWindow(QMainWindow):
             self.map_view.page().runJavaScript("clearWaypointMarkers();")
             for idx, wp in enumerate(self.waypoints, start=1):
                 self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+        self._sync_to_data_map()
         self.status_label.setText(f"{len(waypoints)} waypoint(s) read from vehicle")
 
     # ----- Load / Save mission file ------------------------------------------
@@ -2000,6 +2514,150 @@ class MissionPlannerWindow(QMainWindow):
             self.status_label.setText(f"Failed to save file: {e}")
 
 
+
+# ---------------------------------------------------------------------------
+# Offline map tile downloading
+# ---------------------------------------------------------------------------
+# The map HTML reads tiles from map_tiles/street/{z}/{x}/{y}.png and
+# map_tiles/satellite/{z}/{x}/{y}.jpg, so anything written here must land in
+# that exact layout to be picked up.
+
+TILE_SOURCES = {
+    "MapTiler (API key required)": {
+        "street": "https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key={key}",
+        "satellite": "https://api.maptiler.com/tiles/satellite-v2/{z}/{x}/{y}.jpg?key={key}",
+        "needs_key": True,
+        "note": "Matches the attribution the existing offline maps already carry.",
+    },
+    "OpenStreetMap + Esri (no key)": {
+        "street": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        # NOTE: Esri's World Imagery puts Y BEFORE X in its path.
+        "satellite": "https://server.arcgisonline.com/ArcGIS/rest/services/"
+                     "World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "needs_key": False,
+        "note": "OSM's tile policy forbids bulk downloads - keep the area small.",
+    },
+}
+
+
+def deg2num(lat, lon, zoom):
+    """Lat/lon -> slippy-map tile X/Y at a zoom level (standard Web Mercator)."""
+    lat = max(min(lat, 85.05112878), -85.05112878)   # Mercator poles
+    n = 2.0 ** zoom
+    x = int((lon + 180.0) / 360.0 * n)
+    y = int((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n)
+    return max(0, min(int(n) - 1, x)), max(0, min(int(n) - 1, y))
+
+
+def tile_range(bounds, zoom):
+    """(min_lat, max_lat, min_lon, max_lon) -> inclusive x/y tile ranges."""
+    min_lat, max_lat, min_lon, max_lon = bounds
+    x0, y0 = deg2num(max_lat, min_lon, zoom)     # top-left: Y grows southward
+    x1, y1 = deg2num(min_lat, max_lon, zoom)     # bottom-right
+    return min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+
+
+def count_tiles(bounds, zmin, zmax):
+    total = 0
+    for z in range(zmin, zmax + 1):
+        x0, x1, y0, y1 = tile_range(bounds, z)
+        total += (x1 - x0 + 1) * (y1 - y0 + 1)
+    return total
+
+
+class TileDownloadThread(QThread):
+    """Fetches map tiles in the background, one at a time.
+
+    Deliberately serial and rate-limited: these are other people's tile
+    servers, and hammering them in parallel is how an IP gets blocked.
+    Already-present tiles are skipped, so an interrupted download resumes
+    where it stopped rather than starting over."""
+
+    progress = pyqtSignal(int, int, str)       # done, total, message
+    finished_ok = pyqtSignal(int, int, int)    # downloaded, skipped, failed
+    failed = pyqtSignal(str)
+
+    USER_AGENT = "HIT-GCS/1.0 (offline map cache for ground control station)"
+
+    def __init__(self, jobs, out_dir, bounds, zmin, zmax, delay=0.12):
+        super().__init__()
+        self.jobs = jobs            # list of (layer_name, url_template, ext)
+        self.out_dir = out_dir
+        self.bounds = bounds
+        self.zmin, self.zmax = zmin, zmax
+        self.delay = delay
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def _fetch(self, url):
+        req = urllib.request.Request(url, headers={"User-Agent": self.USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read()
+
+    def run(self):
+        try:
+            total = count_tiles(self.bounds, self.zmin, self.zmax) * len(self.jobs)
+            done = downloaded = skipped = failed = 0
+            consecutive_failures = 0
+
+            for layer, template, ext in self.jobs:
+                for z in range(self.zmin, self.zmax + 1):
+                    x0, x1, y0, y1 = tile_range(self.bounds, z)
+                    for x in range(x0, x1 + 1):
+                        for y in range(y0, y1 + 1):
+                            if self._cancel:
+                                self.progress.emit(done, total, "Cancelled")
+                                self.finished_ok.emit(downloaded, skipped, failed)
+                                return
+                            done += 1
+                            folder = os.path.join(self.out_dir, layer, str(z), str(x))
+                            path = os.path.join(folder, f"{y}.{ext}")
+                            # resume: a tile already on disk is left alone
+                            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                                skipped += 1
+                                if done % 25 == 0:
+                                    self.progress.emit(done, total,
+                                                       f"{layer} z{z}: skipping cached tiles")
+                                continue
+                            url = template.format(z=z, x=x, y=y)
+                            data = None
+                            for attempt in range(3):
+                                if self._cancel:
+                                    break
+                                try:
+                                    data = self._fetch(url)
+                                    break
+                                except Exception:
+                                    # transient rate-limits are common; back off
+                                    time.sleep(0.4 * (attempt + 1))
+                            if data:
+                                os.makedirs(folder, exist_ok=True)
+                                with open(path, "wb") as f:
+                                    f.write(data)
+                                downloaded += 1
+                                consecutive_failures = 0
+                            else:
+                                failed += 1
+                                consecutive_failures += 1
+                                # Nothing at all is getting through: a bad key,
+                                # a wrong URL, or no internet. Stop now instead
+                                # of grinding through thousands of timeouts.
+                                if consecutive_failures >= 10:
+                                    self.failed.emit(
+                                        "10 tiles failed in a row - check the API key, "
+                                        "the tile URL, and the internet connection.")
+                                    return
+                            self.progress.emit(
+                                done, total, f"{layer} z{z}  x{x} y{y}")
+                            time.sleep(self.delay)
+            self.finished_ok.emit(downloaded, skipped, failed)
+        except Exception as e:
+            self.failed.emit(f"Download error: {e}")
+
+
+
 class GroundControlStation(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2011,6 +2669,20 @@ class GroundControlStation(QMainWindow):
         self.armed = None
         self.mode_buttons = {}
         self.mission_planner_window = None
+        self.drone_lat = None
+        self.drone_lon = None
+        self.drone_heading = None
+        self.drone_alt = None
+        self.home_lat = None
+        self.home_lon = None
+        self.home_alt = None
+        self._last_heading_sent = None      # last angle pushed into the maps
+        self._last_heading_push = 0.0       # monotonic time of that push
+        self._auto_tile_started = False
+        self._auto_tile_attempts = 0
+        self._auto_tile_thread = None
+        self._auto_tile_refreshed = False
+        self._last_tile_status = 0.0
         self.param_rows = {}
         self.current_mode_name = None
         self.last_gps_sats = None
@@ -2029,6 +2701,122 @@ class GroundControlStation(QMainWindow):
 
         self._build_central_widget()
 
+        # No map on disk: just go and get one. An operator opening the GCS
+        # in the field with a blank map wants tiles, not a dialog. Delayed so
+        # the window is up and the log exists before it starts.
+        if not self.tiles_available:
+            QTimer.singleShot(1200, self.start_auto_tile_download)
+
+    # ----- automatic offline map download ----------------------------------
+    def tile_download_active(self):
+        """True while a tile download is running."""
+        return (self._auto_tile_thread is not None
+                and self._auto_tile_thread.isRunning())
+
+    def start_auto_tile_download(self):
+        """Fetch the configured coverage area with no prompt.
+
+        Runs at most once per session: if it fails because there is no
+        internet - the likely case in the field - it stays failed instead of
+        retrying in a loop. The Maps button remains for a manual retry, or
+        for a keyed source that covers a different area."""
+        if (not AUTO_TILE_DOWNLOAD or self.tiles_available
+                or self._auto_tile_started or self.tile_download_active()):
+            return
+        src = TILE_SOURCES.get(AUTO_TILE_SOURCE)
+        if src is None:
+            self.log_message(
+                f"Automatic map download skipped: unknown source "
+                f"'{AUTO_TILE_SOURCE}'", "error")
+            return
+        if src["needs_key"] and not AUTO_TILE_API_KEY:
+            self.log_message(
+                f"Automatic map download skipped: '{AUTO_TILE_SOURCE}' needs an "
+                "API key - set AUTO_TILE_API_KEY at the top of this file",
+                "warning")
+            return
+        self._auto_tile_started = True
+        self._auto_tile_attempts += 1
+
+        bounds = (COVERAGE_MIN_LAT, COVERAGE_MAX_LAT,
+                  COVERAGE_MIN_LON, COVERAGE_MAX_LON)
+        jobs = [("street", src["street"].replace("{key}", AUTO_TILE_API_KEY), "png"),
+                ("satellite", src["satellite"].replace("{key}", AUTO_TILE_API_KEY), "jpg")]
+        total = count_tiles(bounds, TILE_MIN_ZOOM, TILE_MAX_ZOOM) * len(jobs)
+        # the coarse zooms finish first and already give a usable map, so
+        # reload once they are in rather than waiting for the whole run
+        self._auto_tile_early = count_tiles(bounds, TILE_MIN_ZOOM,
+                                            min(TILE_MIN_ZOOM + 1, TILE_MAX_ZOOM))
+        out_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "map_tiles")
+        os.makedirs(out_dir, exist_ok=True)
+
+        self._auto_tile_thread = TileDownloadThread(
+            jobs, out_dir, bounds, TILE_MIN_ZOOM, TILE_MAX_ZOOM)
+        self._auto_tile_thread.progress.connect(self._on_auto_tile_progress)
+        self._auto_tile_thread.finished_ok.connect(self._on_auto_tile_finished)
+        self._auto_tile_thread.failed.connect(self._on_auto_tile_failed)
+        self._auto_tile_thread.start()
+        self.log_message(
+            f"No offline map found - downloading about {total:,} tiles "
+            f"(z{TILE_MIN_ZOOM}-{TILE_MAX_ZOOM}) in the background", "notice")
+
+    def _on_auto_tile_progress(self, done, total, message):
+        # the status bar is shared with connection messages, so do not
+        # repaint it faster than an operator can read
+        now = time.monotonic()
+        if now - self._last_tile_status >= 0.5:
+            self._last_tile_status = now
+            pct = (100.0 * done / total) if total else 0.0
+            self.statusBar().showMessage(
+                f"Downloading offline map: {done:,}/{total:,} tiles ({pct:.0f}%)")
+        if not self._auto_tile_refreshed and done >= self._auto_tile_early:
+            self._auto_tile_refreshed = True
+            self.refresh_offline_maps()
+
+    def _on_auto_tile_finished(self, downloaded, skipped, failed):
+        msg = (f"Offline map ready: {downloaded:,} tiles downloaded, "
+               f"{skipped:,} already present, {failed:,} failed")
+        self.statusBar().showMessage(msg)
+        self.log_message(msg, "warning" if failed else "success")
+        if downloaded:
+            self.refresh_offline_maps()
+
+    def _on_auto_tile_failed(self, message):
+        self.statusBar().showMessage(f"Offline map download stopped: {message}")
+        self.log_message(f"Automatic map download failed: {message}", "error")
+        # Most likely there was no connectivity yet. Allow a bounded number of
+        # retries so an operator who gets a link a few minutes later still ends
+        # up with a map, without hammering the tile server forever.
+        if self._auto_tile_attempts <= AUTO_TILE_RETRIES:
+            self._auto_tile_started = False
+            self.log_message(
+                f"Retrying the map download in {AUTO_TILE_RETRY_SECONDS}s "
+                f"(attempt {self._auto_tile_attempts + 1} of "
+                f"{AUTO_TILE_RETRIES + 1})", "notice")
+            QTimer.singleShot(AUTO_TILE_RETRY_SECONDS * 1000,
+                              self.start_auto_tile_download)
+
+    def refresh_offline_maps(self):
+        """Re-check the tile folder and reload both maps so newly downloaded
+        tiles appear without restarting the GCS."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        tiles_dir = os.path.join(here, "map_tiles")
+        self.tiles_available = (os.path.isdir(tiles_dir)
+                                and len(os.listdir(tiles_dir)) > 0)
+        self.map_ready = False
+        self.map_view.setHtml(build_map_html())
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.map_ready = False
+            self.mission_planner_window.map_view.setHtml(build_plan_map_html())
+            # _on_map_loaded calls sync_live_state, which redraws the drone
+            # and home markers the reload just wiped
+        # the marker is recreated by the reload, so re-send the last fix
+        if self.drone_lat is not None:
+            QTimer.singleShot(1200, lambda: self.update_position(
+                self.drone_lat, self.drone_lon))
+        self.log_message("Offline maps reloaded", "info")
+
     def _build_central_widget(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -2041,15 +2829,17 @@ class GroundControlStation(QMainWindow):
 
         self.main_stack = QStackedWidget()
         self.main_stack.addWidget(self._build_data_tab())
-        self.main_stack.addWidget(self._build_plan_tab())
-        self.main_stack.addWidget(self._build_parameter_tab())
+        # Plan, Parameter and Log each open in their OWN window (see
+        # _switch_tab). The main area always stays on the Data view; these
+        # three are launched as separate top-level windows, in that order.
+        self._tool_windows = {}          # index -> ToolWindow (lazily built)
         root.addWidget(self.main_stack, stretch=1)
 
         status_parts = ["Disconnected"]
         if self.tiles_available:
             status_parts.append("Offline map tiles loaded")
         else:
-            status_parts.append("No offline map tiles - run download_tiles.py once")
+            status_parts.append("No offline map tiles - downloading automatically")
         if not self.leaflet_available:
             status_parts.append("No offline map library - run download_leaflet.py once")
         self.statusBar().showMessage("  |  ".join(status_parts))
@@ -2227,6 +3017,162 @@ class GroundControlStation(QMainWindow):
         return None
 
     # ----- Tab bar -------------------------------------------------------------
+    # ----- Log tab: scrolling message log ---------------------------------
+    def _build_log_tab(self):
+        """A simple, read-only log screen. Every notable event the GUI
+        already receives - connection changes, mode changes, arm/disarm,
+        mission actions, and status messages from the vehicle - is written
+        here with a timestamp and a severity colour, newest at the bottom.
+
+        This is display-only: it shows what happened, it does not command
+        anything."""
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(8)
+
+        # header row: title + filter + controls
+        top = QHBoxLayout()
+        title = QLabel("Event Log")
+        title.setStyleSheet(f"color: {TEXT}; font-size: 15px; font-weight: bold;")
+        top.addWidget(title)
+        top.addStretch()
+
+        top.addWidget(self._field_label("Show"))
+        self.log_filter_combo = QComboBox()
+        self.log_filter_combo.addItems(["All", "Info+", "Warnings+", "Errors only"])
+        self.log_filter_combo.setStyleSheet(self._combo_style())
+        self.log_filter_combo.setFixedHeight(28)
+        self.log_filter_combo.currentIndexChanged.connect(self._reapply_log_filter)
+        top.addWidget(self.log_filter_combo)
+
+        self.log_autoscroll_chk = QCheckBox("Auto-scroll")
+        self.log_autoscroll_chk.setChecked(True)
+        self.log_autoscroll_chk.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        top.addWidget(self.log_autoscroll_chk)
+
+        clear_btn = QPushButton("Clear")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.setFixedHeight(28)
+        clear_btn.setStyleSheet(self._tab_button_style(active=False))
+        clear_btn.clicked.connect(self._clear_log)
+        top.addWidget(clear_btn)
+
+        save_btn = QPushButton("Save to File")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setFixedHeight(28)
+        save_btn.setStyleSheet(self._tab_button_style(active=False))
+        save_btn.clicked.connect(self._save_log)
+        top.addWidget(save_btn)
+
+        outer.addLayout(top)
+
+        # the log view itself
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)   # cap memory
+        self.log_view.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: #14110D; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 6px;"
+            f" font-family: 'Consolas','DejaVu Sans Mono',monospace;"
+            f" font-size: 12px; padding: 6px; }}")
+        outer.addWidget(self.log_view, stretch=1)
+
+        # Preserve any records collected before this window existed (or from
+        # a previous open), so closing/reopening the Log window keeps history.
+        prior = getattr(self, "_log_records", None)
+        self._log_records = prior if prior else []
+        self._log_min_severity = 0       # index from the filter combo
+
+        if self._log_records:
+            for ts, severity, text in self._log_records:
+                self._render_log_line(ts, severity, text)
+        else:
+            self.log_message("GUI started", "info")
+        return page
+
+    # severities: 0 debug/info, 1 notice, 2 warning, 3 error - higher = worse
+    _LOG_COLOURS = {
+        "debug":   "#7A8290",
+        "info":    "#C7CDD6",
+        "notice":  "#4D9FDC",
+        "success": "#37C871",
+        "warning": "#F5A623",
+        "error":   "#E5484D",
+    }
+    _LOG_RANK = {"debug": 0, "info": 0, "notice": 1, "success": 1,
+                 "warning": 2, "error": 3}
+    # filter combo index -> minimum rank shown
+    _LOG_FILTER_MIN = {0: -1, 1: 0, 2: 2, 3: 3}
+
+    def log_message(self, text, severity="info"):
+        """Central sink: append one timestamped line to the event log.
+        Safe to call before the Log tab is built (records are buffered)."""
+        ts = time.strftime("%H:%M:%S")
+        if not hasattr(self, "_log_records"):
+            # tab not built yet - stash so nothing is lost
+            self._pending_log = getattr(self, "_pending_log", [])
+            self._pending_log.append((ts, severity, text))
+            return
+        # flush anything buffered before the tab existed
+        if getattr(self, "_pending_log", None):
+            pending, self._pending_log = self._pending_log, []
+            for p in pending:
+                self._log_records.append(p)
+                self._render_log_line(*p)
+        self._log_records.append((ts, severity, text))
+        self._render_log_line(ts, severity, text)
+
+    def _render_log_line(self, ts, severity, text):
+        # The record is already in _log_records, and _build_log_tab replays
+        # that list on open - so when there is no view to draw into (window
+        # never opened, or dropped by a theme rebuild) we simply skip.
+        if not hasattr(self, "log_view"):
+            return
+        rank = self._LOG_RANK.get(severity, 0)
+        if rank < getattr(self, "_log_min_severity", 0):
+            return
+        colour = self._LOG_COLOURS.get(severity, self._LOG_COLOURS["info"])
+        tag = severity.upper()
+        safe = (text.replace("&", "&amp;").replace("<", "&lt;")
+                    .replace(">", "&gt;"))
+        html = (f'<span style="color:#6C7480;">{ts}</span> '
+                f'<span style="color:{colour};font-weight:bold;">'
+                f'[{tag}]</span> '
+                f'<span style="color:{colour};">{safe}</span>')
+        self.log_view.appendHtml(html)
+        if getattr(self, "log_autoscroll_chk", None) and \
+                self.log_autoscroll_chk.isChecked():
+            bar = self.log_view.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+    def _reapply_log_filter(self):
+        idx = self.log_filter_combo.currentIndex()
+        self._log_min_severity = self._LOG_FILTER_MIN.get(idx, -1)
+        self.log_view.clear()
+        for ts, severity, text in self._log_records:
+            self._render_log_line(ts, severity, text)
+
+    def _clear_log(self):
+        self._log_records = []
+        self.log_view.clear()
+        self.log_message("Log cleared", "info")
+
+    def _save_log(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save event log",
+            time.strftime("event_log_%Y%m%d_%H%M%S.txt"),
+            "Text files (*.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                for ts, severity, text in self._log_records:
+                    fh.write(f"{ts} [{severity.upper()}] {text}\n")
+            self.log_message(f"Log saved to {path}", "success")
+        except OSError as e:
+            self.log_message(f"Could not save log: {e}", "error")
+
     def _build_tab_bar(self):
         """Navigation on the LEFT (Data / Plan / Parameter - these switch
         tabs), flight ACTIONS on the RIGHT (Connect, Arm - these command
@@ -2243,7 +3189,7 @@ class GroundControlStation(QMainWindow):
 
         # ---- LEFT: tab labels ----
         self.tab_buttons = []
-        for i, name in enumerate(["Data", "Plan", "Parameter"]):
+        for i, name in enumerate(["Data", "Plan", "Parameter", "Log"]):
             btn = QPushButton(name)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(self._tab_button_style(active=(i == 0)))
@@ -2291,9 +3237,42 @@ class GroundControlStation(QMainWindow):
         )
 
     def _switch_tab(self, index):
-        self.main_stack.setCurrentIndex(index)
+        # index 0 = Data: the only real in-app view. It stays shown behind
+        # everything else. Indexes 1/2/3 (Plan/Parameter/Log) are ACTIONS
+        # that launch their own windows and leave the Data view in place.
+        if index == 0:
+            self.main_stack.setCurrentIndex(0)
+            self._highlight_tab(0)
+            return
+        self._open_tool_window(index)
+        # keep the button briefly highlighted, then fall back to Data so
+        # the bar reflects what the main area is actually showing
+        self._highlight_tab(0)
+
+    def _highlight_tab(self, index):
         for i, btn in enumerate(self.tab_buttons):
             btn.setStyleSheet(self._tab_button_style(active=(i == index)))
+
+    def _open_tool_window(self, index):
+        """Plan / Parameter / Log open as separate top-level windows.
+        Built lazily on first use, then reused (and just re-shown)."""
+        if index == 1:
+            # Plan keeps its dedicated MissionPlannerWindow
+            self.open_mission_planner()
+            return
+        win = self._tool_windows.get(index)
+        if win is None:
+            if index == 2:
+                content = self._build_parameter_tab()
+                title = "HIT - Parameters"
+            else:   # index == 3
+                content = self._build_log_tab()
+                title = "HIT - Event Log"
+            win = ToolWindow(title, content, self)
+            self._tool_windows[index] = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def toggle_arm(self):
         """One button for both actions: what it does depends on the
@@ -2339,6 +3318,63 @@ class GroundControlStation(QMainWindow):
         if name in ("street", "satellite"):
             self.current_layer = name
 
+    def _poll_goto_request(self):
+        """Detect a new right-click 'Go to this position' on the Data map."""
+        if not self.map_ready:
+            return
+        self.map_view.page().runJavaScript(
+            "getGotoRequest();", self._handle_goto_request)
+
+    def _handle_goto_request(self, result_json):
+        if not result_json:
+            return
+        try:
+            data = json.loads(result_json)
+        except (TypeError, ValueError):
+            return
+        seq = data.get("seq", 0)
+        if seq <= 0 or seq == getattr(self, "_last_goto_seq", 0):
+            return
+        self._last_goto_seq = seq
+        self._send_goto(data["lat"], data["lon"])
+
+    def _send_goto(self, lat, lon):
+        """Command the vehicle to fly to a clicked position (GUIDED)."""
+        if self.mav_thread is None:
+            self.statusBar().showMessage("Cannot go to position: not connected")
+            return
+        if not self.armed:
+            self.statusBar().showMessage("Cannot go to position: vehicle is not armed")
+            return
+        # goto holds the current altitude (relative). Fall back to 20 m if
+        # altitude has not been reported yet.
+        alt = getattr(self, "drone_alt", None)
+        if not isinstance(alt, (int, float)) or alt <= 0:
+            alt = 20.0
+
+        mode_note = ""
+        if self.current_mode_name and self.current_mode_name != "GUIDED":
+            mode_note = (f"\n\nVehicle is in {self.current_mode_name} mode. "
+                         "Go-to requires GUIDED; the command will switch it "
+                         "to GUIDED.")
+        reply = QMessageBox.question(
+            self, "Go To Position",
+            f"Fly to:\n  Lat {lat:.6f}\n  Lon {lon:.6f}\n  Alt {alt:.0f} m "
+            f"(current)" + mode_note + "\n\nProceed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        # ensure GUIDED, then send the goto
+        if self.current_mode_name != "GUIDED":
+            self.mav_thread.queue_set_mode(FLIGHT_MODE_NUMBERS["GUIDED"])
+        self.mav_thread.queue_goto(lat, lon, alt)
+        self.statusBar().showMessage(
+            f"Go to {lat:.5f}, {lon:.5f} at {alt:.0f} m sent")
+        self.log_message(f"Go-to commanded: {lat:.5f}, {lon:.5f} @ {alt:.0f} m",
+                         "notice")
+
     def set_map_layer(self, name):
         """Called by the map's own LayerControl (via the URL bridge) and
         on rebuild, so Python and the map stay in agreement."""
@@ -2367,8 +3403,27 @@ class GroundControlStation(QMainWindow):
         baud_text = self.baud_combo.currentText()
         ip_text = self.ip_edit.text()
         port_text = self.port_edit.text()
-        current_tab = self.main_stack.currentIndex()
         map_layer = self.current_layer
+
+        # Tool windows (Parameter / Log) hold widgets styled with the old
+        # palette; close and drop them so they rebuild fresh on next open.
+        for win in getattr(self, "_tool_windows", {}).values():
+            win._force_close = True
+            win.close()
+            win.deleteLater()
+        self._tool_windows = {}
+        # deleteLater() is DEFERRED - the C++ objects survive until the next
+        # event-loop turn, so these attributes stay set and hasattr() keeps
+        # returning True for them. The next parameter or log line arriving
+        # from the MAVLink thread would then hit a destroyed widget and raise
+        # "wrapped C/C++ object of type QTableWidget has been deleted".
+        # Drop the names now. The DATA behind them (last_known_params,
+        # _log_records) is deliberately kept, so both windows repopulate in
+        # full the next time they are opened.
+        for attr in ("param_table", "param_count_label", "param_filter_edit",
+                     "log_view", "log_filter_combo", "log_autoscroll_chk"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
         self._build_central_widget()
 
@@ -2378,7 +3433,6 @@ class GroundControlStation(QMainWindow):
         self.baud_combo.setCurrentText(baud_text)
         self.ip_edit.setText(ip_text)
         self.port_edit.setText(port_text)
-        self._switch_tab(current_tab)
         self.current_layer = map_layer
 
         # Restore connection-related status (thread itself never stopped)
@@ -2387,10 +3441,9 @@ class GroundControlStation(QMainWindow):
             self.connect_status_label.setText("\u25CF Connected")
             self.connect_status_label.setStyleSheet(f"color: {HIT_GOLD}; font-size: 9px;")
 
-        # Re-populate the parameter table from the last known values
+        # The parameter table was just dropped above; _build_parameter_tab
+        # re-seeds itself from last_known_params when the window is reopened.
         self.param_rows = {}
-        for name, value in self.last_known_params.items():
-            self.on_param_received(name, value)
 
     # ----- Data tab --------------------------------------------------------
     def _build_data_tab(self):
@@ -2458,7 +3511,31 @@ class GroundControlStation(QMainWindow):
                 self._layer_timer = QTimer(self)
                 self._layer_timer.timeout.connect(self._poll_map_layer)
                 self._layer_timer.start(1000)
+            # poll for right-click "Go to this position" requests
+            if getattr(self, "_goto_timer", None) is None:
+                self._last_goto_seq = 0
+                self._goto_timer = QTimer(self)
+                self._goto_timer.timeout.connect(self._poll_goto_request)
+                self._goto_timer.start(300)
             self.set_map_layer(self.current_layer)
+            # draw any mission waypoints that arrived before the map loaded
+            pending = getattr(self, "_pending_mission_wps", None)
+            if pending is not None:
+                self._pending_mission_wps = None
+                self.show_mission_waypoints(pending)
+
+    def show_mission_waypoints(self, waypoints):
+        """Draw (or clear) the mission waypoints on the Data map. Called by
+        the Plan screen when its waypoint list is committed with Write (or
+        read from the vehicle), so both maps show the same mission."""
+        wps = list(waypoints or [])
+        if not self.map_ready:
+            self._pending_mission_wps = wps    # draw once the Data map loads
+            return
+        self.map_view.page().runJavaScript("clearMissionWaypoints();")
+        for idx, wp in enumerate(wps, start=1):
+            self.map_view.page().runJavaScript(
+                f"addMissionWaypoint({idx}, {wp['lat']}, {wp['lon']});")
 
     def _panel_frame(self, title):
         frame = QFrame()
@@ -2932,6 +4009,10 @@ class GroundControlStation(QMainWindow):
     def open_mission_planner(self):
         if self.mission_planner_window is None:
             self.mission_planner_window = MissionPlannerWindow(self)
+            # home may have been reported long before this window existed
+            if self.home_lat is not None:
+                self.mission_planner_window.show_home(
+                    self.home_lat, self.home_lon, self.home_alt, source="vehicle")
         self.mission_planner_window.show()
         self.mission_planner_window.raise_()
         self.mission_planner_window.activateWindow()
@@ -2951,6 +4032,14 @@ class GroundControlStation(QMainWindow):
         top.addStretch()
         layout.addLayout(top)
 
+        # A copter reports 800+ parameters. Without a filter the operator is
+        # scrolling blind looking for one name.
+        self.param_filter_edit = QLineEdit()
+        self.param_filter_edit.setPlaceholderText("Filter by parameter name...")
+        self.param_filter_edit.setStyleSheet(self._edit_style())
+        self.param_filter_edit.textChanged.connect(self._apply_param_filter)
+        layout.addWidget(self.param_filter_edit)
+
         hint = QLabel("Double-click a value to edit it, then press Enter to send the new value to the vehicle.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         layout.addWidget(hint)
@@ -2962,6 +4051,10 @@ class GroundControlStation(QMainWindow):
         self.param_table.setStyleSheet(self._table_style())
         self.param_table.itemChanged.connect(self._on_param_table_edited)
         layout.addWidget(self.param_table, stretch=1)
+        # show any parameters already received before this window was opened
+        self.param_rows = {}
+        for name, value in self.last_known_params.items():
+            self.on_param_received(name, value)
         return tab
 
     def refresh_parameters(self):
@@ -2977,6 +4070,10 @@ class GroundControlStation(QMainWindow):
 
     def on_param_received(self, name, value):
         self.last_known_params[name] = value
+        # the Parameter window may not be open yet; values are cached in
+        # last_known_params and shown when it is first opened
+        if not hasattr(self, "param_table"):
+            return
         self.param_table.blockSignals(True)
         if name in self.param_rows:
             row = self.param_rows[name]
@@ -2990,6 +4087,21 @@ class GroundControlStation(QMainWindow):
         self.param_table.setItem(row, 1, QTableWidgetItem(str(value)))
         self.param_table.blockSignals(False)
         self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
+        # a row arriving while a filter is active must respect that filter
+        self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+
+    def _apply_param_filter(self, text, only_row=None):
+        if not hasattr(self, "param_table"):
+            return
+        needle = text.strip().upper()
+        rows = ([only_row] if only_row is not None
+                else range(self.param_table.rowCount()))
+        for row in rows:
+            item = self.param_table.item(row, 0)
+            if item is None:
+                continue
+            self.param_table.setRowHidden(
+                row, bool(needle) and needle not in item.text().upper())
 
     def _on_param_table_edited(self, item):
         if item.column() != 1:
@@ -3046,6 +4158,14 @@ class GroundControlStation(QMainWindow):
             self.mav_thread.mission_status.connect(self.on_mission_status)
             self.mav_thread.mission_downloaded.connect(self.on_mission_downloaded)
             self.mav_thread.param_received.connect(self.on_param_received)
+            # Optional backend capability: connect it only if this build's
+            # mavlink_thread actually emits HOME_POSITION.
+            if hasattr(self.mav_thread, "home_position"):
+                self.mav_thread.home_position.connect(self.on_home_position)
+            else:
+                self.log_message(
+                    "mavlink_thread has no home_position signal - the Plan "
+                    "screen cannot show the vehicle's real home", "warning")
             self.mav_thread.start()
         else:
             self.mav_thread.stop()
@@ -3074,6 +4194,19 @@ class GroundControlStation(QMainWindow):
 
     def on_status(self, text):
         self.statusBar().showMessage(text)
+        # mirror every status line into the event log with a severity
+        low = text.lower()
+        if text.startswith("Connection failed") or \
+                text.startswith("Connection lost"):
+            self.log_message(text, "error")
+        elif "fail" in low or "error" in low or "reject" in low:
+            self.log_message(text, "error")
+        elif "warn" in low or "prearm" in low:
+            self.log_message(text, "warning")
+        elif text == "Connected":
+            self.log_message("Connected to vehicle", "success")
+        else:
+            self.log_message(text, "info")
         if text == "Connected":
             self.connect_btn.setText("Disconnect")
             self.connect_status_label.setText("\u25CF Connected")
@@ -3084,6 +4217,7 @@ class GroundControlStation(QMainWindow):
 
     def on_mission_status(self, text):
         self.statusBar().showMessage(text)
+        self.log_message(f"Mission: {text}", "notice")
         if self.mission_planner_window is not None:
             self.mission_planner_window.on_mission_status(text)
 
@@ -3164,6 +4298,8 @@ class GroundControlStation(QMainWindow):
             self.info_box.set_value("Longitude", data["lon"])
         if "alt" in data:
             self.info_box.set_value("Altitude", f'{data["alt"]} m')
+            if isinstance(data["alt"], (int, float)):
+                self.drone_alt = float(data["alt"])
             self.horizon_widget.update_field(altitude=data["alt"])
         if "speed" in data:
             self.horizon_widget.update_field(speed=data["speed"])
@@ -3175,6 +4311,7 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(roll=data["roll"], pitch=data["pitch"])
         if "heading" in data:
             self.horizon_widget.update_field(heading=data["heading"])
+            self._push_drone_heading(data["heading"])
         if "vtol_state" in data:
             self.horizon_widget.update_field(vtol_state=data["vtol_state"])
         if "airspeed" in data:
@@ -3184,13 +4321,20 @@ class GroundControlStation(QMainWindow):
         if "wind_dir" in data:
             self.horizon_widget.update_field(wind_dir=data["wind_dir"])
         if "mode" in data:
+            if data["mode"] != self.current_mode_name:
+                self.log_message(f"Flight mode: {data['mode']}", "notice")
             self.current_mode_name = data["mode"]
             self.horizon_widget.update_field(mode=data["mode"])
             for name, btns in self.mode_buttons.items():
                 for btn in btns:
                     btn.setStyleSheet(self._mode_button_style(active=(name == data["mode"])))
         if "armed" in data:
-            self.armed = data["armed"]
+            new_armed = data["armed"]
+            if new_armed != self.armed:
+                self.log_message(
+                    "Vehicle ARMED" if new_armed else "Vehicle DISARMED",
+                    "warning" if new_armed else "notice")
+            self.armed = new_armed
             self.horizon_widget.update_field(armed=data["armed"])
             self._refresh_arm_button()
             if self.armed:
@@ -3202,8 +4346,51 @@ class GroundControlStation(QMainWindow):
 
     @pyqtSlot(float, float)
     def update_position(self, lat, lon):
+        self.drone_lat, self.drone_lon = lat, lon
+        hdg = ("null" if self.drone_heading is None
+               else f"{float(self.drone_heading):.1f}")
         if self.map_ready:
-            self.map_view.page().runJavaScript(f"updateDrone({lat}, {lon});")
+            self.map_view.page().runJavaScript(
+                f"updateDrone({lat}, {lon}, {hdg});")
+        # mirror the live marker onto the Plan map if it is open
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.update_drone_position(
+                lat, lon, self.drone_heading)
+            self.mission_planner_window.center_on_drone(lat, lon)
+
+    def on_home_position(self, lat, lon, alt):
+        """HOME_POSITION from the vehicle - the authoritative home."""
+        changed = (self.home_lat != lat or self.home_lon != lon)
+        self.home_lat, self.home_lon, self.home_alt = lat, lon, alt
+        if changed:
+            self.log_message(
+                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m AMSL", "notice")
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.show_home(lat, lon, alt, source="vehicle")
+
+    def _push_drone_heading(self, heading):
+        """Rotate the map icons to the vehicle's heading.
+
+        ATTITUDE/VFR_HUD can arrive at 10-50 Hz. Pushing every sample across
+        the Python->WebEngine bridge would flood it to redraw turns no one
+        can see, so send only on a visible change and never faster than
+        10 Hz. The icon's CSS transition smooths the gaps."""
+        if not isinstance(heading, (int, float)):
+            return
+        heading = float(heading) % 360.0
+        self.drone_heading = heading
+        now = time.monotonic()
+        if self._last_heading_sent is not None:
+            delta = abs(heading - self._last_heading_sent)
+            delta = min(delta, 360.0 - delta)    # 359 -> 1 deg is a 2 deg turn
+            if delta < 2.0 or (now - self._last_heading_push) < 0.1:
+                return
+        self._last_heading_sent = heading
+        self._last_heading_push = now
+        if self.map_ready:
+            self.map_view.page().runJavaScript(f"setDroneHeading({heading:.1f});")
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.set_drone_heading(heading)
 
     def set_flight_mode(self, mode_name):
         if self.mav_thread is None:
@@ -3260,6 +4447,19 @@ class GroundControlStation(QMainWindow):
             self.statusBar().showMessage(f"{name}: (real command sending comes in a later phase)")
 
     def closeEvent(self, event):
+        # Tool windows normally refuse to close (they just hide), so they
+        # must be told this is a real shutdown - otherwise they stay on
+        # screen after the main window is gone, backed by a stopped thread.
+        for win in getattr(self, "_tool_windows", {}).values():
+            win._force_close = True
+            win.close()
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.close()
+        # a tile download can easily still be running - stop it or the app
+        # hangs on exit waiting for the worker
+        if self._auto_tile_thread is not None and self._auto_tile_thread.isRunning():
+            self._auto_tile_thread.cancel()
+            self._auto_tile_thread.wait(3000)
         if self.mav_thread is not None:
             self.mav_thread.stop()
         # a probe may still be scanning sources - stop it first, or the

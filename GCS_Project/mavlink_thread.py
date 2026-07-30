@@ -80,6 +80,10 @@ class MavlinkThread(QThread):
     def queue_takeoff(self, altitude):
         self.command_queue.put(("takeoff", float(altitude)))
 
+    def queue_goto(self, lat, lon, alt):
+        """Fly to a position in GUIDED (right-click 'Go to this position')."""
+        self.command_queue.put(("goto", (float(lat), float(lon), float(alt))))
+
     # ----- thread body -----------------------------------------------------
     def run(self):
         self.status.emit("Connecting...")
@@ -163,6 +167,8 @@ class MavlinkThread(QThread):
                     self._do_set_mode(payload)
                 elif cmd == "takeoff":
                     self._do_takeoff(payload)
+                elif cmd == "goto":
+                    self._do_goto(*payload)
         except queue.Empty:
             pass
 
@@ -193,6 +199,18 @@ class MavlinkThread(QThread):
                              f"{'accepted' if r.get('accepted') else 'rejected (' + str(r.get('result')) + ')'}")
         except Exception as e:
             self.status.emit(f"Failed to send takeoff command: {e}")
+
+    def _do_goto(self, lat, lon, alt):
+        try:
+            self.status.emit(f"Go-to command sent ({lat:.5f}, {lon:.5f} @ {alt:.0f} m)")
+            r = self.bridge.goto(lat, lon, alt)
+            if isinstance(r, dict) and "accepted" in r:
+                self.status.emit("Go-to command "
+                                 f"{'accepted' if r.get('accepted') else 'rejected (' + str(r.get('result')) + ')'}")
+            else:
+                self.status.emit("Go-to command sent")
+        except Exception as e:
+            self.status.emit(f"Failed to send go-to command: {e}")
 
     def _do_mission_upload(self, waypoints):
         if not waypoints:
