@@ -236,6 +236,51 @@ class DroneClient(QObject):
         """Backfill FC status messages for the message console."""
         self._get("EVENTS", f"/events?since={since}", timeout=10)
 
+    def fetch_status(self):
+        """One-shot vehicle/connection snapshot -> command_result
+        ("STATUS", {...}). Live state normally arrives via the telemetry
+        signal; use this for an on-demand poll (e.g. before the WS opens)."""
+        self._get("STATUS", "/status", timeout=10)
+
+    # -------- flight logs --------
+    def list_logs(self):
+        """List backend flight logs -> command_result
+        ("LOGS", {"dir":.., "logs":[{"name","size"}, ...]})."""
+        self._get("LOGS", "/logs", timeout=10)
+
+    def download_log(self, name: str, save_to: str | None = None):
+        """Download one flight log by name (as returned by list_logs).
+
+        Result arrives on command_result as ("LOG_DOWNLOAD",
+        {"name":.., "size":.., "csv":.., "saved_to": <path or None>}).
+        Pass save_to to also write the CSV to disk. Errors -> error signal.
+        """
+        def work():
+            try:
+                r = requests.get(BACKEND + f"/logs/{name}", timeout=60)
+                if r.status_code != 200:
+                    try:
+                        detail = r.json().get("detail", r.text)
+                    except ValueError:
+                        detail = r.text
+                    self.error.emit(f"LOG_DOWNLOAD {name}: {detail}")
+                    return
+                csv = r.text
+                saved_to = None
+                if save_to:
+                    with open(save_to, "w", newline="", encoding="utf-8") as fh:
+                        fh.write(csv)
+                    saved_to = save_to
+                self.command_result.emit(
+                    "LOG_DOWNLOAD",
+                    {"name": name, "size": len(csv),
+                     "csv": csv, "saved_to": saved_to})
+            except requests.exceptions.RequestException as e:
+                self.error.emit(f"LOG_DOWNLOAD {name}: backend unreachable ({e})")
+            except OSError as e:
+                self.error.emit(f"LOG_DOWNLOAD {name}: could not save ({e})")
+        self._pool.start(_Job(work))
+
     # -------- missions --------
     def upload_mission(self, waypoints: list[dict]):
         """waypoints: [{"lat":.., "lon":.., "alt":..}, ...]"""
