@@ -1,0 +1,72 @@
+# HIT Integrated GCS — Documentation
+
+Welcome to the complete wiki for the **HIT Integrated Ground Control Station** — a
+PyQt6 desktop GCS for ArduPilot / MAVLink vehicles, with a focus on VTOL / QuadPlane
+aircraft.
+
+If you just want to get flying, jump to **[Getting started](getting-started.md)**.
+For how the pieces fit together, read the **[Architecture overview](architecture.md)**.
+
+---
+
+## Contents
+
+### Overview
+- [Getting started](getting-started.md) — install, run, and make your first connection.
+- [Architecture overview](architecture.md) — the single-process design, and how the
+  frontend and backend fit together.
+
+### Frontend
+- [Frontend guide](frontend.md) — the PyQt6 GUI: tabs, panels, widgets, map, and
+  camera, with links to the source.
+
+### Backend
+- [Backend guide](backend.md) — the MAVLink engine (`Bridge`) and the optional
+  FastAPI REST/WebSocket service.
+
+### User guide
+- [Connections](user-guide/connections.md) — Serial, TCP, and UDP links; SITL and
+  real radios.
+- [Flight control](user-guide/flight-control.md) — arm, modes, takeoff, go-to, RTL,
+  land, VTOL transition, and safety checks.
+- [Mission planning](user-guide/mission-planning.md) — waypoints, upload / download,
+  and mission files.
+- [Parameters](user-guide/parameters.md) — read, filter, edit, and write vehicle
+  parameters.
+- [Maps & offline tiles](user-guide/maps-and-offline-tiles.md) — online / offline
+  maps, the tile server, and the tile downloader.
+- [Camera & video](user-guide/camera-and-video.md) — USB, RTSP/HTTP, GStreamer,
+  snapshots, and recording.
+- [Telemetry & HUD](user-guide/telemetry-and-hud.md) — the synthetic horizon, tapes,
+  and status readouts.
+- [Logging](user-guide/logging.md) — the message log and filters.
+
+### Reference
+- [REST API](reference/rest-api.md) — every endpoint of the FastAPI backend variant.
+- [Configuration](reference/configuration.md) — `gcs_config.json` and environment
+  variables.
+- [MAVLink Bridge API](reference/mavlink-bridge-api.md) — the `Bridge` class methods
+  and the telemetry snapshot.
+
+### Development
+- [Build & packaging](development/build-and-packaging.md) — PyInstaller builds for
+  Windows and Linux.
+- [Testing with SITL](development/testing-with-sitl.md) — running against a simulated
+  vehicle.
+
+### Help
+- [Troubleshooting](troubleshooting.md) — common problems and fixes.
+
+---
+
+## External references
+
+This GCS is a MAVLink client for ArduPilot; the upstream projects are the source of
+truth for vehicle behaviour:
+
+- [ArduPilot documentation](https://ardupilot.org/ardupilot/) — the flight stack.
+- [ArduPlane / QuadPlane](https://ardupilot.org/plane/) — VTOL modes and tuning.
+- [Mission Planner](https://ardupilot.org/planner/) — the reference GCS and SITL.
+- [MAVLink](https://mavlink.io/) — the messaging protocol.
+- [pymavlink](https://github.com/ArduPilot/pymavlink) — the Python MAVLink library
+  this project builds on.
