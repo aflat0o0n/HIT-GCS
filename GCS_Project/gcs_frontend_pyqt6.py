@@ -2281,7 +2281,7 @@ class MissionPlannerWindow(QMainWindow):
 
         # Home is what RTL and failsafe fly to. Moving it is a safety-relevant
         # action, so it is confirmed - loudly if the vehicle is armed.
-        msg = (f"Set home to:\n\n  {lat:.7f}, {lon:.7f}\n  {alt:.2f} m AMSL\n\n"
+        msg = (f"Set home to:\n\n  {lat:.7f}, {lon:.7f}\n  {alt:.2f} m above home\n\n"
                "Return-to-launch and failsafe will fly here.")
         if main.armed:
             msg = "THE VEHICLE IS ARMED.\n\n" + msg
@@ -4364,7 +4364,7 @@ class GroundControlStation(QMainWindow):
         self.home_lat, self.home_lon, self.home_alt = lat, lon, alt
         if changed:
             self.log_message(
-                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m AMSL", "notice")
+                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m above home", "notice")
         if self.mission_planner_window is not None:
             self.mission_planner_window.show_home(lat, lon, alt, source="vehicle")
 
