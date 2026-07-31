@@ -9,7 +9,8 @@ public contract is IDENTICAL, so the GUI is unchanged:
               param_received(str, float), home_position(float,float,float)
     methods : queue_arm, queue_set_mode, queue_takeoff,
               queue_mission_upload, queue_mission_download,
-              queue_param_refresh, queue_param_set, queue_set_home, stop
+              queue_param_refresh, queue_param_set,
+              queue_set_home, queue_set_home_current, stop
     ctor    : MavlinkThread(connection_string, baud=None)
 
 What changes is underneath: instead of hand-rolling pymavlink, this delegates
@@ -87,10 +88,19 @@ class MavlinkThread(QThread):
         self.command_queue.put(("goto", (float(lat), float(lon), float(alt))))
 
     def queue_set_home(self, lat, lon, alt):
-        """Set the vehicle's home to an explicit position (Plan screen).
-        Home is what RTL/failsafe fly to, so this is a safety-relevant
-        command; the GUI confirms it before we ever get here."""
+        """Set the vehicle's home to an EXPLICIT position (Plan screen).
+        `alt` is AMSL (absolute), matching HOME_POSITION and DO_SET_HOME.
+        Home is what RTL/failsafe fly to and it re-datums the altitude
+        reference, so this is safety-relevant; the GUI confirms it and
+        refuses it in flight before we ever get here."""
         self.command_queue.put(("set_home", (float(lat), float(lon), float(alt))))
+
+    def queue_set_home_current(self):
+        """Set home to the vehicle's CURRENT position (use_current=True).
+        The safe primitive for 'home is where we are standing': the vehicle
+        uses its own AMSL altitude, so no altitude frame is ever guessed or
+        mixed on our side."""
+        self.command_queue.put(("set_home_current", None))
 
     # ----- thread body -----------------------------------------------------
     def run(self):
@@ -162,15 +172,15 @@ class MavlinkThread(QThread):
         it actually changes. The Bridge fills these once the vehicle streams
         HOME_POSITION (~0.5 Hz), so they stay None until then.
 
-        Altitude is reported in the GUI's frame - altitude-above-home, the same
-        relative frame as alt_rel and the waypoint/goto altitudes. Home is the
-        origin of that frame, so its relative altitude is 0. We deliberately do
-        NOT forward the AMSL value HOME_POSITION carries: in a field the rest of
-        the UI reads as relative, it would show up as a large absolute number."""
-        lat, lon = snap["home_lat"], snap["home_lon"]
+        Home altitude is AMSL (absolute): that is what HOME_POSITION carries
+        and what DO_SET_HOME expects, so the GUI's home field must be AMSL to
+        round-trip correctly. This is intentionally NOT the relative frame the
+        live-altitude readout uses - home is the datum that frame is measured
+        from, so a 'relative home altitude' would always be a meaningless 0."""
+        lat, lon, alt = snap["home_lat"], snap["home_lon"], snap["home_alt"]
         if lat is None or lon is None:
             return
-        home = (round(lat, 7), round(lon, 7), 0.0)
+        home = (round(lat, 7), round(lon, 7), round(alt or 0.0, 2))
         if home == self._last_home:
             return
         self._last_home = home
@@ -199,6 +209,8 @@ class MavlinkThread(QThread):
                     self._do_goto(*payload)
                 elif cmd == "set_home":
                     self._do_set_home(*payload)
+                elif cmd == "set_home_current":
+                    self._do_set_home_current()
         except queue.Empty:
             pass
 
@@ -244,9 +256,18 @@ class MavlinkThread(QThread):
 
     def _do_set_home(self, lat, lon, alt):
         try:
-            self.status.emit(f"Set-home command sent ({lat:.7f}, {lon:.7f} @ {alt:.2f} m)")
-            # use_current=False: send the explicit position the GUI supplied.
+            self.status.emit(f"Set-home command sent ({lat:.7f}, {lon:.7f} @ {alt:.2f} m AMSL)")
+            # use_current=False: send the explicit AMSL position the GUI supplied.
             r = self.bridge.set_home(False, lat, lon, alt)
+            self.status.emit("Set-home command "
+                             f"{'accepted' if r.get('accepted') else 'rejected (' + str(r.get('result')) + ')'}")
+        except Exception as e:
+            self.status.emit(f"Failed to send set-home command: {e}")
+
+    def _do_set_home_current(self):
+        try:
+            self.status.emit("Set-home (current position) command sent")
+            r = self.bridge.set_home(True)
             self.status.emit("Set-home command "
                              f"{'accepted' if r.get('accepted') else 'rejected (' + str(r.get('result')) + ')'}")
         except Exception as e:

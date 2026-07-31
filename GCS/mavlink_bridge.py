@@ -573,7 +573,16 @@ class Bridge:
     def set_home(self, use_current: bool, lat: float = 0.0, lon: float = 0.0, alt: float = 0.0) -> dict:
         """Set home position on the vehicle.
         use_current=True sets the current vehicle location as home.
-        use_current=False sets the home to the specified lat, lon, alt."""
+        use_current=False sets the home to the specified lat, lon, alt (AMSL).
+
+        Refused while armed: home is the datum relative altitude is measured
+        from, so moving it in flight makes the vehicle's height read wrong and
+        it can descend into terrain. This backstops the GUI's own in-flight
+        guard - a set-home must never reach an armed vehicle."""
+        if self.state.get("armed"):
+            return {"result": "REJECTED_ARMED", "accepted": False,
+                    "note": "Refusing to set home while armed "
+                            "(would re-datum altitude in flight)"}
         cmd = mavutil.mavlink.MAV_CMD_DO_SET_HOME
         return self._send_verified(cmd, lambda:
             self.master.mav.command_long_send(

@@ -2050,6 +2050,9 @@ class MissionPlannerWindow(QMainWindow):
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         fields.addWidget(alt_lbl)
         self.home_alt_edit = _compact("m", 56)
+        self.home_alt_edit.setToolTip(
+            "Home altitude in metres AMSL (absolute), not relative to takeoff. "
+            "This is the datum relative altitude is measured from.")
         fields.addWidget(self.home_alt_edit)
         fields.addStretch()
         home_v.addLayout(fields)
@@ -2254,14 +2257,44 @@ class MissionPlannerWindow(QMainWindow):
             self.status_label.setText("Home pick cancelled")
 
     def home_from_drone(self):
-        """Propose the vehicle's current fix as home - usually what an
-        operator means by 'home is where we are standing'."""
+        """Set home to the vehicle's CURRENT position (use_current=True).
+
+        This is the safe primitive for 'home is where we are standing': the
+        vehicle uses its own AMSL altitude, so we never guess an altitude or
+        mix the relative live-altitude frame with home's absolute one. (The
+        old version copied the drone's RELATIVE altitude into the AMSL home
+        field, which set home near sea level and re-datumed the vehicle.)
+        Refused in flight - home is a ground operation."""
         main = self.main_app
+        if main.mav_thread is None:
+            self.status_label.setText("Not connected - cannot set home")
+            return
         if main.drone_lat is None or main.drone_lon is None:
             self.status_label.setText("No GPS fix yet - cannot use the drone position")
             return
-        alt = main.drone_alt if main.drone_alt is not None else 0.0
-        self.show_home(main.drone_lat, main.drone_lon, alt, source="drone position")
+        if main.armed:
+            note = ("Vehicle is ARMED - refusing to set home in flight. "
+                    "Disarm first.")
+            self.status_label.setText(note)
+            main.log_message(note, "error")
+            return
+        if not hasattr(main.mav_thread, "queue_set_home_current"):
+            self.status_label.setText(
+                "This build's mavlink_thread has no queue_set_home_current()")
+            return
+        reply = QMessageBox.question(
+            self, "Confirm Set Home",
+            "Set home to the vehicle's current position?\n\n"
+            "Return-to-launch and failsafe will fly here.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        main.mav_thread.queue_set_home_current()
+        # The authoritative home - with the vehicle's real AMSL altitude -
+        # arrives shortly via HOME_POSITION and updates the fields/marker.
+        self.status_label.setText("Set-home (current position) sent to the vehicle")
+        main.log_message("Set home to current vehicle position requested", "warning")
 
     def send_home_to_vehicle(self):
         main = self.main_app
@@ -2278,22 +2311,26 @@ class MissionPlannerWindow(QMainWindow):
         if main.mav_thread is None:
             self.status_label.setText("Not connected - cannot set home")
             return
-
-        # Home is what RTL and failsafe fly to. Moving it is a safety-relevant
-        # action, so it is confirmed - loudly if the vehicle is armed.
-        msg = (f"Set home to:\n\n  {lat:.7f}, {lon:.7f}\n  {alt:.2f} m above home\n\n"
-               "Return-to-launch and failsafe will fly here.")
+        # Home is the datum relative altitude is measured from. Moving it in
+        # flight makes the vehicle's height read wrong and it can descend into
+        # terrain, so setting home is a ground-only operation - refuse while
+        # armed rather than merely warning.
         if main.armed:
-            msg = "THE VEHICLE IS ARMED.\n\n" + msg
-            reply = QMessageBox.warning(
-                self, "Confirm Set Home", msg,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-        else:
-            reply = QMessageBox.question(
-                self, "Confirm Set Home", msg,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
+            note = ("Vehicle is ARMED - refusing to set home in flight. "
+                    "Setting home re-datums the altitude reference and can "
+                    "drive the vehicle into terrain. Disarm first.")
+            self.status_label.setText(note)
+            main.log_message(note, "error")
+            return
+
+        # Home altitude is AMSL (absolute) - that is what the vehicle's
+        # HOME_POSITION reports and what DO_SET_HOME expects.
+        msg = (f"Set home to:\n\n  {lat:.7f}, {lon:.7f}\n  {alt:.2f} m AMSL\n\n"
+               "Return-to-launch and failsafe will fly here.")
+        reply = QMessageBox.question(
+            self, "Confirm Set Home", msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
 
@@ -2301,15 +2338,14 @@ class MissionPlannerWindow(QMainWindow):
         # rather than silently doing nothing.
         if not hasattr(main.mav_thread, "queue_set_home"):
             note = ("This build's mavlink_thread has no queue_set_home() - "
-                    "home was NOT sent to the vehicle. See the note in "
-                    "send_home_to_vehicle().")
+                    "home was NOT sent to the vehicle.")
             self.status_label.setText(note)
             main.log_message(note, "error")
             return
         main.mav_thread.queue_set_home(lat, lon, alt)
         self.show_home(lat, lon, alt, source="sent, awaiting confirmation")
         self.status_label.setText("Set-home command sent to the vehicle")
-        main.log_message(f"Set home requested: {lat:.7f}, {lon:.7f}, {alt:.2f} m", "warning")
+        main.log_message(f"Set home requested: {lat:.7f}, {lon:.7f}, {alt:.2f} m AMSL", "warning")
 
     def _sync_to_data_map(self):
         """Mirror the current mission waypoints onto the main Data map, so
@@ -4364,7 +4400,7 @@ class GroundControlStation(QMainWindow):
         self.home_lat, self.home_lon, self.home_alt = lat, lon, alt
         if changed:
             self.log_message(
-                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m above home", "notice")
+                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m AMSL", "notice")
         if self.mission_planner_window is not None:
             self.mission_planner_window.show_home(lat, lon, alt, source="vehicle")
 
