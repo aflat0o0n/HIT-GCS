@@ -33,6 +33,7 @@ import threading
 import http.server
 import urllib.request
 import urllib.error
+import struct
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton,
@@ -2045,7 +2046,7 @@ class MissionPlannerWindow(QMainWindow):
         alt_lbl = self._field_label("Alt"); alt_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         fields.addWidget(alt_lbl)
-        self.home_alt_edit = _compact("m", 56)
+        self.home_alt_edit = _compact("m AMSL", 76)
         fields.addWidget(self.home_alt_edit)
         fields.addStretch()
         home_v.addLayout(fields)
@@ -2256,8 +2257,12 @@ class MissionPlannerWindow(QMainWindow):
         if main.drone_lat is None or main.drone_lon is None:
             self.status_label.setText("No GPS fix yet - cannot use the drone position")
             return
-        alt = main.drone_alt if main.drone_alt is not None else 0.0
-        self.show_home(main.drone_lat, main.drone_lon, alt, source="drone position")
+        if main.drone_alt_amsl is None:
+            self.status_label.setText(
+                "No AMSL altitude from the vehicle yet - waiting for GPS altitude")
+            return
+        self.show_home(main.drone_lat, main.drone_lon, main.drone_alt_amsl,
+                       source="drone position")
 
     def send_home_to_vehicle(self):
         main = self.main_app
@@ -2534,7 +2539,41 @@ TILE_SOURCES = {
         "note": "OSM's tile policy forbids bulk downloads - keep the area small.",
     },
 }
+TERRAIN_DIR = "terrain"
 
+
+def terrain_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), TERRAIN_DIR)
+
+
+def _hgt_path(lat, lon):
+    """terrain/N33E072.hgt for a point in that 1x1 degree cell."""
+    lat0, lon0 = math.floor(lat), math.floor(lon)
+    return os.path.join(
+        terrain_dir(),
+        f"{'N' if lat0 >= 0 else 'S'}{abs(lat0):02d}"
+        f"{'E' if lon0 >= 0 else 'W'}{abs(lon0):03d}.hgt")
+
+
+def terrain_elevation(lat, lon):
+    """Ground height in metres AMSL at a point, or None if not known."""
+    path = _hgt_path(lat, lon)
+    try:
+        size = os.path.getsize(path)
+        side = int(round(math.sqrt(size / 2.0)))
+        if side * side * 2 != size:
+            return None                      # not a square .hgt grid
+        lat0, lon0 = math.floor(lat), math.floor(lon)
+        row = int(round((lat0 + 1 - lat) * (side - 1)))
+        col = int(round((lon - lon0) * (side - 1)))
+        row = min(max(row, 0), side - 1)
+        col = min(max(col, 0), side - 1)
+        with open(path, "rb") as f:
+            f.seek(2 * (row * side + col))
+            value = struct.unpack(">h", f.read(2))[0]
+        return None if value == -32768 else float(value)    # -32768 = void
+    except Exception:
+        return None                          # missing tile, short read, etc.
 
 def deg2num(lat, lon, zoom):
     """Lat/lon -> slippy-map tile X/Y at a zoom level (standard Web Mercator)."""
@@ -2669,6 +2708,7 @@ class GroundControlStation(QMainWindow):
         self.drone_lon = None
         self.drone_heading = None
         self.drone_alt = None
+        self.drone_alt_amsl = None
         self.home_lat = None
         self.home_lon = None
         self.home_alt = None
@@ -4292,10 +4332,16 @@ class GroundControlStation(QMainWindow):
             self.info_box.set_value("Latitude", data["lat"])
         if "lon" in data:
             self.info_box.set_value("Longitude", data["lon"])
+        if "alt_amsl" in data and isinstance(data["alt_amsl"], (int, float)):
+            self.drone_alt_amsl = float(data["alt_amsl"])
         if "alt" in data:
-            self.info_box.set_value("Altitude", f'{data["alt"]} m')
             if isinstance(data["alt"], (int, float)):
                 self.drone_alt = float(data["alt"])
+            if self.drone_alt_amsl is not None:
+                self.info_box.set_value(
+                    "Altitude", f'{data["alt"]} m  ({self.drone_alt_amsl:.0f} AMSL)')
+            else:
+                self.info_box.set_value("Altitude", f'{data["alt"]} m')
             self.horizon_widget.update_field(altitude=data["alt"])
         if "speed" in data:
             self.horizon_widget.update_field(speed=data["speed"])
@@ -4360,7 +4406,7 @@ class GroundControlStation(QMainWindow):
         self.home_lat, self.home_lon, self.home_alt = lat, lon, alt
         if changed:
             self.log_message(
-                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m above home", "notice")
+                f"Home position: {lat:.7f}, {lon:.7f}, {alt:.2f} m AMSL", "notice")
         if self.mission_planner_window is not None:
             self.mission_planner_window.show_home(lat, lon, alt, source="vehicle")
 

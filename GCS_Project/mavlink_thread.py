@@ -141,36 +141,40 @@ class MavlinkThread(QThread):
             "vtol_state": _VTOL_STATE_NUM.get(vtol, 0),
             "mode": snap["mode"],
             "armed": snap["armed"],
+            "home_lat": snap["home_lat"],
+            "home_lon": snap["home_lon"],
+            "home_alt": snap["home_alt"],
         }
         lat, lon, alt = snap["lat"], snap["lon"], snap["alt_rel"]
         if lat or lon:
             out["lat"] = round(lat, 6)
             out["lon"] = round(lon, 6)
             out["alt"] = round(alt, 1)
+            amsl = snap.get("alt_amsl")
+            out["alt_amsl"] = None if amsl is None else round(amsl, 1)
 
         delta = {k: v for k, v in out.items()
                  if self._last.get(k, object()) != v}
         if not delta:
             return
+        if any(k in delta for k in ("home_lat", "home_lon", "home_alt")):
+            for k in ("home_lat", "home_lon", "home_alt"):
+                delta[k] = out[k]
         self._last.update(delta)
         self.telemetry.emit(delta)
         if ("lat" in delta or "lon" in delta) and (lat or lon):
             self.position.emit(lat, lon)
 
     def _emit_home(self, snap):
-        """Forward the vehicle's HOME_POSITION to the GUI, emitting only when
-        it actually changes. The Bridge fills these once the vehicle streams
-        HOME_POSITION (~0.5 Hz), so they stay None until then.
-
-        Altitude is reported in the GUI's frame - altitude-above-home, the same
-        relative frame as alt_rel and the waypoint/goto altitudes. Home is the
-        origin of that frame, so its relative altitude is 0. We deliberately do
-        NOT forward the AMSL value HOME_POSITION carries: in a field the rest of
-        the UI reads as relative, it would show up as a large absolute number."""
         lat, lon = snap["home_lat"], snap["home_lon"]
+        alt = snap["home_alt"]
         if lat is None or lon is None:
             return
-        home = (round(lat, 7), round(lon, 7), 0.0)
+        # AMSL, not relative: this value is round-tripped back into
+        # DO_SET_HOME, whose param7 is altitude above MEAN SEA LEVEL.
+        # Emitting 0.0 here would set home to sea level on the next Set.
+        home = (round(lat, 7), round(lon, 7),
+                0.0 if alt is None else round(alt, 2))
         if home == self._last_home:
             return
         self._last_home = home
