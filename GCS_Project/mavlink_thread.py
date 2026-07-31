@@ -160,11 +160,17 @@ class MavlinkThread(QThread):
     def _emit_home(self, snap):
         """Forward the vehicle's HOME_POSITION to the GUI, emitting only when
         it actually changes. The Bridge fills these once the vehicle streams
-        HOME_POSITION (~0.5 Hz), so they stay None until then."""
-        lat, lon, alt = snap["home_lat"], snap["home_lon"], snap["home_alt"]
+        HOME_POSITION (~0.5 Hz), so they stay None until then.
+
+        Altitude is reported in the GUI's frame - altitude-above-home, the same
+        relative frame as alt_rel and the waypoint/goto altitudes. Home is the
+        origin of that frame, so its relative altitude is 0. We deliberately do
+        NOT forward the AMSL value HOME_POSITION carries: in a field the rest of
+        the UI reads as relative, it would show up as a large absolute number."""
+        lat, lon = snap["home_lat"], snap["home_lon"]
         if lat is None or lon is None:
             return
-        home = (round(lat, 7), round(lon, 7), round(alt or 0.0, 2))
+        home = (round(lat, 7), round(lon, 7), 0.0)
         if home == self._last_home:
             return
         self._last_home = home
