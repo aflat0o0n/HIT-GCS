@@ -2626,6 +2626,8 @@ TILE_SOURCES = {
         "note": "OSM's tile policy forbids bulk downloads - keep the area small.",
     },
 }
+UI_SCALE = 1.2
+
 TERRAIN_DIR = "terrain"
 
 
@@ -4672,6 +4674,8 @@ def _set_windows_app_id():
 
 def main():
     _set_windows_app_id()
+    # Must be set before the QApplication is constructed - Qt reads it once.
+    os.environ.setdefault("QT_SCALE_FACTOR", str(UI_SCALE))
     app = QApplication(sys.argv)
     app.setApplicationName("HIT Ground Control Station")
     app.setWindowIcon(app_icon())
