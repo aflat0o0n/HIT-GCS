@@ -135,7 +135,7 @@ class Bridge:
         self._supervising = False
         self._start_time = time.time()
         self.state = {
-            "lat": 0.0, "lon": 0.0, "alt_rel": 0.0,
+            "lat": 0.0, "lon": 0.0, "alt_rel": 0.0, "alt_amsl": None,
             "mode": None, "armed": False,
             "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
             "groundspeed": 0.0, "airspeed": 0.0, "climb": 0.0,
@@ -248,6 +248,7 @@ class Bridge:
                 self.state["lat"] = msg.lat / 1e7
                 self.state["lon"] = msg.lon / 1e7
                 self.state["alt_rel"] = msg.relative_alt / 1000.0
+                self.state["alt_amsl"] = msg.alt / 1000.0
                 self.state["heading"] = msg.hdg / 100.0
                 self._log_row()
             elif t == "ATTITUDE":
@@ -344,7 +345,7 @@ class Bridge:
             return [e for e in self._events if e["seq"] > seq]
 
     # ------------- flight logging (CSV per armed flight) -------------
-    _LOG_FIELDS = ["time", "lat", "lon", "alt_rel", "mode", "armed",
+    _LOG_FIELDS = ["time", "lat", "lon", "alt_rel", "alt_amsl", "mode", "armed",
                    "roll", "pitch", "yaw", "groundspeed", "airspeed",
                    "climb", "throttle", "heading", "battery_v",
                    "battery_pct", "gps_fix_name", "satellites",
