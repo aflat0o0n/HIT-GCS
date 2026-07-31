@@ -43,7 +43,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QPlainTextEdit,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPointF, QRectF
-from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient
+from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from pymavlink import mavutil
@@ -1904,10 +1904,76 @@ class MapOverlayContainer(QWidget):
         super().showEvent(event)
 
 
+def app_icon():
+    """The HIT logo as a window icon, loaded once. Every top-level window sets
+    it: on Windows each of these windows owns a taskbar button, and a button
+    without an icon is just a blank square in the operator's taskbar."""
+    global _APP_ICON
+    if _APP_ICON is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        _APP_ICON = QIcon()
+        for path in [os.path.join(here, "assets", "hit_logo.png"),
+                     os.path.join(here, "hit_logo.png")]:
+            if os.path.exists(path):
+                pm = QPixmap(path)
+                if not pm.isNull():
+                    _APP_ICON = QIcon(pm)
+                    break
+    return _APP_ICON
+
+
+_APP_ICON = None
+
+# Flags shared by every sub-window (Plan / Parameter / Log). Deliberately NOT
+# Qt::Tool and deliberately UNPARENTED at construction: a tool window, or a
+# window owned by the main window, is skipped by the Windows taskbar, so it
+# gets no button and no Aero-peek thumbnail and cannot be Alt-Tabbed to on its
+# own. These are full top-level windows instead - each one its own taskbar
+# entry with a live preview, minimisable and stackable independently of the
+# main GCS window.
+SUBWINDOW_FLAGS = (
+    Qt.WindowType.Window
+    | Qt.WindowType.WindowMinimizeButtonHint
+    | Qt.WindowType.WindowMaximizeButtonHint
+    | Qt.WindowType.WindowCloseButtonHint
+)
+
+
+def present_window(win):
+    """Bring a sub-window to the operator, from whatever state it is in.
+
+    Not showNormal(): that would un-maximise a window the operator had
+    maximised. Clearing only the minimised bit keeps everything else."""
+    if win.isMinimized():
+        win.setWindowState(
+            (win.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+
+
+def _refresh_main_tabs(main_app):
+    """Ask the main window to restyle its tab bar. Called from the child
+    windows' show/hide events, which can also fire while the application is
+    tearing down - so a half-built or already-gone main window is ignored
+    rather than allowed to raise during shutdown."""
+    refresh = getattr(main_app, "_refresh_tab_highlights", None)
+    if refresh is None:
+        return
+    try:
+        refresh()
+    except RuntimeError:
+        pass
+
+
 class ToolWindow(QMainWindow):
-    """A lightweight top-level window that hosts one tab's content widget
+    """An independent native window that hosts one tab's content widget
     (the Parameter table, or the Log view). It lets Plan / Parameter / Log
-    open as separate windows while the main window stays on the Data view.
+    open as separate windows - each with its own taskbar button, preview
+    thumbnail and Alt-Tab entry - while the main window stays on the Data
+    view. They are ordinary windows: they can be minimised, maximised, sent
+    behind the main window, or moved to another monitor or virtual desktop.
 
     The content widget is still built by the main window's _build_* method,
     so all its attributes (param_table, log_view, ...) and signal wiring
@@ -1915,15 +1981,20 @@ class ToolWindow(QMainWindow):
     in-app stack. Closing hides the window so it can be reopened cheaply."""
 
     def __init__(self, title, content, main_app):
-        # Tool + a parent = a floating utility window: it hovers above the
-        # main GCS window instead of sinking behind it the moment the map is
-        # clicked, and it gets no separate taskbar entry. It is still a real
-        # window, so it can be dragged onto a second monitor.
-        super().__init__(main_app)
+        # No Qt parent: this is an independent top-level window with its own
+        # taskbar button and preview thumbnail (see SUBWINDOW_FLAGS). main_app
+        # is kept as a plain attribute for the data and signals it provides -
+        # it is NOT this window's owner, so Python must hold the reference
+        # (the main window keeps it in _tool_windows) or it would be
+        # garbage-collected the moment it is built.
+        super().__init__()
         self.main_app = main_app
         self.setWindowTitle(title)
-        self.setWindowFlags(
-            Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(SUBWINDOW_FLAGS)
+        self.setWindowIcon(app_icon())
+        # Unparented windows count towards "last window closed"; without this
+        # the whole GCS would quit if this happened to be the last one shut.
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.resize(900, 620)
         self._force_close = False
         holder = QWidget()
@@ -1946,6 +2017,17 @@ class ToolWindow(QMainWindow):
         event.ignore()
         self.hide()
 
+    # Keep the tab bar showing which of these windows are currently open.
+    # Minimizing does NOT fire hideEvent, so a parked window stays marked
+    # open - which is also the hint for how to get it back.
+    def showEvent(self, event):
+        super().showEvent(event)
+        _refresh_main_tabs(self.main_app)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        _refresh_main_tabs(self.main_app)
+
 
 class MissionPlannerWindow(QMainWindow):
     """Standalone mission planning window: click-to-add waypoints on a map,
@@ -1953,12 +2035,15 @@ class MissionPlannerWindow(QMainWindow):
     to a file - matching real Mission Planner's Plan screen workflow."""
 
     def __init__(self, main_app):
-        # Same floating semantics as ToolWindow above.
-        super().__init__(main_app)
+        # Independent top-level window, same as ToolWindow above: own taskbar
+        # button, own thumbnail, no Qt parent (the main window holds the
+        # reference in mission_planner_window).
+        super().__init__()
         self.main_app = main_app  # gives access to main_app.mav_thread
         self.setWindowTitle("HIT - Mission Planning")
-        self.setWindowFlags(
-            Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(SUBWINDOW_FLAGS)
+        self.setWindowIcon(app_icon())
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.resize(1100, 700)
         self.waypoints = []
         self._last_click_seq = 0
@@ -2121,6 +2206,7 @@ class MissionPlannerWindow(QMainWindow):
         # window opened between two pushes would otherwise sit at 0 until the
         # aircraft next turns. Pull the current state on open.
         self.sync_live_state()
+        _refresh_main_tabs(self.main_app)
 
     def sync_live_state(self):
         """Re-apply drone position, heading and home marker from the main
@@ -2143,6 +2229,7 @@ class MissionPlannerWindow(QMainWindow):
     def hideEvent(self, event):
         self.click_poll_timer.stop()
         super().hideEvent(event)
+        _refresh_main_tabs(self.main_app)
 
     # ----- small style helpers (mirroring the main window's look) --------
     def _field_label(self, text):
@@ -2697,6 +2784,7 @@ class GroundControlStation(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("HIT - Ground Control Station")
+        self.setWindowIcon(app_icon())
         self.resize(1300, 820)
         self.mav_thread = None
         self.map_ready = False
@@ -2880,6 +2968,9 @@ class GroundControlStation(QMainWindow):
             status_parts.append("No offline map library - run download_leaflet.py once")
         self.statusBar().showMessage("  |  ".join(status_parts))
         self.setStyleSheet(f"background-color: {BG};")
+        # A theme rebuild re-creates this bar while the Plan window may still
+        # be open; re-apply the open-window marks to the new buttons.
+        self._refresh_tab_highlights()
 
     # ----- Header ------------------------------------------------------------
     def _build_header(self):
@@ -3260,11 +3351,22 @@ class GroundControlStation(QMainWindow):
 
         return bar
 
-    def _tab_button_style(self, active):
+    def _tab_button_style(self, active, open_window=False):
         if active:
             return (
                 f"QPushButton {{ background-color: {HIT_RED}; color: white; border: none;"
                 f" padding: 5px 16px; border-radius: 4px; font-size: 12px; font-weight: bold; }}"
+            )
+        if open_window:
+            # This tab's window is open (possibly minimized): outlined, not
+            # filled, so it reads as "already up" without being confused with
+            # the Data view the main area is actually showing. Padding is one
+            # pixel short to absorb the border and keep the row aligned.
+            return (
+                f"QPushButton {{ background-color: transparent; color: {HIT_RED};"
+                f" border: 1px solid {HIT_RED}; padding: 4px 15px; border-radius: 4px;"
+                f" font-size: 12px; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {PANEL}; }}"
             )
         return (
             f"QPushButton {{ background-color: transparent; color: {TEXT_MUTED}; border: none;"
@@ -3278,16 +3380,27 @@ class GroundControlStation(QMainWindow):
         # that launch their own windows and leave the Data view in place.
         if index == 0:
             self.main_stack.setCurrentIndex(0)
-            self._highlight_tab(0)
+            self._refresh_tab_highlights()
             return
         self._open_tool_window(index)
-        # keep the button briefly highlighted, then fall back to Data so
-        # the bar reflects what the main area is actually showing
-        self._highlight_tab(0)
+        self._refresh_tab_highlights()
 
-    def _highlight_tab(self, index):
+    def _tool_window_for(self, index):
+        """The window a tab launches, or None if it was never built."""
+        if index == 1:
+            return getattr(self, "mission_planner_window", None)
+        return getattr(self, "_tool_windows", {}).get(index)
+
+    def _refresh_tab_highlights(self):
+        """Data is always what the main area shows, so it stays filled. Plan /
+        Parameter / Log are outlined while their own window is open - a
+        minimized window still counts as open, and clicking its tab is how the
+        operator gets it back."""
         for i, btn in enumerate(self.tab_buttons):
-            btn.setStyleSheet(self._tab_button_style(active=(i == index)))
+            win = self._tool_window_for(i)
+            btn.setStyleSheet(self._tab_button_style(
+                active=(i == 0),
+                open_window=win is not None and win.isVisible()))
 
     def _open_tool_window(self, index):
         """Plan / Parameter / Log open as separate top-level windows.
@@ -3306,9 +3419,9 @@ class GroundControlStation(QMainWindow):
                 title = "HIT - Event Log"
             win = ToolWindow(title, content, self)
             self._tool_windows[index] = win
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        # The window may be minimised on the taskbar or buried behind the main
+        # window; either way the tab button brings it back.
+        present_window(win)
 
     def toggle_arm(self):
         """One button for both actions: what it does depends on the
@@ -4049,9 +4162,7 @@ class GroundControlStation(QMainWindow):
             if self.home_lat is not None:
                 self.mission_planner_window.show_home(
                     self.home_lat, self.home_lon, self.home_alt, source="vehicle")
-        self.mission_planner_window.show()
-        self.mission_planner_window.raise_()
-        self.mission_planner_window.activateWindow()
+        present_window(self.mission_planner_window)
 
     # ----- Parameter tab: live vehicle parameters ---------------------------
     def _build_parameter_tab(self):
@@ -4542,8 +4653,28 @@ def _install_crash_guard():
     sys.excepthook = hook
 
 
+def _set_windows_app_id():
+    """Give the process its own taskbar identity on Windows.
+
+    Without this every window we open is grouped under the host interpreter
+    (python.exe) and inherits its icon. With it, the GCS window and each
+    sub-window appear as GCS taskbar buttons - grouped under this app, each
+    with its own live preview thumbnail. No-op off Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "HIT.GroundControlStation")
+    except Exception:
+        pass    # cosmetic only - never block startup over a taskbar icon
+
+
 def main():
+    _set_windows_app_id()
     app = QApplication(sys.argv)
+    app.setApplicationName("HIT Ground Control Station")
+    app.setWindowIcon(app_icon())
     _install_crash_guard()
     window = GroundControlStation()
     window.show()
