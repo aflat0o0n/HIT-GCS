@@ -1,0 +1,90 @@
+# Mission planning
+
+[← Documentation home](../Home.md) · [User guide](../Home.md#user-guide)
+
+The **Plan** tab opens the **Mission Planning window** (`MissionPlannerWindow`), a
+dedicated editor for building, editing, and transferring waypoint missions. It has its
+own map, so you can keep the Data tab's live view open behind it.
+
+---
+
+## Building a mission
+
+### Add waypoints
+
+- **Click the map** to drop a waypoint at that point (`add_waypoint`, default altitude
+  20 m).
+- Waypoints appear in an **editable table** (`_refresh_wp_table`) with sequence,
+  latitude, longitude, and altitude columns.
+
+### Edit waypoints
+
+- **Edit any cell** in the table to change a waypoint's lat / lon / alt
+  (`_on_wp_table_edited`); the map markers redraw (`_redraw_markers`).
+- **Drag a marker** on the map to move a waypoint (`_on_waypoint_dragged`).
+- **Select** a table row to highlight the matching marker (`_on_wp_selected`).
+- **Delete** a waypoint (`delete_waypoint`) or **Clear** the whole plan
+  (`clear_waypoints`).
+
+---
+
+## Home position
+
+The window has compact home-position controls:
+
+| Action | Method |
+| --- | --- |
+| Show the current home | `show_home` |
+| Pick home on the map | `toggle_home_pick` |
+| Use the drone's current position as home | `home_from_drone` |
+| Send a new home to the vehicle | `send_home_to_vehicle` |
+
+Home can be sourced from the vehicle or set by the operator, then written to the
+aircraft.
+
+---
+
+## Transferring the mission
+
+### Write (upload) to the vehicle
+
+**Write** uploads the current waypoint list to the aircraft (`write_mission` →
+`Bridge.mission_upload`). Upload is **verified**: progress is reported per waypoint
+(`on_mission_status`) and the vehicle acknowledges the count. Because upload shares the
+single telemetry connection, it is queued rather than opening a second link.
+
+### Read (download) from the vehicle
+
+**Read** downloads the mission currently stored on the vehicle (`read_mission` →
+`Bridge.mission_download`), populating the table and map
+(`on_mission_downloaded`). The home item (seq 0) is dropped from the editable list.
+
+### Start the mission
+
+Switch to **Auto** mode (see [Flight control](flight-control.md)) — or use the engine's
+`mission_start` — to begin flying the uploaded mission.
+
+---
+
+## Mission files
+
+Missions can be saved to and loaded from disk:
+
+- **Load** a mission file (`browse_file` / `load_mission_file`).
+- **Save** the current plan to a file (`save_mission_file`).
+
+This lets you prepare missions ahead of time and reuse them across sessions.
+
+---
+
+## Live vehicle on the plan map
+
+While planning, the window can still track the aircraft: `update_drone_position` /
+`set_drone_heading` draw the live vehicle marker, and `center_on_drone` re-centres the
+plan map on it. `sync_live_state` keeps the window in step with the main app when it is
+shown.
+
+---
+
+Related: [Flight control](flight-control.md) · [Parameters](parameters.md) ·
+[MAVLink Bridge API](../reference/mavlink-bridge-api.md)
