@@ -212,14 +212,12 @@ DATA_MAP_HTML_TEMPLATE = """
 <body>
   <div id="map"></div>
   <script>
-    var map = L.map('map').setView([__CENTER_LAT__, __CENTER_LON__], 13);
+    var map = L.map('map', { attributionControl: false }).setView([__CENTER_LAT__, __CENTER_LON__], 13);
     var streetLayer = L.tileLayer('http://127.0.0.1:__PORT__/map_tiles/street/{z}/{x}/{y}.png', {
-        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__,
-        attribution: 'Offline map - MapTiler'
+        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__
     });
     var satelliteLayer = L.tileLayer('http://127.0.0.1:__PORT__/map_tiles/satellite/{z}/{x}/{y}.jpg', {
-        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__,
-        attribution: 'Offline satellite - MapTiler'
+        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__
     });
     streetLayer.addTo(map);
     var activeLayer = 'street';
@@ -423,14 +421,12 @@ PLAN_MAP_HTML_TEMPLATE = """
 <body>
   <div id="map"></div>
   <script>
-    var map = L.map('map').setView([__CENTER_LAT__, __CENTER_LON__], 13);
+    var map = L.map('map', { attributionControl: false }).setView([__CENTER_LAT__, __CENTER_LON__], 13);
     var streetLayer = L.tileLayer('http://127.0.0.1:__PORT__/map_tiles/street/{z}/{x}/{y}.png', {
-        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__,
-        attribution: 'Offline map - MapTiler'
+        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__
     }).addTo(map);
     var satelliteLayer = L.tileLayer('http://127.0.0.1:__PORT__/map_tiles/satellite/{z}/{x}/{y}.jpg', {
-        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__,
-        attribution: 'Offline satellite - MapTiler'
+        maxZoom: 19, maxNativeZoom: __MAX_ZOOM__, minZoom: __MIN_ZOOM__
     });
     var activeLayer = 'street';
     function setLayer(name) {
