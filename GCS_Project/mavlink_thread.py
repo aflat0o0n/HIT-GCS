@@ -6,10 +6,10 @@ public contract is IDENTICAL, so the GUI is unchanged:
 
     signals : telemetry(dict), position(float,float), status(str),
               mission_status(str), mission_downloaded(list),
-              param_received(str, float)
+              param_received(str, float), home_position(float,float,float)
     methods : queue_arm, queue_set_mode, queue_takeoff,
               queue_mission_upload, queue_mission_download,
-              queue_param_refresh, queue_param_set, stop
+              queue_param_refresh, queue_param_set, queue_set_home, stop
     ctor    : MavlinkThread(connection_string, baud=None)
 
 What changes is underneath: instead of hand-rolling pymavlink, this delegates
@@ -48,6 +48,7 @@ class MavlinkThread(QThread):
     mission_status = pyqtSignal(str)
     mission_downloaded = pyqtSignal(list)
     param_received = pyqtSignal(str, float)
+    home_position = pyqtSignal(float, float, float)
 
     def __init__(self, connection_string, baud=None):
         super().__init__()
@@ -57,6 +58,7 @@ class MavlinkThread(QThread):
         self.bridge = Bridge()
         self.command_queue = queue.Queue()
         self._last = {}          # last emitted telemetry, for delta emission
+        self._last_home = None   # last emitted (lat, lon, alt), for delta emission
 
     # ----- queue API (unchanged for the GUI) -------------------------------
     def queue_mission_upload(self, waypoints):
@@ -84,6 +86,12 @@ class MavlinkThread(QThread):
         """Fly to a position in GUIDED (right-click 'Go to this position')."""
         self.command_queue.put(("goto", (float(lat), float(lon), float(alt))))
 
+    def queue_set_home(self, lat, lon, alt):
+        """Set the vehicle's home to an explicit position (Plan screen).
+        Home is what RTL/failsafe fly to, so this is a safety-relevant
+        command; the GUI confirms it before we ever get here."""
+        self.command_queue.put(("set_home", (float(lat), float(lon), float(alt))))
+
     # ----- thread body -----------------------------------------------------
     def run(self):
         self.status.emit("Connecting...")
@@ -106,6 +114,7 @@ class MavlinkThread(QThread):
                     self.running = False
                     break
             self._emit_telemetry(snap)
+            self._emit_home(snap)
             self.msleep(int(TELEMETRY_POLL_S * 1000))
 
         self.bridge.teardown()
@@ -148,6 +157,19 @@ class MavlinkThread(QThread):
         if ("lat" in delta or "lon" in delta) and (lat or lon):
             self.position.emit(lat, lon)
 
+    def _emit_home(self, snap):
+        """Forward the vehicle's HOME_POSITION to the GUI, emitting only when
+        it actually changes. The Bridge fills these once the vehicle streams
+        HOME_POSITION (~0.5 Hz), so they stay None until then."""
+        lat, lon, alt = snap["home_lat"], snap["home_lon"], snap["home_alt"]
+        if lat is None or lon is None:
+            return
+        home = (round(lat, 7), round(lon, 7), round(alt or 0.0, 2))
+        if home == self._last_home:
+            return
+        self._last_home = home
+        self.home_position.emit(*home)
+
     # ----- command execution ----------------------------------------------
     def _process_command_queue(self):
         try:
@@ -169,6 +191,8 @@ class MavlinkThread(QThread):
                     self._do_takeoff(payload)
                 elif cmd == "goto":
                     self._do_goto(*payload)
+                elif cmd == "set_home":
+                    self._do_set_home(*payload)
         except queue.Empty:
             pass
 
@@ -211,6 +235,16 @@ class MavlinkThread(QThread):
                 self.status.emit("Go-to command sent")
         except Exception as e:
             self.status.emit(f"Failed to send go-to command: {e}")
+
+    def _do_set_home(self, lat, lon, alt):
+        try:
+            self.status.emit(f"Set-home command sent ({lat:.7f}, {lon:.7f} @ {alt:.2f} m)")
+            # use_current=False: send the explicit position the GUI supplied.
+            r = self.bridge.set_home(False, lat, lon, alt)
+            self.status.emit("Set-home command "
+                             f"{'accepted' if r.get('accepted') else 'rejected (' + str(r.get('result')) + ')'}")
+        except Exception as e:
+            self.status.emit(f"Failed to send set-home command: {e}")
 
     def _do_mission_upload(self, waypoints):
         if not waypoints:
