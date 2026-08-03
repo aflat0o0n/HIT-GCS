@@ -1,5 +1,6 @@
 # Progress
 
+- 3d8ecaa aflat0o0n — logged dda76b6
 - dda76b6 aflat0o0n — progress log now one attributed line per commit; multi-user rules
 - f24ffbe aflat0o0n — added temp/rules.md
 - b941077 aflat0o0n — condensed progress log to short bullets

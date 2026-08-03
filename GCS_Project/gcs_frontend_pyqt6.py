@@ -178,6 +178,12 @@ class LocalTileServer:
 # apart. The heavy dark outline keeps it readable over bright satellite
 # imagery as well as the dark street tiles, and the white nose triangle is
 # the primary heading cue at small sizes.
+#
+# Traced from the airframe (temp/vtoll.png): full-span straight wing, four
+# lift rotors on twin booms set well inboard of the wingtips, and a V-tail.
+# Proportions are faithful across the span but stretched along the fuselage -
+# the real aircraft is far wider than it is long, and at the 30-32 px this
+# renders at, a true-scale version is too squat to read a heading off.
 DRONE_GLYPH_JS = """
     function droneGlyph(size) {
         return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
@@ -185,16 +191,17 @@ DRONE_GLYPH_JS = """
                'transition:transform 120ms linear;">' +
           '<svg viewBox="0 0 34 34" width="' + size + '" height="' + size + '">' +
           '<g stroke="#14110D" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">' +
-          '<line x1="8" y1="10" x2="8" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
-          '<line x1="26" y1="10" x2="26" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
-          '<rect x="3" y="14.2" width="28" height="4.6" rx="2.2" fill="#D4B02E"/>' +
-          '<rect x="11.5" y="24.4" width="11" height="3.4" rx="1.6" fill="#D4B02E"/>' +
-          '<path d="M17 2.2 L20 11 L20 27 L17 30.4 L14 27 L14 11 Z" fill="#D4B02E"/>' +
-          '<circle cx="8" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="26" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="8" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="26" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<path d="M17 2.2 L20.2 9.6 L13.8 9.6 Z" fill="#FFFFFF" stroke-width="1.1"/>' +
+          '<rect x="11.2" y="5.2" width="2.2" height="19.6" rx="1.1" fill="#D4B02E"/>' +
+          '<rect x="20.6" y="5.2" width="2.2" height="19.6" rx="1.1" fill="#D4B02E"/>' +
+          '<rect x="0.9" y="14.6" width="32.2" height="3.4" rx="1.7" fill="#D4B02E"/>' +
+          '<path d="M17 26.0 L12.3 31.4 L14.5 32.2 L17 29.2 L19.5 32.2 L21.7 31.4 Z" fill="#D4B02E"/>' +
+          '<path d="M17 4.2 C18.6 6.6 18.7 9.5 18.7 12.5 L18.7 19.5 C18.7 22.5 18.1 25.5 17.8 28.0 ' +
+                  'L16.2 28.0 C15.9 25.5 15.3 22.5 15.3 19.5 L15.3 12.5 C15.3 9.5 15.4 6.6 17 4.2 Z" fill="#D4B02E"/>' +
+          '<circle cx="12.3" cy="6.6" r="3.1" fill="none" stroke="#F0D45A" stroke-width="1.7"/>' +
+          '<circle cx="21.7" cy="6.6" r="3.1" fill="none" stroke="#F0D45A" stroke-width="1.7"/>' +
+          '<circle cx="12.3" cy="23.0" r="3.1" fill="none" stroke="#F0D45A" stroke-width="1.7"/>' +
+          '<circle cx="21.7" cy="23.0" r="3.1" fill="none" stroke="#F0D45A" stroke-width="1.7"/>' +
+          '<path d="M17 4.2 L19.7 10.6 L14.3 10.6 Z" fill="#FFFFFF" stroke-width="1.1"/>' +
           '</g></svg></div>';
     }
 """
