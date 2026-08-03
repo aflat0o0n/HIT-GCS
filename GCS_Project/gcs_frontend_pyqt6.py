@@ -185,8 +185,8 @@ class LocalTileServer:
 #     read from the silhouette alone. The drop-shadow below is the only thing
 #     separating it from the tiles; without it the airframe disappears against
 #     dark satellite imagery. Drop that filter and the icon is pixel-exact.
-#   - At the 30-32 px it renders, most of the traced detail is below the
-#     resolution of the marker.
+#   - At the 42-44 px it renders, much of the traced detail is still below
+#     the resolution of the marker.
 DRONE_GLYPH_JS = """
     function droneGlyph(size) {
         return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
@@ -282,7 +282,7 @@ DATA_MAP_HTML_TEMPLATE = """
        would overwrite it on the next pan. */
 __DRONE_GLYPH_FN__
     var droneIcon = L.divIcon({
-        html: droneGlyph(32), className: '', iconSize: [32,32], iconAnchor: [16,16]
+        html: droneGlyph(44), className: '', iconSize: [44,44], iconAnchor: [22,22]
     });
     var marker = L.marker([__CENTER_LAT__, __CENTER_LON__], {icon: droneIcon}).addTo(map);
     var droneHeading = 0;
@@ -575,7 +575,7 @@ PLAN_MAP_HTML_TEMPLATE = """
     // --- Live drone marker (same as the Data map) ---
 __DRONE_GLYPH_FN__
     var planDroneIcon = L.divIcon({
-        html: droneGlyph(30), className: '', iconSize: [30,30], iconAnchor: [15,15]
+        html: droneGlyph(42), className: '', iconSize: [42,42], iconAnchor: [21,21]
     });
     var droneMarker = null;
     var droneHeading = 0;
