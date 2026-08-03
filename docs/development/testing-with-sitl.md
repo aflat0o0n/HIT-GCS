@@ -60,6 +60,36 @@ retry.
 
 ---
 
+## Option C — the scripted VTOL simulator (no ArduPilot build)
+
+[`tools/vtol_sim.py`](../../tools/vtol_sim.py) is a ~200-line MAVLink QuadPlane that
+needs nothing but `pymavlink`. It listens where SITL does — TCP `127.0.0.1:5762` —
+and flies a fixed sortie out of the Taxila map area: vertical take-off, transition to
+fixed wing, a circuit through all four quadrants of heading, transition back, QLAND.
+It models kinematics, not aerodynamics, so use real SITL for anything about vehicle
+*behaviour*; this is for checking that the **GCS** displays a flight correctly.
+
+```bash
+python tools/vtol_sim.py     # then Connect: Network (TCP) 127.0.0.1 : 5762
+```
+
+### Checking the map marker against it
+
+[`tools/map_marker_flight_check.py`](../../tools/map_marker_flight_check.py) runs the
+real GUI against that simulator and, every 3 s, reads the marker's state **out of the
+live Leaflet page** — position, the `.drone-rot` rotation, whether `assets/vtol.svg`
+actually loaded, and the track length — rather than trusting the Python side. It
+screenshots the display and opens the Plan window part-way through so the second map
+is covered too.
+
+```bash
+python tools/vtol_sim.py &
+python tools/map_marker_flight_check.py          # OUT_DIR=... RUN_MS=...
+# headless: xvfb-run -a -s "-screen 0 1920x1200x24" python tools/map_marker_flight_check.py
+```
+
+---
+
 ## End-to-end flight test
 
 [`GCS/test_flight.py`](../../GCS/test_flight.py) is a full regression that drives
