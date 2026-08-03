@@ -577,7 +577,13 @@ __DRONE_GLYPH_FN__
     var planDroneIcon = L.divIcon({
         html: droneGlyph(42), className: '', iconSize: [42,42], iconAnchor: [21,21]
     });
-    var droneMarker = null;
+    /* Created up front at the map centre, exactly like the Data map, rather
+       than lazily on the first GPS fix - otherwise the Plan screen shows no
+       aircraft at all until the vehicle has a fix, and an operator opening
+       Plan while disconnected sees an empty map and assumes it is broken. */
+    var droneMarker = L.marker([__CENTER_LAT__, __CENTER_LON__],
+                               {icon: planDroneIcon, interactive: false,
+                                zIndexOffset: 1000}).addTo(map);
     var droneHeading = 0;
     function applyDroneHeading(mk) {
         if (!mk) return;
@@ -617,15 +623,7 @@ __DRONE_GLYPH_FN__
     }
     function updateDrone(lat, lon, hdg) {
         if (typeof hdg === 'number') droneHeading = hdg;
-        if (droneMarker === null) {
-            droneMarker = L.marker([lat, lon], {icon: planDroneIcon,
-                                                interactive: false,
-                                                zIndexOffset: 1000}).addTo(map);
-        } else {
-            droneMarker.setLatLng([lat, lon]);
-        }
-        /* apply AFTER creation - a brand new marker has no element until
-           Leaflet has added it to the map */
+        droneMarker.setLatLng([lat, lon]);
         applyDroneHeading(droneMarker);
     }
   </script>
