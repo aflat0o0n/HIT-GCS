@@ -1,19 +1,24 @@
-# Progress — app icon missing from the Windows taskbar
+# Progress — app icon on the Windows taskbar
 
-**Status:** root cause identified but NOT yet confirmed; no fix applied yet.
+**Status:** RESOLVED — no defect found. The taskbar icon works.
 **Date:** 2026-08-03
 **Platform:** Windows 11 Pro for Workstations 10.0.26100, Python 3.13, PyQt6
 
-## Symptom
+## Outcome
 
-The HIT logo does not appear on the Windows taskbar button for the GCS. The
-taskbar shows Windows' generic "unknown application" placeholder instead.
+The HIT logo does appear on the taskbar. Verified by locating the GCS taskbar
+button through UI Automation (it reports as `Python - 1 running window` at
+physical rect `[1376,1020 55x60]`) and capturing exactly that rect with
+`PrintWindow(Shell_TrayWnd, PW_RENDERFULLCONTENT)`. The button renders the red
+HIT badge correctly.
 
-## What was verified (facts, not guesses)
+No application code was changed. Nothing needs fixing for this issue.
+
+## What was verified along the way
 
 1. **The icon asset is fine.** `GCS_Project/assets/hit_logo.png` is a valid
-   150x150 RGBA PNG. `QPixmap` loads it without error and `QIcon` reports it
-   non-null, so the PyQt6 image plugins are present and working.
+   150x150 RGBA PNG. `QPixmap` loads it and `QIcon` reports it non-null, so
+   the PyQt6 image plugins are present and working.
 
 2. **The code sets the icon everywhere it should.**
    - `gcs_frontend_pyqt6.py:4681` — `app.setWindowIcon(app_icon())`
@@ -23,74 +28,48 @@ taskbar shows Windows' generic "unknown application" placeholder instead.
 
    Every top-level window class sets it. Nothing is missing a call.
 
-3. **The icon really does reach Win32.** With the app running, `WM_GETICON`
-   on the main window returns non-null handles for `ICON_BIG`, `ICON_SMALL`
-   and `ICON_SMALL2`. Rendering the `ICON_BIG` handle to a PNG produces the
-   HIT logo at 40x40. So Qt is correctly installing the window icon — the
-   window is not the problem.
+3. **The icon reaches Win32 correctly.** With the app running, `WM_GETICON`
+   returns non-null handles for `ICON_BIG`, `ICON_SMALL` and `ICON_SMALL2`.
+   Rendering the `ICON_BIG` handle to a PNG produces the HIT logo at 40x40.
 
-4. **The taskbar still shows the generic placeholder.** Captured the live
-   taskbar with `PrintWindow(Shell_TrayWnd, PW_RENDERFULLCONTENT)` (a plain
-   screen grab was useless — the taskbar was occluded by fullscreen VS Code).
-   The GCS button renders as the stock white-window-with-gradient icon.
+4. **The shell draws that icon.** Confirmed by the targeted capture described
+   under Outcome.
 
-5. **AppUserModelID grouping is definitely active.** Two GCS processes were
-   running (one started from `run.py`, one from `gcs_frontend_pyqt6.py`) and
-   they collapsed into a *single* taskbar button — which only happens because
-   both declare the same explicit AppUserModelID.
+## Correction — a wrong conclusion was recorded here earlier
 
-## Leading hypothesis
+An earlier revision of this file (commit `051e126`) claimed the taskbar was
+showing Windows' generic placeholder, and blamed the explicit AppUserModelID
+set in `_set_windows_app_id()` (`gcs_frontend_pyqt6.py:4658`) for it. **That
+conclusion was wrong and the AppID theory was never tested.**
 
-`_set_windows_app_id()` (`gcs_frontend_pyqt6.py:4658`) calls:
+The mistake: an early taskbar capture did show a placeholder icon, and it was
+assumed to be the GCS button based on its position in the strip, without ever
+confirming which window that button belonged to. Once the button was properly
+identified through UI Automation and re-captured, it was drawing the HIT logo.
+The placeholder was most likely transient — a just-launched window before the
+shell resolved its icon, or a stale shell icon cache.
 
-```python
-ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-    "HIT.GroundControlStation")
-```
+Note that fact 3 above already showed the window icon was correct; that should
+have been weighted more heavily than a single ambiguous screenshot.
 
-Once a process declares an explicit AppUserModelID, the shell resolves the
-taskbar button's icon **from that AppID** — it looks for a shortcut carrying a
-matching `System.AppUserModel.ID` property. There is no such shortcut
-installed for `HIT.GroundControlStation`, so the resolution fails and the
-shell falls back to a generic icon instead of using the window icon. Facts 3
-and 5 together fit this exactly: correct window icon, ignored by the taskbar,
-grouping visibly in effect.
+`_set_windows_app_id()` is fine as written and should be left alone. Setting a
+stable AppUserModelID is the correct thing for a Qt app on Windows — it gives
+the process its own taskbar identity instead of grouping under the host
+interpreter.
 
-**This is not yet proven.** An A/B test was set up to confirm it and was
-interrupted before the result was captured.
+## Genuine follow-ups (unrelated to the reported symptom, both optional)
 
-## Next step — finish the A/B test
+These are real but cosmetic/packaging issues found while looking:
 
-`temp/`-external scratch script launches two minimal PyQt6 windows using the
-same `hit_logo.png`, one calling `SetCurrentProcessExplicitAppUserModelID` and
-one not, then captures the taskbar. If the no-AppID window shows the logo and
-the AppID window shows the placeholder, the hypothesis is confirmed.
+1. **Single-resolution icon.** `app_icon()` builds the `QIcon` from one
+   150x150 pixmap, so Qt smooth-scales 150 -> 20 for `ICON_SMALL`. At taskbar
+   size the badge holds up acceptably, but a multi-resolution `.ico`
+   (16/20/24/32/40/48/64/256) authored from the source art would be crisper at
+   the small sizes, particularly the lettering around the rim.
 
-## Candidate fixes (in preference order, pending confirmation)
-
-1. **Drop the AppID call**, or only set it when a matching shortcut is
-   actually installed. Cheapest fix; the taskbar then falls back to the
-   window icon, which is already correct. Cost: loses per-app grouping
-   identity and the ability to pin reliably.
-2. **Install a Start Menu shortcut** stamped with the
-   `System.AppUserModel.ID` property set to `HIT.GroundControlStation` and
-   pointing at a real icon file. This is the officially correct fix and the
-   one that makes pinning work, but it needs an installer step.
-3. **Ship a proper multi-size `.ico`** and set it on the window / in the
-   PyInstaller spec. Worth doing regardless of the above — see below.
-
-## Secondary finding (real, independent of the main bug)
-
-`app_icon()` builds the icon from a single 150x150 pixmap, so Qt has to
-smooth-scale 150 -> 20 for `ICON_SMALL`. That is a 7.5x downscale of a
-detailed circular badge logo, which will look muddy at taskbar and title-bar
-size even after the main bug is fixed. A multi-resolution `.ico`
-(16/20/24/32/40/48/64/256) built from the source art would render crisply.
-`GCS/gcs.spec` also currently has no `icon=` entry, so packaged builds get no
-executable icon at all.
-
-## Housekeeping
-
-Test processes were launched during investigation (one GCS instance plus two
-minimal A/B windows). These are scratch only — no application code has been
-modified. The only change in this commit is this file.
+2. **No executable icon in packaged builds.** `GCS/gcs.spec` has no `icon=`
+   entry, so a PyInstaller build produces an `.exe` with the default
+   PyInstaller icon. Adding `icon=` (pointing at an `.ico`, not the `.png`)
+   would fix the icon in Explorer, on shortcuts, and on the taskbar button of
+   a frozen build — which is a different code path from the dev run tested
+   here.
