@@ -172,30 +172,31 @@ class LocalTileServer:
             self.httpd.shutdown()
 
 
-# Top-down VTOL quadplane, drawn nose-UP at 0 deg so the CSS rotation angle
-# is the compass heading directly. Defined once and injected into both map
-# templates by _fill_map_template, so the Data and Plan maps cannot drift
-# apart. The heavy dark outline keeps it readable over bright satellite
-# imagery as well as the dark street tiles, and the white nose triangle is
-# the primary heading cue at small sizes.
+# Top-down VTOL quadplane, nose-UP at 0 deg so the CSS rotation angle is the
+# compass heading directly. Defined once and injected into both map templates
+# by _fill_map_template, so the Data and Plan maps cannot drift apart.
+#
+# The artwork is assets/vtol.svg - the traced airframe drawing, used as-is and
+# served over the local tile server rather than inlined, because it is ~750 kB
+# of path data and both maps would otherwise carry a copy in their HTML.
+#
+# Two caveats operators should know about, both inherent to a photo trace:
+#   - It is a grey aircraft with no high-contrast nose marker, so heading is
+#     read from the silhouette alone. The drop-shadow below is the only thing
+#     separating it from the tiles; without it the airframe disappears against
+#     dark satellite imagery. Drop that filter and the icon is pixel-exact.
+#   - At the 42-44 px it renders, much of the traced detail is still below
+#     the resolution of the marker.
 DRONE_GLYPH_JS = """
     function droneGlyph(size) {
         return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
                'transform:rotate(0deg);transform-origin:50% 50%;' +
                'transition:transform 120ms linear;">' +
-          '<svg viewBox="0 0 34 34" width="' + size + '" height="' + size + '">' +
-          '<g stroke="#14110D" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">' +
-          '<line x1="8" y1="10" x2="8" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
-          '<line x1="26" y1="10" x2="26" y2="24" stroke="#14110D" stroke-width="3.4"/>' +
-          '<rect x="3" y="14.2" width="28" height="4.6" rx="2.2" fill="#D4B02E"/>' +
-          '<rect x="11.5" y="24.4" width="11" height="3.4" rx="1.6" fill="#D4B02E"/>' +
-          '<path d="M17 2.2 L20 11 L20 27 L17 30.4 L14 27 L14 11 Z" fill="#D4B02E"/>' +
-          '<circle cx="8" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="26" cy="10" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="8" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<circle cx="26" cy="24" r="4.2" fill="none" stroke="#F0D45A" stroke-width="2"/>' +
-          '<path d="M17 2.2 L20.2 9.6 L13.8 9.6 Z" fill="#FFFFFF" stroke-width="1.1"/>' +
-          '</g></svg></div>';
+          '<img src="http://127.0.0.1:__PORT__/assets/vtol.svg" ' +
+               'width="' + size + '" height="' + size + '" ' +
+               'style="display:block;width:' + size + 'px;height:' + size + 'px;' +
+               'filter:drop-shadow(0 0 1px #14110D) drop-shadow(0 0 2px #14110D);"/>' +
+          '</div>';
     }
 """
 
@@ -281,7 +282,7 @@ DATA_MAP_HTML_TEMPLATE = """
        would overwrite it on the next pan. */
 __DRONE_GLYPH_FN__
     var droneIcon = L.divIcon({
-        html: droneGlyph(32), className: '', iconSize: [32,32], iconAnchor: [16,16]
+        html: droneGlyph(44), className: '', iconSize: [44,44], iconAnchor: [22,22]
     });
     var marker = L.marker([__CENTER_LAT__, __CENTER_LON__], {icon: droneIcon}).addTo(map);
     var droneHeading = 0;
@@ -574,7 +575,7 @@ PLAN_MAP_HTML_TEMPLATE = """
     // --- Live drone marker (same as the Data map) ---
 __DRONE_GLYPH_FN__
     var planDroneIcon = L.divIcon({
-        html: droneGlyph(30), className: '', iconSize: [30,30], iconAnchor: [15,15]
+        html: droneGlyph(42), className: '', iconSize: [42,42], iconAnchor: [21,21]
     });
     var droneMarker = null;
     var droneHeading = 0;
@@ -635,6 +636,9 @@ __DRONE_GLYPH_FN__
 
 def _fill_map_template(template):
     html = template
+    # Glyph first: it carries a __PORT__ placeholder of its own, which the
+    # substitution below has to see.
+    html = html.replace("__DRONE_GLYPH_FN__", DRONE_GLYPH_JS)
     html = html.replace("__CENTER_LAT__", str(MAP_CENTER_LAT))
     html = html.replace("__CENTER_LON__", str(MAP_CENTER_LON))
     html = html.replace("__PORT__", str(LOCAL_TILE_PORT))
@@ -644,7 +648,6 @@ def _fill_map_template(template):
     html = html.replace("__COV_MAX_LAT__", str(COVERAGE_MAX_LAT))
     html = html.replace("__COV_MIN_LON__", str(COVERAGE_MIN_LON))
     html = html.replace("__COV_MAX_LON__", str(COVERAGE_MAX_LON))
-    html = html.replace("__DRONE_GLYPH_FN__", DRONE_GLYPH_JS)
     return html
 
 
