@@ -1,5 +1,6 @@
 # Progress
 
+- f072a3f aflat0o0n — flew a real 4-wp plan on real ArduPlane SITL through the app's controls; marker matched the vehicle over 843 fixes, takeoff/AUTO ordering documented
 - c04253c aflat0o0n — sim speaks MAVLink 2, takes --link and --mp-noise; verified both MP topologies (SITL tcp 5762, MP forward udp 14550) with MP traffic on the link
 - ec9d1e7 aflat0o0n — tools/vtol_sim.py + tools/map_marker_flight_check.py; flew the marker end to end, it tracks position, heading and track on both maps
 - a02c3e9 aflat0o0n — Plan map creates its marker up front, so it shows before the first GPS fix
@@ -12,6 +13,14 @@
 - b941077 aflat0o0n — condensed progress log to short bullets
 
 Open:
+- Takeoff warns "not in GUIDED" and sends NAV_TAKEOFF anyway; ArduPlane rejects
+  it and the aircraft stays armed on the pad. Go-to switches to GUIDED itself
+  (gcs_frontend_pyqt6.py:3521) - Takeoff should do the same
+  (gcs_frontend_pyqt6.py:4577). Verified on real SITL.
+- Plan screen saves lat/lon/alt only and uploads every item as NAV_WAYPOINT, so
+  a plan from this GCS has no VTOL_TAKEOFF/VTOL_LAND and cannot be flown in AUTO
+  from the ground. mission_upload already takes a per-item command
+  (mavlink_bridge.py:723), so the gap is the Plan UI.
 - `GCS_Project/Mission Planner/` is a committed copy of an MP user-data folder,
   including a half-finished SITL download (`sitl/ArduHeli.exe.new`, two
   `.dll.new`, no ArduPlane.exe) - 12 MB that is not a usable local SITL. Not
