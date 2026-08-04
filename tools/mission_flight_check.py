@@ -95,6 +95,10 @@ def main():
 
     # ---- connect to SITL on the Mission Planner port
     def connect():
+        # CONN_PORT points the GCS at tools/flaky_link.py instead of straight
+        # at SITL, so the link can be cut mid-flight.
+        if os.environ.get("CONN_PORT"):
+            win.port_edit.setText(os.environ["CONN_PORT"])
         note(f"Connect ({win.conn_type_combo.currentText()} "
              f"{win.ip_edit.text()}:{win.port_edit.text()})")
         win.toggle_connection()
@@ -131,14 +135,10 @@ def main():
         note(f"readback: {len(mp.waypoints)} wp - {mp.status_label.text()}")
     at(48000, report_readback)
 
-    # ---- GUIDED, arm, VTOL takeoff, then AUTO to fly the plan
-    # GUIDED first: the app's Takeoff only *warns* that the vehicle isn't in
-    # GUIDED, it does not switch, and ArduPlane rejects NAV_TAKEOFF in FBWA.
-    def guided():
-        note("GUIDED (mode button)")
-        win.set_flight_mode("GUIDED")
-    at(52000, guided)
-
+    # ---- arm, VTOL takeoff, then AUTO to fly the plan
+    # No mode button here on purpose: Takeoff switches to GUIDED itself, so
+    # this exercises the operator flow of arm-then-takeoff straight from
+    # whatever mode the vehicle booted in.
     def arm():
         note(f"Arm (mode={win.current_mode_name})")
         answer_dialog(app)
