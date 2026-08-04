@@ -1,5 +1,6 @@
 # Progress
 
+- 4ead591 aflat0o0n — tools/flaky_link.py cuts the link without stopping the vehicle; full mission flown through a 25 s cut, GCS re-acquired the aircraft on its own
 - cd40b3c aflat0o0n — pre-arm no longer passes unchecked (adds fix type + EKF), dropped links reconnect, Takeoff switches to GUIDED, theme toggle stops claiming "Disconnected"
 - 5ed25c8 aflat0o0n — tools/button_audit.py clicks every button; 32 audited on live SITL, no exceptions, two theme-toggle defects found
 - f072a3f aflat0o0n — flew a real 4-wp plan on real ArduPlane SITL through the app's controls; marker matched the vehicle over 843 fixes, takeoff/AUTO ordering documented
@@ -12,6 +13,10 @@
 - 3d8ecaa aflat0o0n — logged dda76b6
 
 Open:
+- During a dropout the instruments blank but the MAP still shows the aircraft
+  at its last fix with no stale cue. Measured on a 25 s cut: the marker sat
+  still for 39 s while the vehicle flew the rest of its mission, then jumped
+  home. Needs a stale-position indication on the marker.
 - While a TCP link is down, the Bridge rx loop spins on the dead socket:
   787k "EOF on TCP socket" lines from pymavlink in ~20 s, i.e. a busy CPU at
   the moment the link is worst (mavlink_bridge.py:216). Bounded now - the
