@@ -1,5 +1,6 @@
 # Progress
 
+- 33935db aflat0o0n — added temp/gcs_test_report.md: method, results, the four fixes, six open items, untested surfaces
 - 4ead591 aflat0o0n — tools/flaky_link.py cuts the link without stopping the vehicle; full mission flown through a 25 s cut, GCS re-acquired the aircraft on its own
 - cd40b3c aflat0o0n — pre-arm no longer passes unchecked (adds fix type + EKF), dropped links reconnect, Takeoff switches to GUIDED, theme toggle stops claiming "Disconnected"
 - 5ed25c8 aflat0o0n — tools/button_audit.py clicks every button; 32 audited on live SITL, no exceptions, two theme-toggle defects found
