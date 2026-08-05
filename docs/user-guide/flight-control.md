@@ -52,9 +52,15 @@ Thermal, and more). Modes are sent by number via `Bridge.set_mode_number`.
 ## Takeoff
 
 **Takeoff** commands a climb to a target altitude (default from
-`DEFAULT_TAKEOFF_ALT_M`, editable in the UI). `send_takeoff` validates the altitude and
-issues the command; the vehicle must be in a mode that accepts it (e.g. Guided) and
-armed. For VTOL aircraft this is a vertical takeoff.
+`DEFAULT_TAKEOFF_ALT_M`, editable in the UI). `send_takeoff` validates the altitude,
+switches the vehicle to Guided if it is in another mode (`NAV_TAKEOFF` is rejected
+outside Guided) and issues the command. The vehicle must be armed. For VTOL aircraft
+this is a vertical takeoff.
+
+There is no pre-takeoff confirmation dialog: pressing **Takeoff** sends the command.
+The local safety checks run before **Arm** (see above), not here — the old takeoff
+prompt only looked at the arm state, so it announced "All pre-takeoff checks passed"
+without having checked anything else.
 
 ---
 

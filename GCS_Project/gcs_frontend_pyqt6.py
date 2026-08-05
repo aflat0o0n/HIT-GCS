@@ -141,7 +141,7 @@ VTOL_STATE_LABELS = {
 }
 DEFAULT_TAKEOFF_ALT_M = "10"
 
-# Safety thresholds - checked before Arm and Takeoff
+# Safety thresholds - checked before Arm
 MIN_SATS_FOR_ARM = 6
 MAX_HDOP_FOR_ARM = 2.0
 MIN_BATTERY_FOR_ARM = 20  # percent
@@ -4617,39 +4617,18 @@ class GroundControlStation(QMainWindow):
             self.statusBar().showMessage("Takeoff altitude should be between 1 and 120 m")
             return
 
+        # No pre-takeoff dialog: the check only looked at the arm state, so it
+        # answered "All pre-takeoff checks passed" to a press made in FBWA with
+        # nothing else verified, and the vehicle climbed anyway. A prompt that
+        # reports a clean bill of health it never established is worse than no
+        # prompt, so Takeoff now sends the command directly. Pre-arm is where
+        # the telemetry is actually checked (_get_arm_safety_warnings).
+
         # NAV_TAKEOFF is only accepted in GUIDED: sent in FBWA (or any other
-        # mode) the vehicle rejects it and sits there, armed, on the pad.
-        # Warning about the mode and then sending the command anyway just
-        # produced that rejection, so switch first - the same thing right-click
-        # Go-to already does before it commands a position.
-        needs_guided = (self.current_mode_name and
-                        self.current_mode_name != "GUIDED")
-        mode_note = ("\n\nVehicle is in %s mode. Takeoff requires GUIDED; the "
-                     "command will switch it to GUIDED." % self.current_mode_name
-                     if needs_guided else "")
-
-        warnings = []
-        if not self.armed:
-            warnings.append("Vehicle is not armed yet.")
-
-        if warnings:
-            msg = "Pre-takeoff check found issues:\n\n" + "\n".join(f"\u2022 {w}" for w in warnings)
-            msg += mode_note + "\n\nSend takeoff command anyway?"
-            reply = QMessageBox.warning(
-                self, "Pre-Takeoff Safety Check", msg,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-        else:
-            reply = QMessageBox.question(
-                self, "Confirm Takeoff",
-                f"All pre-takeoff checks passed.\n\nSend takeoff command to "
-                f"{alt} m?" + mode_note,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        if needs_guided:
+        # mode) the vehicle rejects it and sits there, armed, on the pad, so
+        # switch first - the same thing right-click Go-to already does before
+        # it commands a position.
+        if self.current_mode_name and self.current_mode_name != "GUIDED":
             self.mav_thread.queue_set_mode(FLIGHT_MODE_NUMBERS["GUIDED"])
             self.log_message(
                 f"Takeoff: switching {self.current_mode_name} -> GUIDED first",

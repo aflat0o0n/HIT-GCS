@@ -148,7 +148,7 @@ def main():
     def takeoff():
         note(f"Takeoff pressed (armed={win.armed}, mode={win.current_mode_name})")
         win.takeoff_alt_edit.setText("50")
-        answer_dialog(app)
+        # No answer_dialog here: Takeoff no longer asks, it just sends.
         win.send_takeoff()
     at(66000, takeoff)
 

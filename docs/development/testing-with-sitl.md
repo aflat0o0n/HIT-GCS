@@ -122,8 +122,9 @@ valid 4-waypoint box at 50 m inside the offline tile coverage, in the Plan
 screen's own mission format.
 
 > **Ordering matters on a QuadPlane.** Takeoff must be sent in GUIDED —
-> ArduPlane rejects `NAV_TAKEOFF` in FBWA, and the app only *warns* about the
-> mode rather than switching it. And because the Plan screen writes every item
+> ArduPlane rejects `NAV_TAKEOFF` in FBWA — so the app switches to GUIDED
+> itself before sending it, with no confirmation dialog in the way. And
+> because the Plan screen writes every item
 > as `NAV_WAYPOINT`, a plan saved from this GCS has no takeoff item: AUTO from
 > the ground leaves a quadplane sitting on the pad. Take off first, then AUTO.
 
