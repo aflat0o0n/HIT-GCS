@@ -71,6 +71,14 @@ def main():
     win.show()
 
     def connect():
+        # The defaults are already Network (TCP) 127.0.0.1:5762 - i.e. Mission
+        # Planner's SITL. Override them to test the UDP-forward topology.
+        if os.environ.get("CONN_TYPE"):
+            win.conn_type_combo.setCurrentIndex(int(os.environ["CONN_TYPE"]))
+        if os.environ.get("CONN_IP"):
+            win.ip_edit.setText(os.environ["CONN_IP"])
+        if os.environ.get("CONN_PORT"):
+            win.port_edit.setText(os.environ["CONN_PORT"])
         print(f"[gui] map_ready={win.map_ready} - pressing Connect "
               f"({win.conn_type_combo.currentText()} "
               f"{win.ip_edit.text()}:{win.port_edit.text()})", flush=True)
@@ -85,7 +93,8 @@ def main():
         app.primaryScreen().grabWindow(0).save(shot)
         row = {"n": n, "t": n * 3, "app_lat": win.drone_lat,
                "app_lon": win.drone_lon, "app_hdg": win.drone_heading,
-               "app_alt": win.drone_alt, "shot": os.path.basename(shot)}
+               "app_alt": win.drone_alt, "mode": win.current_mode_name,
+               "armed": win.armed, "shot": os.path.basename(shot)}
         SAMPLES.append(row)
 
         def got(js):
@@ -95,7 +104,8 @@ def main():
                 row["data"] = js
             lat = "None" if row["app_lat"] is None else f"{row['app_lat']:.5f}"
             print(f"[t+{row['t']:3d}s] app=({lat},{row['app_lon']}) "
-                  f"hdg={row['app_hdg']} alt={row['app_alt']}  "
+                  f"hdg={row['app_hdg']} alt={row['app_alt']} "
+                  f"mode={row['mode']} armed={row['armed']}  "
                   f"map={row.get('data')}", flush=True)
 
         if win.map_ready:

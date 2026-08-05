@@ -32,6 +32,19 @@ from mavlink_bridge import Bridge
 HEARTBEAT_TIMEOUT_SECONDS = 5
 TELEMETRY_POLL_S = 0.1          # 10 Hz
 
+# A telemetry radio drops packets: a fade behind a hill, a turn that puts the
+# airframe's antenna edge-on, interference on the band. Losing 5 s of
+# heartbeats is an ordinary event at range, and it must not end the session -
+# the aircraft is still flying, and the operator should not have to find the
+# Connect button to get their instruments back. So an established link that
+# goes quiet is re-dialled here until it comes back or the operator stops it.
+#
+# Only re-dials a link that was up. A first connect that fails is still
+# reported and left alone, because that is usually a wrong port or address and
+# retrying it forever would hide the mistake.
+AUTO_RECONNECT = True
+RECONNECT_BACKOFF_S = (1, 2, 5, 10)   # then every 10 s
+
 # GUI shows fix as text; matches the frontend's own GPS_FIX_TYPES.
 _GPS_FIX_TEXT = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix",
                  4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
@@ -110,14 +123,52 @@ class MavlinkThread(QThread):
             if not snap["link_alive"]:
                 age = time.time() - snap["last_heartbeat"]
                 if age > HEARTBEAT_TIMEOUT_SECONDS:
-                    self.status.emit("Connection lost (no heartbeat)")
-                    self.running = False
-                    break
+                    if not AUTO_RECONNECT:
+                        self.status.emit("Connection lost (no heartbeat)")
+                        self.running = False
+                        break
+                    if not self._reconnect():
+                        break        # operator stopped us while retrying
+                    continue
             self._emit_telemetry(snap)
             self._emit_home(snap)
             self.msleep(int(TELEMETRY_POLL_S * 1000))
 
         self.bridge.teardown()
+
+    def _sleep_while_running(self, seconds):
+        """Interruptible wait - stop() must not have to sit out a backoff."""
+        end = time.time() + seconds
+        while self.running and time.time() < end:
+            self.msleep(100)
+        return self.running
+
+    def _reconnect(self):
+        """Re-dial a link that went quiet. True once it is back, False if the
+        operator stopped the thread while we were retrying."""
+        self.status.emit("Connection lost (no heartbeat) - reconnecting...")
+        attempt = 0
+        while self.running:
+            # Drop the dead socket first: connect() returns immediately while
+            # the Bridge still believes it is connected.
+            self.bridge.teardown()
+            delay = RECONNECT_BACKOFF_S[min(attempt,
+                                            len(RECONNECT_BACKOFF_S) - 1)]
+            if not self._sleep_while_running(delay):
+                return False
+            attempt += 1
+            try:
+                self.bridge.connect(self.connection_string, self.baud or 115200)
+            except Exception as e:
+                self.status.emit(f"Reconnect attempt {attempt} failed: {e}")
+                continue
+            # The GUI only redraws values that CHANGED, and it was reset to
+            # "--" when the link dropped, so make the next pass re-send all.
+            self._last = {}
+            self._last_home = None
+            self.status.emit("Reconnected")
+            return True
+        return False
 
     def _emit_telemetry(self, snap):
         """Map Bridge state to the exact dict keys update_telemetry() reads,
@@ -130,6 +181,9 @@ class MavlinkThread(QThread):
             "hdop": "--" if hdop is None or hdop >= 99 else round(hdop, 1),
             "gps": snap["satellites"],
             "gps_fix": _GPS_FIX_TEXT.get(snap["gps_fix"], "Unknown"),
+            # The Bridge tracks EKF health but nothing forwarded it; the
+            # pre-arm check needs it.
+            "ekf_ok": snap["ekf_ok"],
             "battery": pct if pct is not None and pct >= 0 else "--",
             "speed": round(snap["groundspeed"], 1),
             "airspeed": round(snap["airspeed"], 1),

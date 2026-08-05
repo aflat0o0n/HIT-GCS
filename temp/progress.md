@@ -1,17 +1,37 @@
 # Progress
 
+- 4ead591 aflat0o0n — tools/flaky_link.py cuts the link without stopping the vehicle; full mission flown through a 25 s cut, GCS re-acquired the aircraft on its own
+- cd40b3c aflat0o0n — pre-arm no longer passes unchecked (adds fix type + EKF), dropped links reconnect, Takeoff switches to GUIDED, theme toggle stops claiming "Disconnected"
+- 5ed25c8 aflat0o0n — tools/button_audit.py clicks every button; 32 audited on live SITL, no exceptions, two theme-toggle defects found
+- f072a3f aflat0o0n — flew a real 4-wp plan on real ArduPlane SITL through the app's controls; marker matched the vehicle over 843 fixes, takeoff/AUTO ordering documented
+- c04253c aflat0o0n — sim speaks MAVLink 2, takes --link and --mp-noise; verified both MP topologies (SITL tcp 5762, MP forward udp 14550) with MP traffic on the link
 - ec9d1e7 aflat0o0n — tools/vtol_sim.py + tools/map_marker_flight_check.py; flew the marker end to end, it tracks position, heading and track on both maps
 - a02c3e9 aflat0o0n — Plan map creates its marker up front, so it shows before the first GPS fix
 - 1a43eb6 aflat0o0n — map marker enlarged: Data 44 px, Plan 42 px
 - ce83d4b aflat0o0n — map marker now uses the traced assets/vtol.svg, served from the tile server
 - 0587639 aflat0o0n — map glyph redrawn as vector VTOL (superseded by the SVG swap)
 - 3d8ecaa aflat0o0n — logged dda76b6
-- dda76b6 aflat0o0n — progress log now one attributed line per commit; multi-user rules
-- f24ffbe aflat0o0n — added temp/rules.md
-- b941077 aflat0o0n — condensed progress log to short bullets
-- c54d8a4 aflat0o0n — retracted the AppUserModelID theory; taskbar icon has no defect
 
 Open:
+- During a dropout the instruments blank but the MAP still shows the aircraft
+  at its last fix with no stale cue. Measured on a 25 s cut: the marker sat
+  still for 39 s while the vehicle flew the rest of its mission, then jumped
+  home. Needs a stale-position indication on the marker.
+- While a TCP link is down, the Bridge rx loop spins on the dead socket:
+  787k "EOF on TCP socket" lines from pymavlink in ~20 s, i.e. a busy CPU at
+  the moment the link is worst (mavlink_bridge.py:216). Bounded now - the
+  reconnect tears the socket down - but it recurs on every drop.
+- Day/Night Mode rebuilds the map page, so the flight path drawn so far is
+  discarded: 39 polyline points before the toggle, 4 after. Marker and mission
+  waypoints come back; the trail does not.
+- Plan screen saves lat/lon/alt only and uploads every item as NAV_WAYPOINT, so
+  a plan from this GCS has no VTOL_TAKEOFF/VTOL_LAND and cannot be flown in AUTO
+  from the ground. mission_upload already takes a per-item command
+  (mavlink_bridge.py:723), so the gap is the Plan UI.
+- `GCS_Project/Mission Planner/` is a committed copy of an MP user-data folder,
+  including a half-finished SITL download (`sitl/ArduHeli.exe.new`, two
+  `.dll.new`, no ArduPlane.exe) - 12 MB that is not a usable local SITL. Not
+  removed: ask whoever added it first.
 - Confirmed in flight, not just at rest: at 44 px the traced SVG reads as a grey
   blob and nose/tail are indistinguishable, so an operator cannot tell heading
   from the marker alone (gcs_frontend_pyqt6.py:189). Needs a nose cue or a

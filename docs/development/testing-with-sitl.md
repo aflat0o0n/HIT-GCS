@@ -90,6 +90,45 @@ python tools/map_marker_flight_check.py          # OUT_DIR=... RUN_MS=...
 
 ---
 
+## Option D — real ArduPlane SITL on Linux, no build
+
+Mission Planner's SIMULATION button runs a prebuilt ArduPlane; the same builds
+exist for Linux, so you can fly the genuine firmware without Mission Planner and
+without compiling ArduPilot:
+
+```bash
+curl -o arduplane https://firmware.ardupilot.org/Plane/stable/SITL_x86_64_linux_gnu/arduplane
+curl -O https://raw.githubusercontent.com/ArduPilot/ardupilot/master/Tools/autotest/default_params/quadplane.parm
+printf 'Q_GUIDED_MODE 1\nQ_RTL_MODE 1\n' >> quadplane.parm   # VTOL guided takeoff + VTOL RTL
+chmod +x arduplane
+./arduplane --model quadplane --home 33.675,72.95,520,0 \
+    --defaults quadplane.parm --serial0 tcp:0 --serial1 tcp:1 --serial2 tcp:2
+```
+
+SERIAL2 binds TCP **5762** — the same port Mission Planner's SITL exposes, so
+the GCS's Connect defaults reach it unchanged.
+
+[`tools/mission_flight_check.py`](../../tools/mission_flight_check.py) then flies
+a plan against it through the app's own controls — Load Mission, Write, Read
+back, GUIDED, Arm, Takeoff, AUTO, QRTL — answering the confirmation dialogs and
+sampling the map marker against the vehicle's reported position throughout:
+
+```bash
+xvfb-run -a -s "-screen 0 1920x1200x24" python tools/mission_flight_check.py
+```
+
+[`tools/plans/taxila_circuit.json`](../../tools/plans/taxila_circuit.json) is a
+valid 4-waypoint box at 50 m inside the offline tile coverage, in the Plan
+screen's own mission format.
+
+> **Ordering matters on a QuadPlane.** Takeoff must be sent in GUIDED —
+> ArduPlane rejects `NAV_TAKEOFF` in FBWA, and the app only *warns* about the
+> mode rather than switching it. And because the Plan screen writes every item
+> as `NAV_WAYPOINT`, a plan saved from this GCS has no takeoff item: AUTO from
+> the ground leaves a quadplane sitting on the pad. Take off first, then AUTO.
+
+---
+
 ## End-to-end flight test
 
 [`GCS/test_flight.py`](../../GCS/test_flight.py) is a full regression that drives

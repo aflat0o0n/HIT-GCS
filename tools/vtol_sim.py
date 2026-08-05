@@ -1,20 +1,37 @@
 #!/usr/bin/env python
 """Minimal MAVLink QuadPlane simulator.
 
-Listens on tcp 127.0.0.1:5762 (the address the GCS's "Network TCP" option
-defaults to for Mission Planner SITL) and streams a scripted VTOL sortie
-out of the Taxila map area: vertical take-off, transition to fixed wing,
-a circuit with a full range of headings, transition back, land.
+Stands in for the SITL that Mission Planner launches, on boxes that have no
+Mission Planner and no ArduPilot build. It speaks MAVLink 2 as sysid 1 and
+streams a scripted VTOL sortie out of the Taxila map area: vertical take-off,
+transition to fixed wing, a circuit through a full range of headings,
+transition back, land.
 
-Only exists to answer "does the map marker fly", so it models kinematics,
-not aerodynamics.
+By default it listens on tcp 127.0.0.1:5762 as a server, which is the topology
+Mission Planner's SITL uses and what the GCS's Connect defaults point at:
+
+    --link tcpin:127.0.0.1:5762     MP SITL on the same PC          (default)
+    --link udpout:127.0.0.1:14550   a Mission Planner UDP forward
+    --mp-noise                      also put Mission-Planner-shaped traffic on
+                                    the link: GCS heartbeats from sysid 255 and
+                                    COMMAND_ACKs addressed to it, which the GCS
+                                    is supposed to ignore rather than act on
+
+Only exists to answer questions about what the GCS *displays*, so it models
+kinematics, not aerodynamics. Real SITL remains the authority on how a vehicle
+behaves.
 """
+import argparse
 import math
+import os
 import sys
 import threading
 import time
 
-from pymavlink import mavutil
+# Real SITL and Mission Planner talk MAVLink 2; must be set before the import.
+os.environ.setdefault("MAVLINK20", "1")
+
+from pymavlink import mavutil    # noqa: E402
 
 LAT0, LON0 = 33.675, 72.95        # map centre / home
 ALT0 = 520.0                       # AMSL ground level, metres
@@ -49,6 +66,7 @@ class Vehicle:
 
 V = Vehicle()
 RUNNING = True
+MP_NOISE = False        # put Mission-Planner-shaped traffic on the same link
 
 
 def send_stream(m):
@@ -91,7 +109,30 @@ def send_stream(m):
             m.mav.home_position_send(int(LAT0 * 1e7), int(LON0 * 1e7),
                                      int(ALT0 * 1000), 0, 0, 0,
                                      [1.0, 0, 0, 0], 0, 0, 0)
+            if MP_NOISE:
+                _mission_planner_traffic(m)
         time.sleep(0.1)
+
+
+def _mission_planner_traffic(m):
+    """What a Mission Planner sharing this link looks like on the wire.
+
+    A router (or an MP UDP forward) hands us MP's own packets as well as the
+    vehicle's: heartbeats from sysid 255 announcing MAV_TYPE_GCS, and
+    COMMAND_ACKs addressed to MP rather than to us. The GCS is supposed to
+    ignore both instead of letting them drive vehicle state, so the sim can
+    emit them on demand and the check can prove it does.
+    """
+    src_s, src_c = m.mav.srcSystem, m.mav.srcComponent
+    try:
+        m.mav.srcSystem, m.mav.srcComponent = 255, 190
+        m.mav.heartbeat_send(MAV.MAV_TYPE_GCS, MAV.MAV_AUTOPILOT_INVALID,
+                             0, 0, MAV.MAV_STATE_ACTIVE)
+    finally:
+        m.mav.srcSystem, m.mav.srcComponent = src_s, src_c
+    # an ACK for a command MP sent, addressed to MP (sysid 255), not to us
+    m.mav.command_ack_send(MAV.MAV_CMD_COMPONENT_ARM_DISARM,
+                           MAV.MAV_RESULT_ACCEPTED, 0, 0, 255, 190)
 
 
 def ack_loop(m):
@@ -205,8 +246,20 @@ def fly(m):
 
 
 def main():
-    print("[sim] listening on tcp 127.0.0.1:5762 ...", flush=True)
-    m = mavutil.mavlink_connection("tcpin:127.0.0.1:5762", source_system=SYSID,
+    global MP_NOISE
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--link", default="tcpin:127.0.0.1:5762",
+                    help="pymavlink connection string to serve on "
+                         "(default tcpin:127.0.0.1:5762, as MP's SITL)")
+    ap.add_argument("--mp-noise", action="store_true",
+                    help="also emit Mission-Planner-shaped traffic (sysid 255 "
+                         "GCS heartbeats, ACKs addressed to MP)")
+    args = ap.parse_args()
+    MP_NOISE = args.mp_noise
+
+    print(f"[sim] link {args.link}"
+          f"{' + Mission Planner traffic' if MP_NOISE else ''} ...", flush=True)
+    m = mavutil.mavlink_connection(args.link, source_system=SYSID,
                                    source_component=COMPID)
     print("[sim] GCS connected", flush=True)
     threading.Thread(target=send_stream, args=(m,), daemon=True).start()

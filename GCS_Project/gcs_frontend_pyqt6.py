@@ -2815,6 +2815,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_sats = None
         self.last_hdop = None
         self.last_battery = None
+        self.last_gps_fix = None      # fix type text, for the pre-arm check
+        self.last_ekf_ok = None       # None = not reported yet, not "fine"
         self.last_known_params = {}
         self.current_theme = "night"
 
@@ -2962,7 +2964,11 @@ class GroundControlStation(QMainWindow):
         self._tool_windows = {}          # index -> ToolWindow (lazily built)
         root.addWidget(self.main_stack, stretch=1)
 
-        status_parts = ["Disconnected"]
+        # Day/Night rebuilds this bar mid-session, so it must report the link
+        # as it actually is. Hardcoding "Disconnected" told a connected
+        # operator their link was gone every time they changed theme.
+        status_parts = ["Connected" if self.mav_thread is not None
+                        else "Disconnected"]
         if self.tiles_available:
             status_parts.append("Offline map tiles loaded")
         else:
@@ -4338,6 +4344,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_sats = None
         self.last_hdop = None
         self.last_battery = None
+        self.last_gps_fix = None
+        self.last_ekf_ok = None
         for name, btns in self.mode_buttons.items():
             for btn in btns:
                 btn.setStyleSheet(self._mode_button_style(active=False))
@@ -4357,10 +4365,23 @@ class GroundControlStation(QMainWindow):
             self.log_message("Connected to vehicle", "success")
         else:
             self.log_message(text, "info")
-        if text == "Connected":
+        # The link thread re-dials a dropped link itself, so "Connection lost"
+        # is no longer terminal: while it is retrying the session is still
+        # ours, and only the instrument values are stale. Tearing the session
+        # down here would orphan the thread that is busy recovering it.
+        retrying = ("reconnect" in low)
+        if text in ("Connected", "Reconnected"):
             self.connect_btn.setText("Disconnect")
             self.connect_status_label.setText("\u25CF Connected")
             self.connect_status_label.setStyleSheet(f"color: {HIT_GOLD}; font-size: 9px;")
+        elif retrying:
+            # Blank the instruments - the numbers on screen are from before
+            # the dropout and must not be read as live - but keep the link.
+            self._reset_connection_ui()
+            self.connect_btn.setText("Disconnect")
+            self.connect_status_label.setText("\u25CF Reconnecting...")
+            self.connect_status_label.setStyleSheet(
+                f"color: {HIT_RED}; font-size: 9px; font-weight: bold;")
         elif text.startswith("Connection failed") or text.startswith("Connection lost"):
             self._reset_connection_ui()
             self.mav_thread = None
@@ -4379,16 +4400,38 @@ class GroundControlStation(QMainWindow):
         # Telemetry values can be the placeholder "--" (a string) when there
         # is no fix / no data / disconnected. Only compare real numbers, or a
         # str < int comparison raises TypeError and crashes the app.
+        #
+        # Missing data is itself a warning. This used to skip every check when
+        # a value was not a number, so a GCS that had received no telemetry at
+        # all - the state on any fresh connection, before the first GPS and
+        # battery messages arrive - told the operator "All pre-arm checks
+        # passed" without having checked one thing. Not knowing is not the
+        # same as being fine, and this dialog is the last thing a human reads
+        # before a propeller turns.
         warnings = []
-        if isinstance(self.last_gps_sats, (int, float)) \
-                and self.last_gps_sats < MIN_SATS_FOR_ARM:
+        if not isinstance(self.last_gps_sats, (int, float)):
+            warnings.append("No GPS satellite count received yet")
+        elif self.last_gps_sats < MIN_SATS_FOR_ARM:
             warnings.append(f"Low GPS satellite count: {self.last_gps_sats} (recommended \u2265 {MIN_SATS_FOR_ARM})")
-        if isinstance(self.last_hdop, (int, float)) \
-                and self.last_hdop > MAX_HDOP_FOR_ARM:
+        if not isinstance(self.last_hdop, (int, float)):
+            warnings.append("No GPS accuracy (HDOP) received yet")
+        elif self.last_hdop > MAX_HDOP_FOR_ARM:
             warnings.append(f"Poor GPS accuracy (HDOP {self.last_hdop}, recommended \u2264 {MAX_HDOP_FOR_ARM})")
-        if isinstance(self.last_battery, (int, float)) \
-                and self.last_battery < MIN_BATTERY_FOR_ARM:
+        if not isinstance(self.last_battery, (int, float)):
+            warnings.append("No battery level received yet")
+        elif self.last_battery < MIN_BATTERY_FOR_ARM:
             warnings.append(f"Low battery: {self.last_battery}% (recommended \u2265 {MIN_BATTERY_FOR_ARM}%)")
+        # Fix type and EKF health: a 3D fix with few satellites still flies
+        # badly, and a healthy-looking GPS with an unhappy EKF is exactly the
+        # case that drifts on takeoff.
+        if self.last_gps_fix in (None, "", "Unknown"):
+            warnings.append("No GPS fix type received yet")
+        elif self.last_gps_fix in ("No GPS", "No Fix", "2D Fix"):
+            warnings.append(f"GPS fix is {self.last_gps_fix} (3D Fix or better needed)")
+        if self.last_ekf_ok is None:
+            warnings.append("No EKF status received yet")
+        elif not self.last_ekf_ok:
+            warnings.append("EKF is not healthy (attitude/velocity/position estimate)")
         return warnings
 
     def send_arm(self):
@@ -4442,6 +4485,9 @@ class GroundControlStation(QMainWindow):
             self.last_gps_sats = data["gps"] if isinstance(data["gps"], (int, float)) else None
         if "gps_fix" in data:
             self.horizon_widget.update_field(gps_text=data["gps_fix"])
+            self.last_gps_fix = data["gps_fix"]
+        if "ekf_ok" in data:
+            self.last_ekf_ok = data["ekf_ok"]
         if "lat" in data:
             self.info_box.set_value("Latitude", data["lat"])
         if "lon" in data:
@@ -4571,15 +4617,24 @@ class GroundControlStation(QMainWindow):
             self.statusBar().showMessage("Takeoff altitude should be between 1 and 120 m")
             return
 
+        # NAV_TAKEOFF is only accepted in GUIDED: sent in FBWA (or any other
+        # mode) the vehicle rejects it and sits there, armed, on the pad.
+        # Warning about the mode and then sending the command anyway just
+        # produced that rejection, so switch first - the same thing right-click
+        # Go-to already does before it commands a position.
+        needs_guided = (self.current_mode_name and
+                        self.current_mode_name != "GUIDED")
+        mode_note = ("\n\nVehicle is in %s mode. Takeoff requires GUIDED; the "
+                     "command will switch it to GUIDED." % self.current_mode_name
+                     if needs_guided else "")
+
         warnings = []
         if not self.armed:
             warnings.append("Vehicle is not armed yet.")
-        if self.current_mode_name and self.current_mode_name != "GUIDED":
-            warnings.append(f"Vehicle is in {self.current_mode_name} mode, not GUIDED.")
 
         if warnings:
             msg = "Pre-takeoff check found issues:\n\n" + "\n".join(f"\u2022 {w}" for w in warnings)
-            msg += "\n\nSend takeoff command anyway?"
+            msg += mode_note + "\n\nSend takeoff command anyway?"
             reply = QMessageBox.warning(
                 self, "Pre-Takeoff Safety Check", msg,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -4588,11 +4643,17 @@ class GroundControlStation(QMainWindow):
         else:
             reply = QMessageBox.question(
                 self, "Confirm Takeoff",
-                f"All pre-takeoff checks passed.\n\nSend takeoff command to {alt} m?",
+                f"All pre-takeoff checks passed.\n\nSend takeoff command to "
+                f"{alt} m?" + mode_note,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if needs_guided:
+            self.mav_thread.queue_set_mode(FLIGHT_MODE_NUMBERS["GUIDED"])
+            self.log_message(
+                f"Takeoff: switching {self.current_mode_name} -> GUIDED first",
+                "notice")
         self.mav_thread.queue_takeoff(alt)
         self.statusBar().showMessage(f"Sending takeoff to {alt} m...")
 
