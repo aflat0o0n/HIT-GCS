@@ -51,11 +51,15 @@ Thermal, and more). Modes are sent by number via `Bridge.set_mode_number`.
 
 ## Takeoff
 
-**Takeoff** commands a climb to a target altitude (default from
-`DEFAULT_TAKEOFF_ALT_M`, editable in the UI). `send_takeoff` validates the altitude,
-switches the vehicle to Guided if it is in another mode (`NAV_TAKEOFF` is rejected
-outside Guided) and issues the command. The vehicle must be armed. For VTOL aircraft
-this is a vertical takeoff.
+**Takeoff** commands a climb to **the altitude of the loaded mission plan's first
+waypoint** (`_plan_takeoff_alt`). There is no altitude box beside the button: how high
+the aircraft goes is decided in the plan, not typed at the moment of takeoff. With no
+plan loaded — nothing built or loaded in the Plan screen, and no mission read back from
+the vehicle — the button does nothing but say so in the status bar and the log.
+
+`send_takeoff` then switches the vehicle to Guided if it is in another mode
+(`NAV_TAKEOFF` is rejected outside Guided) and issues the command. The vehicle must be
+armed. For VTOL aircraft this is a vertical takeoff.
 
 There is no pre-takeoff confirmation dialog: pressing **Takeoff** sends the command.
 The local safety checks run before **Arm** (see above), not here — the old takeoff

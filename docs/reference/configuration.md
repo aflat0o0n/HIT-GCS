@@ -81,7 +81,6 @@ A few behaviours are compile-time constants near the top of
 | `COVERAGE_MIN/MAX_LAT/LON` | 33.55–33.80 / 72.75–73.15 | Offline coverage box. |
 | `LOCAL_TILE_PORT` | `8765` | Port of the local tile server. |
 | `MIN_SATS_FOR_ARM` / `MAX_HDOP_FOR_ARM` / `MIN_BATTERY_FOR_ARM` | `6` / `2.0` / `20` | Pre-arm safety thresholds. |
-| `DEFAULT_TAKEOFF_ALT_M` | `"10"` | Default takeoff altitude. |
 
 See [Maps & offline tiles](../user-guide/maps-and-offline-tiles.md) and
 [Flight control](../user-guide/flight-control.md).

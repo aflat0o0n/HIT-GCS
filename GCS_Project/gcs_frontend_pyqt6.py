@@ -139,7 +139,6 @@ VTOL_STATE_LABELS = {
     0: "", 1: "TRANSITIONING", 2: "TRANSITIONING",
     3: "VTOL MODE", 4: "FIXED-WING",
 }
-DEFAULT_TAKEOFF_ALT_M = "10"
 
 # Safety thresholds - checked before Arm
 MIN_SATS_FOR_ARM = 6
@@ -3710,18 +3709,13 @@ class GroundControlStation(QMainWindow):
         frame, layout = self._panel_frame("ACTIONS")
         frame.setFixedWidth(150)
 
-        takeoff_row = QHBoxLayout()
-        takeoff_row.setSpacing(3)
+        # No altitude box next to Takeoff: the climb height is the plan's to
+        # decide, not something typed at the button (see send_takeoff).
         takeoff_btn = QPushButton("Takeoff")
         takeoff_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         takeoff_btn.setStyleSheet(self._mode_button_style(active=False))
         takeoff_btn.clicked.connect(self.send_takeoff)
-        self.takeoff_alt_edit = QLineEdit(DEFAULT_TAKEOFF_ALT_M)
-        self.takeoff_alt_edit.setFixedWidth(36)
-        self.takeoff_alt_edit.setStyleSheet(self._edit_style())
-        takeoff_row.addWidget(takeoff_btn, stretch=1)
-        takeoff_row.addWidget(self.takeoff_alt_edit)
-        layout.addLayout(takeoff_row)
+        layout.addWidget(takeoff_btn)
         layout.addSpacing(4)
 
         for mode_name in ("QLAND", "QRTL"):
@@ -4604,17 +4598,39 @@ class GroundControlStation(QMainWindow):
         self.mav_thread.queue_set_mode(mode_number)
         self.statusBar().showMessage(f"Requesting mode: {mode_name}...")
 
+    def _plan_takeoff_alt(self):
+        """Climb height for Takeoff, taken from the loaded mission plan.
+
+        The altitude is a planning decision, so it comes from the plan's first
+        waypoint - not from a number typed next to the button. Returns None
+        when there is no usable plan; the caller reports why."""
+        planner = self.mission_planner_window
+        wps = list(getattr(planner, "waypoints", []) or []) if planner else []
+        if not wps:
+            return None
+        alt = wps[0].get("alt")
+        return float(alt) if isinstance(alt, (int, float)) else None
+
     def send_takeoff(self):
         if self.mav_thread is None:
             self.statusBar().showMessage("Cannot takeoff: not connected")
             return
-        try:
-            alt = float(self.takeoff_alt_edit.text().strip())
-        except ValueError:
-            self.statusBar().showMessage("Invalid takeoff altitude")
+
+        # The altitude is the plan's, not the operator's at press time. Takeoff
+        # used to fly to whatever sat in a text box beside the button, so a
+        # press sent the aircraft to that height with the plan having no say.
+        alt = self._plan_takeoff_alt()
+        if alt is None:
+            self.statusBar().showMessage(
+                "No plan to take off with: load or read a mission first "
+                "(the plan sets the climb altitude)")
+            self.log_message(
+                "Takeoff ignored: no mission plan loaded, so no takeoff "
+                "altitude", "warning")
             return
         if alt <= 0 or alt > 120:
-            self.statusBar().showMessage("Takeoff altitude should be between 1 and 120 m")
+            self.statusBar().showMessage(
+                f"Plan takeoff altitude {alt} m is outside 1-120 m")
             return
 
         # No pre-takeoff dialog: the check only looked at the arm state, so it
@@ -4634,6 +4650,7 @@ class GroundControlStation(QMainWindow):
                 f"Takeoff: switching {self.current_mode_name} -> GUIDED first",
                 "notice")
         self.mav_thread.queue_takeoff(alt)
+        self.log_message(f"Takeoff to {alt} m (from the plan)", "notice")
         self.statusBar().showMessage(f"Sending takeoff to {alt} m...")
 
     def send_command(self, name):

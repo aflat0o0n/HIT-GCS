@@ -147,8 +147,8 @@ def main():
 
     def takeoff():
         note(f"Takeoff pressed (armed={win.armed}, mode={win.current_mode_name})")
-        win.takeoff_alt_edit.setText("50")
-        # No answer_dialog here: Takeoff no longer asks, it just sends.
+        # No altitude set here and no answer_dialog: Takeoff no longer asks,
+        # and it climbs to the loaded plan's altitude (50 m in this plan).
         win.send_takeoff()
     at(66000, takeoff)
 
