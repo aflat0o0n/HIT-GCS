@@ -10,8 +10,6 @@
 - a02c3e9 aflat0o0n — Plan map creates its marker up front, so it shows before the first GPS fix
 - 1a43eb6 aflat0o0n — map marker enlarged: Data 44 px, Plan 42 px
 - ce83d4b aflat0o0n — map marker now uses the traced assets/vtol.svg, served from the tile server
-- 0587639 aflat0o0n — map glyph redrawn as vector VTOL (superseded by the SVG swap)
-- 3d8ecaa aflat0o0n — logged dda76b6
 
 Open:
 - During a dropout the instruments blank but the MAP still shows the aircraft
