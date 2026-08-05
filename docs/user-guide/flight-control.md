@@ -51,13 +51,17 @@ Thermal, and more). Modes are sent by number via `Bridge.set_mode_number`.
 
 ## Takeoff
 
-**Takeoff** commands a climb to **the altitude of the loaded mission plan's first
-waypoint** (`_plan_takeoff_alt`). There is no altitude box beside the button: how high
-the aircraft goes is decided in the plan, not typed at the moment of takeoff. With no
-plan loaded — nothing built or loaded in the Plan screen, and no mission read back from
-the vehicle — the button does nothing but say so in the status bar and the log.
+**Takeoff** sends `NAV_TAKEOFF` with an altitude of **zero** (`TAKEOFF_ALT_M`). There is
+no altitude box beside the button and the GCS names no climb height of its own: how high
+the aircraft goes is decided in the plan and by the aircraft's own takeoff parameters,
+not typed at the moment of takeoff. The previous behaviour — flying to whatever number
+sat in the box — is gone.
 
-`send_takeoff` then switches the vehicle to Guided if it is in another mode
+> A zero-altitude `NAV_TAKEOFF` is at the autopilot's discretion. ArduPilot may reject
+> the command outright or accept it and not climb; the FC's ACK is reported in the log
+> either way. Confirm on SITL what your airframe does with it before flying.
+
+`send_takeoff` switches the vehicle to Guided if it is in another mode
 (`NAV_TAKEOFF` is rejected outside Guided) and issues the command. The vehicle must be
 armed. For VTOL aircraft this is a vertical takeoff.
 

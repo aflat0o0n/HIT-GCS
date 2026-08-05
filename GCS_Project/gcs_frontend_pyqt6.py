@@ -140,6 +140,11 @@ VTOL_STATE_LABELS = {
     3: "VTOL MODE", 4: "FIXED-WING",
 }
 
+# Altitude sent with NAV_TAKEOFF. Zero: the GCS asks for no climb height of
+# its own, so the height comes from the plan (and the FC's own takeoff
+# parameters), never from the Takeoff button.
+TAKEOFF_ALT_M = 0.0
+
 # Safety thresholds - checked before Arm
 MIN_SATS_FOR_ARM = 6
 MAX_HDOP_FOR_ARM = 2.0
@@ -4598,40 +4603,16 @@ class GroundControlStation(QMainWindow):
         self.mav_thread.queue_set_mode(mode_number)
         self.statusBar().showMessage(f"Requesting mode: {mode_name}...")
 
-    def _plan_takeoff_alt(self):
-        """Climb height for Takeoff, taken from the loaded mission plan.
-
-        The altitude is a planning decision, so it comes from the plan's first
-        waypoint - not from a number typed next to the button. Returns None
-        when there is no usable plan; the caller reports why."""
-        planner = self.mission_planner_window
-        wps = list(getattr(planner, "waypoints", []) or []) if planner else []
-        if not wps:
-            return None
-        alt = wps[0].get("alt")
-        return float(alt) if isinstance(alt, (int, float)) else None
-
     def send_takeoff(self):
         if self.mav_thread is None:
             self.statusBar().showMessage("Cannot takeoff: not connected")
             return
 
-        # The altitude is the plan's, not the operator's at press time. Takeoff
-        # used to fly to whatever sat in a text box beside the button, so a
-        # press sent the aircraft to that height with the plan having no say.
-        alt = self._plan_takeoff_alt()
-        if alt is None:
-            self.statusBar().showMessage(
-                "No plan to take off with: load or read a mission first "
-                "(the plan sets the climb altitude)")
-            self.log_message(
-                "Takeoff ignored: no mission plan loaded, so no takeoff "
-                "altitude", "warning")
-            return
-        if alt <= 0 or alt > 120:
-            self.statusBar().showMessage(
-                f"Plan takeoff altitude {alt} m is outside 1-120 m")
-            return
+        # Zero, always: the GCS names no climb height. Takeoff used to fly to
+        # whatever sat in a text box beside the button, so a press sent the
+        # aircraft to that height (45.8 m on the last flight) with the plan
+        # having no say. The altitude belongs to the plan.
+        alt = TAKEOFF_ALT_M
 
         # No pre-takeoff dialog: the check only looked at the arm state, so it
         # answered "All pre-takeoff checks passed" to a press made in FBWA with
@@ -4650,8 +4631,10 @@ class GroundControlStation(QMainWindow):
                 f"Takeoff: switching {self.current_mode_name} -> GUIDED first",
                 "notice")
         self.mav_thread.queue_takeoff(alt)
-        self.log_message(f"Takeoff to {alt} m (from the plan)", "notice")
-        self.statusBar().showMessage(f"Sending takeoff to {alt} m...")
+        self.log_message(
+            f"Takeoff sent with altitude {alt:.0f} m - the GCS commands no "
+            "climb height", "notice")
+        self.statusBar().showMessage(f"Sending takeoff (altitude {alt:.0f} m)...")
 
     def send_command(self, name):
         if self.mav_thread is None:

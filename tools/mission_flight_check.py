@@ -148,7 +148,7 @@ def main():
     def takeoff():
         note(f"Takeoff pressed (armed={win.armed}, mode={win.current_mode_name})")
         # No altitude set here and no answer_dialog: Takeoff no longer asks,
-        # and it climbs to the loaded plan's altitude (50 m in this plan).
+        # and it sends a zero altitude - the GCS commands no climb height.
         win.send_takeoff()
     at(66000, takeoff)
 
