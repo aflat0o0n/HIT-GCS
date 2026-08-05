@@ -1,5 +1,6 @@
 # Progress
 
+- 7e6c57c Claude — Takeoff sends NAV_TAKEOFF with altitude 0 (TAKEOFF_ALT_M, gcs_frontend_pyqt6.py:146); the GCS names no climb height. Untested: ArduPilot may reject a zero-altitude takeoff or accept it and not climb - check on SITL
 - ffb9b2b Claude — Takeoff no longer climbs to a typed altitude: the box beside the button is gone and the height comes from the loaded plan's first waypoint (gcs_frontend_pyqt6.py:4601). No plan loaded = no takeoff. Not run against SITL - no PyQt6 in this environment
 - 19e6c37 Claude — Takeoff no longer shows a pre-takeoff dialog; the check only read the arm state and told an FBWA press "All pre-takeoff checks passed" (gcs_frontend_pyqt6.py:4607). Not run against SITL - no PyQt6 in this environment
 - 33935db aflat0o0n — added temp/gcs_test_report.md: method, results, the four fixes, six open items, untested surfaces
@@ -9,7 +10,6 @@
 - f072a3f aflat0o0n — flew a real 4-wp plan on real ArduPlane SITL through the app's controls; marker matched the vehicle over 843 fixes, takeoff/AUTO ordering documented
 - c04253c aflat0o0n — sim speaks MAVLink 2, takes --link and --mp-noise; verified both MP topologies (SITL tcp 5762, MP forward udp 14550) with MP traffic on the link
 - ec9d1e7 aflat0o0n — tools/vtol_sim.py + tools/map_marker_flight_check.py; flew the marker end to end, it tracks position, heading and track on both maps
-- a02c3e9 aflat0o0n — Plan map creates its marker up front, so it shows before the first GPS fix
 
 Open:
 - During a dropout the instruments blank but the MAP still shows the aircraft
