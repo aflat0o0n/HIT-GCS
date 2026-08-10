@@ -1,5 +1,6 @@
 # Progress
 
+- c717081 Claude — map Lat/Lon/Alt readout was clipped to its "--" placeholder width for a whole flight (latitude read a degree out, altitude unreadable); overlays now re-fit on new telemetry, Plan Home fields stop hiding their leading digit, + tools/vtol_full_flight.py flies the plan to touchdown with per-step shots
 - 33935db aflat0o0n — added temp/gcs_test_report.md: method, results, the four fixes, six open items, untested surfaces
 - 4ead591 aflat0o0n — tools/flaky_link.py cuts the link without stopping the vehicle; full mission flown through a 25 s cut, GCS re-acquired the aircraft on its own
 - cd40b3c aflat0o0n — pre-arm no longer passes unchecked (adds fix type + EKF), dropped links reconnect, Takeoff switches to GUIDED, theme toggle stops claiming "Disconnected"
@@ -9,7 +10,6 @@
 - ec9d1e7 aflat0o0n — tools/vtol_sim.py + tools/map_marker_flight_check.py; flew the marker end to end, it tracks position, heading and track on both maps
 - a02c3e9 aflat0o0n — Plan map creates its marker up front, so it shows before the first GPS fix
 - 1a43eb6 aflat0o0n — map marker enlarged: Data 44 px, Plan 42 px
-- ce83d4b aflat0o0n — map marker now uses the traced assets/vtol.svg, served from the tile server
 
 Open:
 - During a dropout the instruments blank but the MAP still shows the aircraft
