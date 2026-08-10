@@ -1411,6 +1411,48 @@ class CameraThread(QThread):
         self.wait()
 
 
+def _refit_overlay(box):
+    """Grow a map overlay to fit the value that was just written into it.
+
+    Both overlay boxes size themselves to their contents, and the only
+    thing that ever ran that layout was MapOverlayContainer._apply(), on a
+    resize. They are therefore sized while every value is still the "--"
+    placeholder, and nothing re-sizes them when real telemetry arrives -
+    so for the whole flight the readout stays clipped to placeholder
+    width. Measured: the box is laid out at 300 px, the live values need
+    439 px, and Latitude gets 55 px of the 76 px it needs. The operator
+    reads "3.679483" for a latitude of 33.679483 - a leading digit gone,
+    silently - and altitude keeps about a third of its text.
+
+    Only ever grow. Shrinking back when a value gets shorter would make
+    the readout twitch and re-centre under the operator's eye in flight.
+    """
+    # Ask the LABELS, not the box: setText invalidates a label's own size
+    # hint immediately, while the box's hint is still the cached one from
+    # the last layout pass and would report that everything still fits.
+    if not any(lab.sizeHint().width() > lab.width()
+               for lab in box.value_labels.values()):
+        return
+    if getattr(box, "_refit_pending", False):
+        return
+    # Do the resize on the next turn of the event loop, not here. Qt has
+    # only *queued* a layout request at this point; the box's own size
+    # hint - and, in the grid box, its cells' - are still the pre-setText
+    # values, so adjusting now just re-applies the width we are trying to
+    # grow past. One turn later the layout pass has run and the hint is
+    # real.
+    box._refit_pending = True
+    QTimer.singleShot(0, lambda: _apply_overlay_refit(box))
+
+
+def _apply_overlay_refit(box):
+    box._refit_pending = False
+    box.adjustSize()
+    replace = getattr(box, "on_resized", None)
+    if replace is not None:
+        replace()
+
+
 class GridOverlayBox(QFrame):
     """Telemetry readouts in a grid of cells instead of a tall stack:
     each cell shows a small caption above a big value, so Lat/Lon/Alt/
@@ -1455,6 +1497,7 @@ class GridOverlayBox(QFrame):
     def set_value(self, name, value):
         if name in self.value_labels:
             self.value_labels[name].setText(str(value))
+            _refit_overlay(self)
 
 
 class OverlayBox(QFrame):
@@ -1483,6 +1526,7 @@ class OverlayBox(QFrame):
     def set_value(self, name, value):
         if name in self.value_labels:
             self.value_labels[name].setText(str(value))
+            _refit_overlay(self)
 
 
 class CameraView(QWidget):
@@ -1836,6 +1880,11 @@ class MapOverlayContainer(QWidget):
         self.hdop_box.setParent(self)
         self.info_box = info_box
         self.info_box.setParent(self)
+        # A box that grew to fit new telemetry has to be re-centred and
+        # re-anchored to the bottom edge, or it grows off-centre and down
+        # over the edge of the map.
+        self.hdop_box.on_resized = self._place_overlay_boxes
+        self.info_box.on_resized = self._place_overlay_boxes
 
         self.camera_is_main = False   # start: map big, camera floating
 
@@ -1870,6 +1919,14 @@ class MapOverlayContainer(QWidget):
         self.pip_panel.raise_()
         self.horizon_panel.raise_()
         # telemetry boxes stay on top of everything
+        self._place_overlay_boxes()
+
+    def _place_overlay_boxes(self):
+        """Size the two telemetry overlays to their contents and pin them
+        to the bottom edge - HDOP left, Lat/Lon/Alt/Battery centred.
+
+        Also called by the boxes themselves when a value grows past the
+        width they were last laid out at (see _refit_overlay)."""
         self.hdop_box.adjustSize()
         self.hdop_box.move(10, self.height() - self.hdop_box.height() - 10)
         self.hdop_box.raise_()
@@ -2122,17 +2179,22 @@ class MissionPlannerWindow(QMainWindow):
         lat_lbl = self._field_label("Lat"); lat_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         fields.addWidget(lat_lbl)
-        self.home_lat_edit = _compact("--", 78)
+        # 78 px was not enough for a 7-decimal coordinate ("33.6749999"),
+        # which is what the vehicle's home always is. The width for it
+        # comes back off the altitude field, which only ever holds
+        # something like "520.09" - the row as a whole must still fit the
+        # 320 px panel.
+        self.home_lat_edit = _compact("--", 88)
         fields.addWidget(self.home_lat_edit)
         lon_lbl = self._field_label("Lon"); lon_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         fields.addWidget(lon_lbl)
-        self.home_lon_edit = _compact("--", 78)
+        self.home_lon_edit = _compact("--", 88)
         fields.addWidget(self.home_lon_edit)
         alt_lbl = self._field_label("Alt"); alt_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         fields.addWidget(alt_lbl)
-        self.home_alt_edit = _compact("m AMSL", 76)
+        self.home_alt_edit = _compact("m AMSL", 60)
         fields.addWidget(self.home_alt_edit)
         fields.addStretch()
         home_v.addLayout(fields)
@@ -2314,6 +2376,13 @@ class MissionPlannerWindow(QMainWindow):
         self.home_lat_edit.setText(f"{self.home['lat']:.7f}")
         self.home_lon_edit.setText(f"{self.home['lon']:.7f}")
         self.home_alt_edit.setText(f"{self.home['alt']:.2f}")
+        # setText leaves the cursor at the end, so a coordinate that is at
+        # all wider than the field scrolls its FIRST characters out of
+        # sight: home 33.6749999 / 72.9500002 reads as "3.6749999" /
+        # "2.9500002". Wrong by a degree, and silently.
+        for e in (self.home_lat_edit, self.home_lon_edit,
+                  self.home_alt_edit):
+            e.setCursorPosition(0)
         if source == "vehicle":
             self.home_source_label.setText("from vehicle")
             self.home_source_label.setStyleSheet(
