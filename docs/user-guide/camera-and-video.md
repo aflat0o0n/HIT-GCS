@@ -77,10 +77,9 @@ Notes:
 - Shortly after startup the GCS looks for a second source by itself
   (`start_hud_camera_autodetect`), skipping whatever the main camera already holds open
   (`hud_camera_candidates`) — one device cannot feed two captures. If nothing is found,
-  the strip says *No 2nd camera* and the horizon keeps its still background.
-- If the feed is lost or disconnected, the horizon falls back to
-  `assets/horizon_sky.jpg` rather than freezing on the last frame
-  (`clear_live_background`).
+  the strip says *No 2nd camera* and the horizon stays blank.
+- If the feed is lost or disconnected, the horizon falls back to its blank sky/ground
+  rather than freezing on the last frame (`clear_live_background`).
 
 ---
 

@@ -52,9 +52,12 @@ Armed state is deliberately the loudest thing on the panel, in three places at o
   are plain text, never chips or outlines, so nothing beside the arm control looks
   like a second button to press.
 
-Behind the ball is either the still photo `assets/horizon_sky.jpg` or, when a
+Behind the ball there is no scenery: with no camera the horizon is blank — flat sky
+and ground and a thin horizon line, so nothing competes with the symbology. When a
 **background camera** is connected from the horizon panel's own strip, that camera's
-live video — sky and ground then become a light tint over the picture. See
+live video fills the backdrop — sky and ground then become a light tint over the
+picture, and the horizon line thins to a hairline so it does not distract from the
+video. See
 [Camera & video → The background camera](camera-and-video.md#the-background-camera-behind-the-horizon).
 
 ---
