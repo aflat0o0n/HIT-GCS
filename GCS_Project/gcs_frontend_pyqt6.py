@@ -680,10 +680,11 @@ class AttitudeIndicator(QWidget):
     speed/altitude tapes + armed status + flight mode + battery/GPS text.
     All values come from real MAVLink messages - nothing here is fake.
 
-    The backdrop behind the horizon is either the still photo in
-    assets/horizon_sky.jpg or - when a second ("background") camera is
-    connected - that camera's live video, which turns the instrument into
-    a real HUD painted over the view from the aircraft."""
+    With no background camera connected the ball is deliberately blank -
+    flat sky and ground, no scenery - so nothing competes with the
+    symbology. When a second ("background") camera is connected its live
+    video fills the backdrop and the instrument becomes a real HUD
+    painted over the view from the aircraft."""
     SKY_COLOR = QColor(40, 105, 175)     # natural sky blue
     GROUND_COLOR = QColor(87, 74, 40)    # natural earthy green-brown
     MARKER_COLOR = QColor(212, 176, 46)  # gold aircraft symbol - standard on real ADIs too
@@ -708,9 +709,7 @@ class AttitudeIndicator(QWidget):
         self.BORDER_COLOR = QColor(PANEL_EDGE)
         self.TAPE_BG = QColor(PANEL)
         self.TAPE_BG.setAlpha(215)
-        self.background_pixmap = self._load_background_image()
-        self.background_horizon_frac = 0.30  # where the horizon sits in the photo (0=top,1=bottom)
-        # Live video backdrop (second camera). None = use the still photo.
+        # Live video backdrop (second camera). None = plain sky/ground.
         self.live_frame = None
         self.roll = 0.0
         self.pitch = 0.0
@@ -735,16 +734,6 @@ class AttitudeIndicator(QWidget):
             self.has_attitude = True
         self.update()
 
-    def _load_background_image(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        for path in [os.path.join(here, "assets", "horizon_sky.jpg"),
-                     os.path.join(here, "horizon_sky.jpg")]:
-            if os.path.exists(path):
-                pm = QPixmap(path)
-                if not pm.isNull():
-                    return pm
-        return None
-
     def set_live_background(self, qimg):
         """Show one frame of the background camera behind the horizon.
 
@@ -766,7 +755,7 @@ class AttitudeIndicator(QWidget):
         self.update()
 
     def clear_live_background(self):
-        """Drop the video backdrop and fall back to the still photo."""
+        """Drop the video backdrop and fall back to plain sky/ground."""
         if self.live_frame is None:
             return
         self.live_frame = None
@@ -864,65 +853,21 @@ class AttitudeIndicator(QWidget):
             painter.drawPath(sky_path)
             painter.setBrush(QBrush(ground_tint))
             painter.drawPath(ground_path)
-        elif self.background_pixmap is not None:
-            # Use the real photo as the horizon background. Scale it up
-            # generously and pan it vertically with pitch, so tilting the
-            # aircraft reveals more sky or more ground, same as the
-            # procedural version - but with an actual photograph.
-            clip_path = QPainterPath()
-            clip_path.addPath(sky_path)
-            clip_path.addPath(ground_path)
-            painter.setClipPath(clip_path, Qt.ClipOperation.IntersectClip)
-
-            scale = (horizon_rect.height() * 4.0) / self.background_pixmap.height()
-            scaled_w = self.background_pixmap.width() * scale
-            scaled_h = self.background_pixmap.height() * scale
-            draw_x = -scaled_w / 2
-            draw_y = pitch_offset - (scaled_h * self.background_horizon_frac)
-            painter.drawPixmap(QRectF(draw_x, draw_y, scaled_w, scaled_h), self.background_pixmap,
-                                QRectF(self.background_pixmap.rect()))
         else:
-            # Fallback: sunrise-style radial shading + drawn sun + clouds,
-            # used only if horizon_sky.jpg hasn't been placed in assets/.
-            glow_radius = horizon_rect.height() * 1.3
-            sky_gradient = QRadialGradient(0, pitch_offset, glow_radius)
-            sky_gradient.setColorAt(0.0, QColor(255, 205, 130))
-            sky_gradient.setColorAt(0.22, QColor(255, 150, 95))
-            sky_gradient.setColorAt(0.50, QColor(200, 100, 115))
-            sky_gradient.setColorAt(0.80, QColor(95, 70, 130))
-            sky_gradient.setColorAt(1.0, QColor(45, 40, 95))
-            ground_gradient = QRadialGradient(0, pitch_offset, glow_radius)
-            ground_gradient.setColorAt(0.0, QColor(150, 100, 70))
-            ground_gradient.setColorAt(0.4, QColor(90, 62, 48))
-            ground_gradient.setColorAt(1.0, QColor(28, 22, 20))
-
-            painter.setBrush(QBrush(sky_gradient))
+            # No camera: a blank ball - flat sky and ground, no scenery,
+            # nothing moving behind the symbology.
+            painter.setBrush(QBrush(self.SKY_COLOR))
             painter.drawPath(sky_path)
-            painter.setBrush(QBrush(ground_gradient))
+            painter.setBrush(QBrush(self.GROUND_COLOR))
             painter.drawPath(ground_path)
 
-            sun_radius = 13
-            sun_gradient = QRadialGradient(0, pitch_offset, sun_radius * 2.4)
-            sun_gradient.setColorAt(0.0, QColor(255, 250, 225, 255))
-            sun_gradient.setColorAt(0.35, QColor(255, 215, 130, 190))
-            sun_gradient.setColorAt(1.0, QColor(255, 190, 110, 0))
-            painter.setBrush(QBrush(sun_gradient))
-            painter.drawEllipse(QPointF(0, pitch_offset), sun_radius * 2.4, sun_radius * 2.4)
-
-            painter.setBrush(QBrush(QColor(255, 255, 255, 55)))
-            for cloud_x, cloud_y, cloud_w, cloud_h in (
-                (-34, -42, 22, 7), (26, -58, 18, 6), (6, -26, 26, 7), (-14, -70, 16, 5),
-            ):
-                painter.drawEllipse(QPointF(cloud_x, pitch_offset + cloud_y), cloud_w, cloud_h)
-
-        glow_color = QColor(255, 190, 110)
-        glow_color.setAlpha(90)
-        painter.setPen(QPen(glow_color, 8))
-        painter.drawPath(horizon_curve)
-        glow_color.setAlpha(150)
-        painter.setPen(QPen(glow_color, 4))
-        painter.drawPath(horizon_curve)
-        painter.setPen(QPen(QColor(255, 230, 190), 1.5))
+        # Horizon line. Over live video it is a hairline only: anything
+        # thicker or brighter draws the eye away from what the camera is
+        # actually showing.
+        if live is not None:
+            painter.setPen(QPen(QColor(255, 255, 255, 110), 1))
+        else:
+            painter.setPen(QPen(QColor(235, 240, 245), 1.5))
         painter.drawPath(horizon_curve)
 
         painter.setPen(QPen(self.LINE_COLOR, 1))
@@ -4617,8 +4562,8 @@ class GroundControlStation(QMainWindow):
                 or text.startswith("Source opened") or text == "Camera feed lost":
             self.hud_camera_thread = None
             self.horizon_view.connect_btn.setText("BG Cam")
-            # back to the still photo, so the horizon never freezes on the
-            # last frame of a feed that has already died
+            # back to the blank horizon, so it never freezes on the last
+            # frame of a feed that has already died
             self.horizon_widget.clear_live_background()
 
     @pyqtSlot(QImage)
