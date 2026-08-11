@@ -3778,10 +3778,12 @@ class GroundControlStation(QMainWindow):
         the vehicle). Keeping the two groups on opposite sides stops an
         operator confusing a tab change with an arm command."""
         bar = QWidget()
-        bar.setFixedHeight(44)
+        # Tall enough for a 32 px action button with its state readout on
+        # the line below it; the tab buttons on the left stay centred.
+        bar.setFixedHeight(52)
         bar.setStyleSheet("background-color: #17140F;")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setContentsMargins(10, 3, 10, 3)
         layout.setSpacing(6)
 
         TAB_H = 32
@@ -3800,32 +3802,43 @@ class GroundControlStation(QMainWindow):
         layout.addStretch()
 
         # ---- RIGHT: flight actions ----
-        self.connect_status_label = QLabel("\u25CF Disconnected")
-        self.connect_status_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 9px;")
-        layout.addWidget(self.connect_status_label)
+        # Each action is a button with its own state readout directly
+        # underneath: the button says what a CLICK WILL DO ("Connect",
+        # "Disarm"), the line below it says what the vehicle IS right now.
+        # The readout is plain text, never a chip or an outline - anything
+        # button-shaped next to a real button invites a click on the one
+        # control here that must never be hit by accident.
+        def action_column(button, status):
+            button.setFixedSize(96, TAB_H)
+            status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            # fixed width so a longer state ("Reconnecting...") cannot
+            # widen the column and shove the buttons sideways mid-flight
+            status.setFixedWidth(96)
+            col = QWidget()
+            col_lay = QVBoxLayout(col)
+            col_lay.setContentsMargins(0, 0, 0, 0)
+            col_lay.setSpacing(1)
+            col_lay.addWidget(button)
+            col_lay.addWidget(status)
+            return col
 
         self.connect_btn = self._make_button("Connect", self.toggle_connection)
-        self.connect_btn.setFixedSize(96, TAB_H)
-        layout.addWidget(self.connect_btn)
+        self.connect_status_label = QLabel("")
+        layout.addWidget(action_column(self.connect_btn,
+                                       self.connect_status_label))
+        self._set_link_status("Disconnected")
 
         # ONE button: arms when disarmed, disarms when armed. Label and
         # colour always advertise the ACTION a click performs, driven by
         # the real armed state from HEARTBEAT (_refresh_arm_button).
         self.arm_btn = self._make_button("Arm", self.toggle_arm)
-        self.arm_btn.setFixedSize(96, TAB_H)
-        layout.addWidget(self.arm_btn)
-
-        # The armed STATE, as a filled pill next to the button that changes
-        # it. The button says what a click will do; this says what the
-        # vehicle is right now, and the two must never be confused - hence
-        # one reads "Disarm" while the other reads "ARMED".
         self.arm_status_label = QLabel("")
-        self.arm_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.arm_status_label.setFixedHeight(TAB_H - 6)
-        self.arm_status_label.setMinimumWidth(104)
-        layout.addWidget(self.arm_status_label)
+        layout.addWidget(action_column(self.arm_btn, self.arm_status_label))
+        # Seed both from the live state: a Day/Night switch rebuilds this
+        # bar mid-flight, and a freshly built button reading "Arm" under a
+        # readout saying ARMED would offer to arm an armed aircraft.
         self._set_arm_status(self.armed)
+        self._refresh_arm_button()
 
         return bar
 
@@ -3910,31 +3923,48 @@ class GroundControlStation(QMainWindow):
         else:
             self.send_arm()
 
-    def _set_arm_status(self, armed):
-        """Paint the tab-bar armed pill for a state. The only place that
-        styles it, so the readout cannot drift between startup, a
-        disconnect and a telemetry update - it used to be styled inline in
-        all three, as 9 px muted text that was easy to miss entirely.
+    @staticmethod
+    def _status_line_style(color, bold=False):
+        """The one look both readouts under the action buttons share:
+        plain 9 px text on the bar itself, no chip and no border. Anything
+        button-shaped beside a real button invites a click, and one of
+        these buttons arms the aircraft."""
+        return (f"color: {color}; font-size: 9px; background: transparent;"
+                f" border: none;"
+                f"{' font-weight: bold;' if bold else ''}")
 
-        Colours are fixed rather than themed: the tab bar keeps its dark
-        background in both Day and Night, and 'is it armed?' is not a
-        question that should be answered in a different colour by day."""
+    def _set_link_status(self, text, active=False):
+        """The line under the Connect button. One styling point, so the
+        four states it can show cannot drift apart."""
+        if not hasattr(self, "connect_status_label"):
+            return
+        self.connect_status_label.setText("\u25CF " + text)
+        self.connect_status_label.setStyleSheet(self._status_line_style(
+            HIT_GOLD if active else TEXT_MUTED))
+
+    def _set_arm_status(self, armed):
+        """The line under the Arm button, matching the link readout above
+        it in size and shape. The only place that styles it, so the state
+        cannot drift between startup, a disconnect and a telemetry update
+        - it used to be written inline in all three.
+
+        Armed gets a colour of its own: red, fixed rather than themed,
+        because the bar stays dark in both Day and Night and 'is it
+        armed?' should not be answered in a different colour by daylight.
+        The horizon carries the loud version of this state (a filled
+        badge and a red border); here it stays a quiet line, because the
+        control that changes it is 4 px away."""
         if not hasattr(self, "arm_status_label"):
             return
         if armed is None:
-            text, fg, bg, edge = ("\u25CF  NO DATA", TEXT_MUTED,
-                                  "transparent", "#3A302E")
+            text, color, bold = "No data", TEXT_MUTED, False
         elif armed:
-            text, fg, bg, edge = ("\u25CF  ARMED", "#FFFFFF",
-                                  "#C41E1E", "#FF9A9A")
+            text, color, bold = "ARMED", "#FF6B6B", True
         else:
-            text, fg, bg, edge = ("\u25CF  DISARMED", "#D8F5DC",
-                                  "#1F5B2A", "#60BA70")
-        self.arm_status_label.setText(text)
+            text, color, bold = "Disarmed", TEXT_MUTED, False
+        self.arm_status_label.setText("\u25CF " + text)
         self.arm_status_label.setStyleSheet(
-            f"color: {fg}; background-color: {bg};"
-            f" border: 1px solid {edge}; border-radius: 9px;"
-            f" font-size: 11px; font-weight: bold; padding: 0 8px;")
+            self._status_line_style(color, bold))
 
     def _refresh_arm_button(self):
         """Keep the single button showing what a click will DO next: an
@@ -4091,8 +4121,7 @@ class GroundControlStation(QMainWindow):
         # Restore connection-related status (thread itself never stopped)
         if self.mav_thread is not None:
             self.connect_btn.setText("Disconnect")
-            self.connect_status_label.setText("\u25CF Connected")
-            self.connect_status_label.setStyleSheet(f"color: {HIT_GOLD}; font-size: 9px;")
+            self._set_link_status("Connected", active=True)
 
         # The parameter table was just dropped above; _build_parameter_tab
         # re-seeds itself from last_known_params when the window is reopened.
@@ -4798,8 +4827,7 @@ class GroundControlStation(QMainWindow):
                 self.statusBar().showMessage(str(e))
                 return
             self.connect_btn.setText("Connecting...")
-            self.connect_status_label.setText("\u25CF Connecting...")
-            self.connect_status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px;")
+            self._set_link_status("Connecting...")
             if self.map_ready:
                 self.map_view.page().runJavaScript("clearPath();")
             self.mav_thread = MavlinkThread(conn_string, baud=baud)
@@ -4826,8 +4854,7 @@ class GroundControlStation(QMainWindow):
 
     def _reset_connection_ui(self):
         self.connect_btn.setText("Connect")
-        self.connect_status_label.setText("\u25CF Disconnected")
-        self.connect_status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px;")
+        self._set_link_status("Disconnected")
         self.armed = None
         self._set_arm_status(None)
         for box in (self.hdop_box, self.info_box):
@@ -4866,8 +4893,7 @@ class GroundControlStation(QMainWindow):
         retrying = ("reconnect" in low)
         if text in ("Connected", "Reconnected"):
             self.connect_btn.setText("Disconnect")
-            self.connect_status_label.setText("\u25CF Connected")
-            self.connect_status_label.setStyleSheet(f"color: {HIT_GOLD}; font-size: 9px;")
+            self._set_link_status("Connected", active=True)
         elif retrying:
             # Blank the instruments - the numbers on screen are from before
             # the dropout and must not be read as live - but keep the link.
@@ -4875,7 +4901,7 @@ class GroundControlStation(QMainWindow):
             self.connect_btn.setText("Disconnect")
             self.connect_status_label.setText("\u25CF Reconnecting...")
             self.connect_status_label.setStyleSheet(
-                f"color: {HIT_RED}; font-size: 9px; font-weight: bold;")
+                self._status_line_style(HIT_RED, bold=True))
         elif text.startswith("Connection failed") or text.startswith("Connection lost"):
             self._reset_connection_ui()
             self.mav_thread = None

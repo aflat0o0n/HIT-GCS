@@ -45,9 +45,12 @@ Armed state is deliberately the loudest thing on the panel, in three places at o
   Nothing is drawn until the vehicle has actually reported a state.
 - The horizon's **outer border turns red while armed**, which is visible from the
   corner of the eye while the operator is reading the map.
-- A **pill in the tab bar** next to the Arm button (`_set_arm_status`): `NO DATA` /
-  `DISARMED` / `ARMED`. The button says what a *click will do* (`Arm` / `Disarm`,
-  `_refresh_arm_button`); the pill says what the vehicle *is*.
+- A **line under the Arm button** in the tab bar (`_set_arm_status`): `No data` /
+  `Disarmed` / `ARMED` (red). The button says what a *click will do* (`Arm` /
+  `Disarm`, `_refresh_arm_button`); the line under it says what the vehicle *is*.
+  It matches the link readout under the Connect button (`_set_link_status`) — both
+  are plain text, never chips or outlines, so nothing beside the arm control looks
+  like a second button to press.
 
 Behind the ball is either the still photo `assets/horizon_sky.jpg` or, when a
 **background camera** is connected from the horizon panel's own strip, that camera's
