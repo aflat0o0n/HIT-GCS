@@ -6,6 +6,10 @@ The Data tab can show a live **camera / video feed** alongside (or swapped with)
 synthetic horizon. It supports local USB cameras, network streams, and GStreamer UDP
 feeds — the kind of feed a video transmitter on the aircraft sends to the ground.
 
+Two feeds can run at once: the **main camera**, in the video panel, and a
+**background camera**, which plays behind the artificial horizon (see
+[The background camera](#the-background-camera-behind-the-horizon)).
+
 > Camera capture uses OpenCV. Install it with `pip install opencv-python` if you want
 > video. Without it, the rest of the GCS still works.
 
@@ -13,7 +17,10 @@ feeds — the kind of feed a video transmitter on the aircraft sends to the grou
 
 ## Choosing a source
 
-Open the **Camera Source** dialog (`_build_camera_settings_dialog`) and pick one of:
+Open the **Camera Source** dialog (`_build_camera_settings_dialog`, gear button on the
+video panel) and pick one of the source types below. The background camera uses the
+same picker (`CameraSourceForm`) in its own dialog, so both feeds are configured the
+same way:
 
 | Source | When to use |
 | --- | --- |
@@ -44,6 +51,36 @@ it reports so (`_on_camera_none_found`).
 
 The feed lives in a `CameraView` inside a floating panel, and can be swapped with the
 attitude indicator (`swap_views`).
+
+---
+
+## The background camera (behind the horizon)
+
+A second, independent feed can be drawn **behind the artificial horizon**, turning the
+instrument into a HUD painted over the view from the aircraft. The attitude ball, pitch
+ladder, roll scale, tapes and status strips all stay on top; sky and ground become a
+light tint so attitude is still readable without hiding the picture.
+
+The controls sit on the horizon panel's own strip (`HorizonView`):
+
+| Control | What it does |
+| --- | --- |
+| **⚙** | Opens **Horizon Background Camera** (`_build_hud_camera_settings_dialog`) — the same source picker as the main camera, defaulting to USB index **1**. |
+| **BG Cam** / **BG Off** | Connects / disconnects the background feed (`toggle_hud_camera`). |
+
+Notes:
+
+- The video is drawn **upright, not rotated with the ball**: the camera is bolted to the
+  airframe, so the picture already banks with the aircraft.
+- The two feeds are fully independent — the background camera dropping out never
+  disturbs the main video panel, and vice versa.
+- Shortly after startup the GCS looks for a second source by itself
+  (`start_hud_camera_autodetect`), skipping whatever the main camera already holds open
+  (`hud_camera_candidates`) — one device cannot feed two captures. If nothing is found,
+  the strip says *No 2nd camera* and the horizon keeps its still background.
+- If the feed is lost or disconnected, the horizon falls back to
+  `assets/horizon_sky.jpg` rather than freezing on the last frame
+  (`clear_live_background`).
 
 ---
 
