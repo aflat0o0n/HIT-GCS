@@ -30,11 +30,24 @@ HUD / artificial horizon) and **map / panel readouts**. Both are fed from the sa
 | Wind arrow (speed + direction) | `wind_speed`, `wind_dir` |
 | Speed tape | `speed` (ground), `airspeed` |
 | Altitude tape | `alt` (relative) |
-| Armed / Disarmed overlay | `armed` |
+| Armed / Disarmed badge | `armed` |
 | Bottom strip | `mode`, `battery`, `gps_fix` |
 | VTOL state banner | `vtol_state` |
 
 The centre aircraft marker is fixed while the horizon rotates and shifts behind it.
+
+### Armed state
+
+Armed state is deliberately the loudest thing on the panel, in three places at once:
+
+- A filled **badge** at the bottom of the horizon — red `ARMED` / green `DISARMED`,
+  sized to the panel and opaque, so it reads over sky, ground or camera video alike.
+  Nothing is drawn until the vehicle has actually reported a state.
+- The horizon's **outer border turns red while armed**, which is visible from the
+  corner of the eye while the operator is reading the map.
+- A **pill in the tab bar** next to the Arm button (`_set_arm_status`): `NO DATA` /
+  `DISARMED` / `ARMED`. The button says what a *click will do* (`Arm` / `Disarm`,
+  `_refresh_arm_button`); the pill says what the vehicle *is*.
 
 Behind the ball is either the still photo `assets/horizon_sky.jpg` or, when a
 **background camera** is connected from the horizon panel's own strip, that camera's

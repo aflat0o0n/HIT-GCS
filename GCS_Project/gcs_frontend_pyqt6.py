@@ -687,8 +687,16 @@ class AttitudeIndicator(QWidget):
     SKY_COLOR = QColor(40, 105, 175)     # natural sky blue
     GROUND_COLOR = QColor(87, 74, 40)    # natural earthy green-brown
     MARKER_COLOR = QColor(212, 176, 46)  # gold aircraft symbol - standard on real ADIs too
-    ARMED_COLOR = QColor(212, 176, 46)
-    DISARMED_COLOR = QColor(255, 255, 255)
+    # Armed state is the most consequential thing on this panel, so it is a
+    # filled badge, not a line of text: ARMED red (the state that can hurt
+    # someone), DISARMED green (safe). Both are opaque and outlined so they
+    # stay readable over sky, ground and live camera video alike.
+    ARMED_FILL = QColor(196, 30, 30)
+    ARMED_EDGE = QColor(255, 225, 225)
+    ARMED_TEXT = QColor(255, 255, 255)
+    DISARMED_FILL = QColor(20, 46, 26, 225)
+    DISARMED_EDGE = QColor(96, 186, 112)
+    DISARMED_TEXT = QColor(216, 245, 220)
 
     def __init__(self):
         super().__init__()
@@ -1038,14 +1046,33 @@ class AttitudeIndicator(QWidget):
         painter.setFont(QFont("Arial", 6))
         painter.drawText(QRectF(w - tape_w, cy + 4, tape_w, 12), Qt.AlignmentFlag.AlignCenter, "m")
 
-        # --- Armed / Disarmed overlay, real from HEARTBEAT base_mode ---
+        # --- Armed / Disarmed badge, real from HEARTBEAT base_mode ---
+        # Sits at the bottom of the ball, clear of the aircraft marker and
+        # the roll pointer, and scales with the panel so it stays legible
+        # whether the horizon is a 150 px thumbnail or filling the screen.
         if self.armed is not None:
-            status_text = "ARMED" if self.armed else "DISARMED"
-            status_color = self.ARMED_COLOR if self.armed else self.DISARMED_COLOR
-            painter.setPen(QPen(status_color))
-            painter.setFont(QFont("Arial", 9, QFont.Weight.Bold))
-            painter.drawText(QRectF(tape_w, cy - 22, w - 2 * tape_w, 16),
-                              Qt.AlignmentFlag.AlignCenter, status_text)
+            armed = bool(self.armed)
+            badge_text = "ARMED" if armed else "DISARMED"
+            pt = max(9, min(17, int(horizon_rect.height() * 0.085)))
+            badge_font = QFont("Arial", pt, QFont.Weight.Bold)
+            badge_font.setLetterSpacing(
+                QFont.SpacingType.AbsoluteSpacing, 1.0)
+            painter.setFont(badge_font)
+            metrics = painter.fontMetrics()
+            badge_w = min(metrics.horizontalAdvance(badge_text) + pt * 1.8,
+                          max(40, w - 2 * tape_w - 4))
+            badge_h = metrics.height() + 6
+            badge = QRectF(cx - badge_w / 2,
+                           horizon_rect.bottom() - badge_h - 5,
+                           badge_w, badge_h)
+            painter.setBrush(QBrush(self.ARMED_FILL if armed
+                                    else self.DISARMED_FILL))
+            painter.setPen(QPen(self.ARMED_EDGE if armed
+                                else self.DISARMED_EDGE, 2))
+            painter.drawRoundedRect(badge, 5, 5)
+            painter.setPen(QPen(self.ARMED_TEXT if armed
+                                else self.DISARMED_TEXT))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # --- Bottom strip: real flight mode + battery/GPS fix ---
         painter.setPen(Qt.PenStyle.NoPen)
@@ -1061,10 +1088,13 @@ class AttitudeIndicator(QWidget):
         painter.drawText(QRectF(w / 2, h - bottom_h, w / 2 - 4, bottom_h),
                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, right_text)
 
-        # --- Outer border ---
-        painter.setPen(QPen(self.BORDER_COLOR, 1))
+        # --- Outer border: red while armed, so the state is visible from
+        # the corner of the eye even when the operator is reading the map ---
+        painter.setPen(QPen(self.ARMED_FILL, 3) if self.armed
+                       else QPen(self.BORDER_COLOR, 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(0, 0, w - 1, h - 1))
+        painter.drawRect(QRectF(1, 1, w - 2, h - 2) if self.armed
+                         else QRectF(0, 0, w - 1, h - 1))
 
         if not self.has_attitude:
             painter.setPen(QPen(QColor(154, 147, 140)))
@@ -3786,10 +3816,16 @@ class GroundControlStation(QMainWindow):
         self.arm_btn.setFixedSize(96, TAB_H)
         layout.addWidget(self.arm_btn)
 
-        self.arm_status_label = QLabel("--")
-        self.arm_status_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 9px;")
+        # The armed STATE, as a filled pill next to the button that changes
+        # it. The button says what a click will do; this says what the
+        # vehicle is right now, and the two must never be confused - hence
+        # one reads "Disarm" while the other reads "ARMED".
+        self.arm_status_label = QLabel("")
+        self.arm_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.arm_status_label.setFixedHeight(TAB_H - 6)
+        self.arm_status_label.setMinimumWidth(104)
         layout.addWidget(self.arm_status_label)
+        self._set_arm_status(self.armed)
 
         return bar
 
@@ -3873,6 +3909,32 @@ class GroundControlStation(QMainWindow):
             self.send_disarm()
         else:
             self.send_arm()
+
+    def _set_arm_status(self, armed):
+        """Paint the tab-bar armed pill for a state. The only place that
+        styles it, so the readout cannot drift between startup, a
+        disconnect and a telemetry update - it used to be styled inline in
+        all three, as 9 px muted text that was easy to miss entirely.
+
+        Colours are fixed rather than themed: the tab bar keeps its dark
+        background in both Day and Night, and 'is it armed?' is not a
+        question that should be answered in a different colour by day."""
+        if not hasattr(self, "arm_status_label"):
+            return
+        if armed is None:
+            text, fg, bg, edge = ("\u25CF  NO DATA", TEXT_MUTED,
+                                  "transparent", "#3A302E")
+        elif armed:
+            text, fg, bg, edge = ("\u25CF  ARMED", "#FFFFFF",
+                                  "#C41E1E", "#FF9A9A")
+        else:
+            text, fg, bg, edge = ("\u25CF  DISARMED", "#D8F5DC",
+                                  "#1F5B2A", "#60BA70")
+        self.arm_status_label.setText(text)
+        self.arm_status_label.setStyleSheet(
+            f"color: {fg}; background-color: {bg};"
+            f" border: 1px solid {edge}; border-radius: 9px;"
+            f" font-size: 11px; font-weight: bold; padding: 0 8px;")
 
     def _refresh_arm_button(self):
         """Keep the single button showing what a click will DO next: an
@@ -4767,8 +4829,7 @@ class GroundControlStation(QMainWindow):
         self.connect_status_label.setText("\u25CF Disconnected")
         self.connect_status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px;")
         self.armed = None
-        self.arm_status_label.setText("--")
-        self.arm_status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px;")
+        self._set_arm_status(None)
         for box in (self.hdop_box, self.info_box):
             for lbl in box.value_labels.values():
                 lbl.setText("--")
@@ -4972,12 +5033,7 @@ class GroundControlStation(QMainWindow):
             self.armed = new_armed
             self.horizon_widget.update_field(armed=data["armed"])
             self._refresh_arm_button()
-            if self.armed:
-                self.arm_status_label.setText("\u25CF Armed")
-                self.arm_status_label.setStyleSheet(f"color: {HIT_GOLD}; font-size: 9px; font-weight: bold;")
-            else:
-                self.arm_status_label.setText("\u25CF Disarmed")
-                self.arm_status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9px;")
+            self._set_arm_status(self.armed)
 
     @pyqtSlot(float, float)
     def update_position(self, lat, lon):
