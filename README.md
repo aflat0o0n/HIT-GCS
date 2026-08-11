@@ -27,7 +27,7 @@ python -m pip install PyQt6 PyQt6-WebEngine pymavlink pyserial
 ```
 
 ### Run the app
-
+ 
 From the repository root:
 
 ```bash
