@@ -678,7 +678,12 @@ def _blend_color(c1, c2, t):
 class AttitudeIndicator(QWidget):
     """Compact combined HUD (Mission-Planner style): horizon + heading +
     speed/altitude tapes + armed status + flight mode + battery/GPS text.
-    All values come from real MAVLink messages - nothing here is fake."""
+    All values come from real MAVLink messages - nothing here is fake.
+
+    The backdrop behind the horizon is either the still photo in
+    assets/horizon_sky.jpg or - when a second ("background") camera is
+    connected - that camera's live video, which turns the instrument into
+    a real HUD painted over the view from the aircraft."""
     SKY_COLOR = QColor(40, 105, 175)     # natural sky blue
     GROUND_COLOR = QColor(87, 74, 40)    # natural earthy green-brown
     MARKER_COLOR = QColor(212, 176, 46)  # gold aircraft symbol - standard on real ADIs too
@@ -697,6 +702,8 @@ class AttitudeIndicator(QWidget):
         self.TAPE_BG.setAlpha(215)
         self.background_pixmap = self._load_background_image()
         self.background_horizon_frac = 0.30  # where the horizon sits in the photo (0=top,1=bottom)
+        # Live video backdrop (second camera). None = use the still photo.
+        self.live_frame = None
         self.roll = 0.0
         self.pitch = 0.0
         self.heading = 0.0
@@ -730,6 +737,33 @@ class AttitudeIndicator(QWidget):
                     return pm
         return None
 
+    def set_live_background(self, qimg):
+        """Show one frame of the background camera behind the horizon.
+
+        The frame is scaled here, once per frame, instead of inside
+        paintEvent: the widget repaints on every telemetry update too, and
+        rescaling a 1280x720 image on each of those would cost far more
+        than this instrument is worth. KeepAspectRatioByExpanding fills
+        the panel and crops the overflow, so no letterbox bars appear
+        behind the ball."""
+        if qimg is None or qimg.isNull():
+            return
+        pixmap = QPixmap.fromImage(qimg)
+        if self.width() > 0 and self.height() > 0:
+            pixmap = pixmap.scaled(
+                self.size(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.FastTransformation)
+        self.live_frame = pixmap
+        self.update()
+
+    def clear_live_background(self):
+        """Drop the video backdrop and fall back to the still photo."""
+        if self.live_frame is None:
+            return
+        self.live_frame = None
+        self.update()
+
     def clear_all(self):
         self.roll = 0.0
         self.pitch = 0.0
@@ -758,6 +792,24 @@ class AttitudeIndicator(QWidget):
         horizon_rect = QRectF(0, compass_h, w, h - compass_h - bottom_h)
         cx = horizon_rect.center().x()
         cy = horizon_rect.center().y()
+
+        live = self.live_frame if (self.live_frame is not None and
+                                   not self.live_frame.isNull()) else None
+
+        # --- Background camera video, if one is connected ---
+        # Drawn upright, NOT rotated with the ball: the camera is bolted to
+        # the airframe, so the picture already banks with the aircraft.
+        # Rotating it again would double the roll the operator sees.
+        if live is not None:
+            painter.save()
+            painter.setClipRect(horizon_rect)
+            scale = max(horizon_rect.width() / live.width(),
+                        horizon_rect.height() / live.height())
+            draw_w, draw_h = live.width() * scale, live.height() * scale
+            painter.drawPixmap(
+                QRectF(cx - draw_w / 2, cy - draw_h / 2, draw_w, draw_h),
+                live, QRectF(live.rect()))
+            painter.restore()
 
         # --- Horizon (sky/ground), rotates with roll, shifts with pitch ---
         painter.save()
@@ -792,7 +844,19 @@ class AttitudeIndicator(QWidget):
 
         painter.setPen(Qt.PenStyle.NoPen)
 
-        if self.background_pixmap is not None:
+        if live is not None:
+            # Video is already on screen underneath: sky and ground become
+            # a thin tint over it, enough to read attitude at a glance
+            # without hiding what the camera is looking at.
+            sky_tint = QColor(self.SKY_COLOR)
+            sky_tint.setAlpha(70)
+            ground_tint = QColor(self.GROUND_COLOR)
+            ground_tint.setAlpha(70)
+            painter.setBrush(QBrush(sky_tint))
+            painter.drawPath(sky_path)
+            painter.setBrush(QBrush(ground_tint))
+            painter.drawPath(ground_path)
+        elif self.background_pixmap is not None:
             # Use the real photo as the horizon background. Scale it up
             # generously and pan it vertically with pitch, so tilting the
             # aircraft reveals more sky or more ground, same as the
@@ -1529,6 +1593,228 @@ class OverlayBox(QFrame):
             _refit_overlay(self)
 
 
+class CameraSourceForm(QWidget):
+    """The 'which video source?' picker: a type combo plus the fields that
+    type needs. Both cameras use one of these - the main video panel and
+    the background camera behind the artificial horizon - so a source
+    configured for one behaves exactly like a source configured for the
+    other, and there is only one place to fix if a source type changes.
+
+    It only describes a source (`spec()` / `candidates()`); opening it is
+    CameraThread's job."""
+
+    def __init__(self, combo_style, edit_style, usb_default="0",
+                 auto_hint=None, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        lay.addWidget(QLabel("Source type"))
+        self.type_combo = QComboBox()
+        # Every option stays available; "Auto-detect" is the default and
+        # picks whichever of the others is actually delivering frames.
+        self.type_combo.addItems([
+            "Auto-detect (default)",
+            "USB Camera",
+            "Network (RTSP/HTTP)",
+            "GStreamer pipeline (UDP)",
+        ])
+        self.type_combo.setStyleSheet(combo_style())
+        self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+        lay.addWidget(self.type_combo)
+
+        self.stack = QStackedWidget()
+
+        # page 0 - auto
+        auto_page = QWidget()
+        auto_lay = QVBoxLayout(auto_page)
+        auto_lay.setContentsMargins(0, 0, 0, 0)
+        self.auto_hint = QLabel(auto_hint or (
+            "Tries the aircraft's GStreamer feed first, then any network "
+            "URL below, then local USB cameras. The first source sending "
+            "frames wins."))
+        self.auto_hint.setWordWrap(True)
+        self.auto_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        auto_lay.addWidget(self.auto_hint)
+        self.stack.addWidget(auto_page)
+
+        # page 1 - USB index
+        usb_page = QWidget()
+        usb_lay = QVBoxLayout(usb_page)
+        usb_lay.setContentsMargins(0, 0, 0, 0)
+        usb_lay.addWidget(QLabel("Device index (0, 1, 2 ...)"))
+        self.index_edit = QLineEdit(usb_default)
+        self.index_edit.setStyleSheet(edit_style())
+        usb_lay.addWidget(self.index_edit)
+        self.stack.addWidget(usb_page)
+
+        # page 2 - network URL
+        net_page = QWidget()
+        net_lay = QVBoxLayout(net_page)
+        net_lay.setContentsMargins(0, 0, 0, 0)
+        net_lay.addWidget(QLabel("Stream URL"))
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("rtsp://192.168.1.10:554/...")
+        self.url_edit.setStyleSheet(edit_style())
+        net_lay.addWidget(self.url_edit)
+        self.stack.addWidget(net_page)
+
+        # page 3 - GStreamer
+        gst_page = QWidget()
+        gst_lay = QVBoxLayout(gst_page)
+        gst_lay.setContentsMargins(0, 0, 0, 0)
+        gst_lay.setSpacing(4)
+        port_row = QHBoxLayout()
+        port_row.addWidget(QLabel("UDP port"))
+        self.port_edit = QLineEdit("5600")
+        self.port_edit.setFixedWidth(64)
+        self.port_edit.setStyleSheet(edit_style())
+        port_row.addWidget(self.port_edit)
+        port_row.addWidget(QLabel("Codec"))
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItems(["H264", "H265"])
+        self.codec_combo.setStyleSheet(combo_style())
+        port_row.addWidget(self.codec_combo)
+        gst_lay.addLayout(port_row)
+
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("Frame size"))
+        self.width_edit = QLineEdit("1280")
+        self.width_edit.setFixedWidth(56)
+        self.width_edit.setStyleSheet(edit_style())
+        self.height_edit = QLineEdit("720")
+        self.height_edit.setFixedWidth(56)
+        self.height_edit.setStyleSheet(edit_style())
+        size_row.addWidget(self.width_edit)
+        size_row.addWidget(QLabel("x"))
+        size_row.addWidget(self.height_edit)
+        size_row.addStretch()
+        gst_lay.addLayout(size_row)
+
+        gst_lay.addWidget(QLabel("Pipeline (blank = build from port/codec)"))
+        self.pipeline_edit = QLineEdit()
+        self.pipeline_edit.setPlaceholderText(
+            "udpsrc port=5600 caps=... ! rtph264depay ! ... ! appsink")
+        self.pipeline_edit.setStyleSheet(edit_style())
+        gst_lay.addWidget(self.pipeline_edit)
+
+        self.gst_status_label = QLabel("")
+        self.gst_status_label.setWordWrap(True)
+        self.gst_status_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px;")
+        gst_lay.addWidget(self.gst_status_label)
+        self.stack.addWidget(gst_page)
+
+        lay.addWidget(self.stack)
+        self.refresh_gst_capability()
+
+    def _on_type_changed(self, index):
+        self.stack.setCurrentIndex(index)
+        if index == 3:
+            self.refresh_gst_capability()
+
+    def refresh_gst_capability(self):
+        """Tell the operator which GStreamer route is actually available -
+        this is the difference between a working feed and a black panel."""
+        if cv2_has_gstreamer():
+            msg = "OpenCV has GStreamer support: pipeline runs in-process."
+        elif gst_launch_path():
+            msg = ("OpenCV lacks GStreamer, but the GStreamer runtime was "
+                   "found: frames will be read from gst-launch-1.0 "
+                   "(set the frame size above to match the stream).")
+        else:
+            msg = ("No GStreamer available. Install the GStreamer runtime "
+                   "(gst-launch-1.0 on PATH) or a GStreamer-enabled "
+                   "OpenCV build.")
+        self.gst_status_label.setText(msg)
+
+    def _gst_frame_size(self):
+        w, h = self.width_edit.text().strip(), self.height_edit.text().strip()
+        return (int(w) if w.isdigit() else 1280,
+                int(h) if h.isdigit() else 720)
+
+    def _gst_port(self):
+        port = self.port_edit.text().strip() or "5600"
+        return int(port) if port.isdigit() else 5600
+
+    def spec(self):
+        """The source the operator has configured, as a spec dict.
+        None means 'auto-detect' (or an incomplete network entry)."""
+        idx = self.type_combo.currentIndex()
+        if idx == 1:
+            text = self.index_edit.text().strip()
+            return {"kind": "usb", "label": "USB camera",
+                    "value": int(text) if text.isdigit() else 0}
+        if idx == 2:
+            url = self.url_edit.text().strip()
+            if not url:
+                return None
+            return {"kind": "network", "label": "network stream",
+                    "value": url}
+        if idx == 3:
+            pipeline = self.pipeline_edit.text().strip()
+            port = self._gst_port()
+            if not pipeline:
+                pipeline = default_gst_pipeline(
+                    port, self.codec_combo.currentText().lower())
+            width, height = self._gst_frame_size()
+            return {"kind": "gst", "label": f"GStreamer UDP {port}",
+                    "value": pipeline, "width": width, "height": height}
+        return None            # index 0 = auto-detect
+
+    def candidates(self, exclude=None, usb_indexes=(0, 1, 2)):
+        """Every plausible source, best first, for auto-detect.
+
+        `exclude` is a spec another camera already holds open. Two
+        captures of one device do not share: the second gets nothing (or
+        steals the picture from the first), so a source already in use is
+        never offered as a candidate."""
+        candidates = []
+        port_num = self._gst_port()
+        width, height = self._gst_frame_size()
+        # 1. the aircraft's own downlink, both common codecs
+        if cv2_has_gstreamer() or gst_launch_path():
+            custom = self.pipeline_edit.text().strip()
+            if custom:
+                candidates.append({"kind": "gst", "value": custom,
+                                   "label": "configured GStreamer pipeline",
+                                   "width": width, "height": height})
+            for codec in ("h264", "h265"):
+                candidates.append({
+                    "kind": "gst",
+                    "value": default_gst_pipeline(port_num, codec),
+                    "label": f"GStreamer {codec.upper()} on UDP {port_num}",
+                    "width": width, "height": height})
+        # 2. a configured network URL
+        url = self.url_edit.text().strip()
+        if url:
+            candidates.append({"kind": "network", "value": url,
+                               "label": "network stream"})
+        # 3. local cameras
+        for index in usb_indexes:
+            candidates.append({"kind": "usb", "value": index,
+                               "label": f"USB camera {index}"})
+        if exclude:
+            taken = (exclude.get("kind"), exclude.get("value"))
+            candidates = [c for c in candidates
+                          if (c.get("kind"), c.get("value")) != taken]
+        return candidates
+
+    def reflect(self, spec):
+        """Show a source that auto-detect picked, so the operator can see
+        what won and tweak it."""
+        kind = spec.get("kind")
+        if kind == "usb":
+            self.type_combo.setCurrentIndex(1)
+            self.index_edit.setText(str(spec["value"]))
+        elif kind == "network":
+            self.type_combo.setCurrentIndex(2)
+        elif kind == "gst":
+            self.type_combo.setCurrentIndex(3)
+            self.pipeline_edit.setText(spec["value"])
+
+
 class CameraView(QWidget):
     """The camera video plus its own compact control strip, so the
     controls travel with the video whether it is the floating thumbnail
@@ -1616,6 +1902,81 @@ class CameraView(QWidget):
                                   "enter a network")):
             self.video_label.setPixmap(QPixmap())
             self.video_label.setText(text)
+
+
+class HorizonView(QWidget):
+    """The artificial horizon plus a compact strip for the background
+    camera - the second video feed that plays behind the horizon.
+
+    Same arrangement as CameraView: the strip sits along the bottom and
+    the FloatingPanel leaves that band uncovered, so these buttons get
+    clicks instead of the panel's drag handler.
+
+    Buttons: gear (choose the background source) | connect/disconnect."""
+    STRIP_H = 26
+
+    def __init__(self, horizon, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("background-color: #000;")
+
+        self.horizon = horizon
+        horizon.setParent(self)
+        horizon.show()
+
+        self.strip = QFrame(self)
+        self.strip.setStyleSheet(
+            f"background-color: rgba(18,16,15,220);"
+            f" border: none; border-radius: 4px;")
+        strip_lay = QHBoxLayout(self.strip)
+        strip_lay.setContentsMargins(4, 1, 4, 1)
+        strip_lay.setSpacing(4)
+
+        def mk(text, tip, width=0):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(19)
+            if width:
+                b.setFixedWidth(width)
+            b.setStyleSheet(
+                f"QPushButton {{ background-color: {HIT_RED}; color: #FFF;"
+                f" border: none; border-radius: 3px; font-size: 9px;"
+                f" font-weight: bold; padding: 0 5px; }}"
+                f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}")
+            return b
+
+        self.settings_btn = mk("\u2699", "Background camera source", 22)
+        self.connect_btn = mk("BG Cam",
+                              "Connect / disconnect the camera shown "
+                              "behind the horizon")
+        strip_lay.addWidget(self.settings_btn)
+        strip_lay.addWidget(self.connect_btn)
+
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet(
+            f"color: {HIT_GOLD}; font-size: 9px; background: transparent;")
+        strip_lay.addWidget(self.status_label, stretch=1)
+
+    def resizeEvent(self, event):
+        w, h = self.width(), self.height()
+        self.horizon.setGeometry(0, 0, w, max(0, h - self.STRIP_H))
+        self.horizon.lower()
+        self.strip.setGeometry(2, h - self.STRIP_H, w - 4, self.STRIP_H - 2)
+        self.strip.raise_()
+        super().resizeEvent(event)
+
+    def set_status(self, text):
+        """Keep the strip's width: elide instead of pushing the buttons
+        off the panel when a long error message arrives."""
+        self.status_label.setToolTip(text)
+        metrics = self.status_label.fontMetrics()
+        # Measure against the panel, not the label: the label has not been
+        # laid out yet the first time a status arrives, so its own width
+        # would elide a perfectly fitting message down to nothing.
+        room = self.width() - self.settings_btn.width() - \
+            self.connect_btn.width() - 20
+        self.status_label.setText(metrics.elidedText(
+            text, Qt.TextElideMode.ElideRight, max(30, room)))
 
 
 class FloatGlass(QWidget):
@@ -1892,11 +2253,13 @@ class MapOverlayContainer(QWidget):
         self.pip_panel = FloatingPanel(self, clickable=True,
                                        min_w=210, min_h=150)
         self.pip_panel.clicked.connect(self.swap_views)
-        # horizon: square-ish minimum so the compass and tapes stay legible
+        # horizon: square-ish minimum so the compass and tapes stay legible,
+        # plus room for its background-camera strip
+        strip_h = self._horizon_strip_h = getattr(horizon_widget, "STRIP_H", 0)
         self.horizon_panel = FloatingPanel(self, tag="HORIZON",
                                            clickable=False,
-                                           min_w=150, min_h=150)
-        self.horizon_panel.set_content(horizon_widget)
+                                           min_w=150, min_h=150 + strip_h)
+        self.horizon_panel.set_content(horizon_widget, reserve_bottom=strip_h)
         self._panels_placed = False
 
     def swap_views(self):
@@ -1949,7 +2312,8 @@ class MapOverlayContainer(QWidget):
             # first real layout: camera thumbnail top-right,
             # horizon top-left (both movable from here on)
             self.pip_panel.setGeometry(self.width() - 240, 10, 230, 140)
-            self.horizon_panel.setGeometry(10, 10, 200, 200)
+            self.horizon_panel.setGeometry(10, 10, 200,
+                                           200 + self._horizon_strip_h)
             self._panels_placed = True
         self._clamp_panel(self.pip_panel)
         self._clamp_panel(self.horizon_panel)
@@ -3707,11 +4071,20 @@ class GroundControlStation(QMainWindow):
         # after the window appears.
         self.camera_probe = None
         QTimer.singleShot(1200, self.start_camera_autodetect)
-        # the artificial horizon floats over the map as a panel too
+        # the artificial horizon floats over the map as a panel too, with
+        # its own camera playing behind the attitude ball
         self.horizon_widget = AttitudeIndicator()
+        self.horizon_view = HorizonView(self.horizon_widget)
+        self.horizon_view.settings_btn.clicked.connect(
+            self.open_hud_camera_settings)
+        self.horizon_view.connect_btn.clicked.connect(self.toggle_hud_camera)
+        self._build_hud_camera_settings_dialog()
+        # Look for a second camera once the main one has had its turn, so
+        # the two probes never race for the same device.
+        QTimer.singleShot(4000, self.start_hud_camera_autodetect)
 
         self.map_container = MapOverlayContainer(
-            self.map_view, self.camera_view, self.horizon_widget,
+            self.map_view, self.camera_view, self.horizon_view,
             self.hdop_box, self.info_box)
         map_container = self.map_container
         map_container.setMinimumHeight(300)
@@ -3852,202 +4225,107 @@ class GroundControlStation(QMainWindow):
         dlg_lay.setContentsMargins(12, 12, 12, 12)
         dlg_lay.setSpacing(6)
 
-        dlg_lay.addWidget(QLabel("Source type"))
-        self.camera_type_combo = QComboBox()
-        # Every option stays available; "Auto-detect" is the default and
-        # picks whichever of the others is actually delivering frames.
-        self.camera_type_combo.addItems([
-            "Auto-detect (default)",
-            "USB Camera",
-            "Network (RTSP/HTTP)",
-            "GStreamer pipeline (UDP)",
-        ])
-        self.camera_type_combo.setStyleSheet(self._combo_style())
-        self.camera_type_combo.currentIndexChanged.connect(
-            self._on_camera_type_changed)
-        dlg_lay.addWidget(self.camera_type_combo)
-
-        self.camera_source_stack = QStackedWidget()
-
-        # page 0 - auto
-        auto_page = QWidget()
-        auto_lay = QVBoxLayout(auto_page)
-        auto_lay.setContentsMargins(0, 0, 0, 0)
-        auto_hint = QLabel(
-            "Tries the aircraft's GStreamer feed first, then any network "
-            "URL below, then local USB cameras. The first source sending "
-            "frames wins.")
-        auto_hint.setWordWrap(True)
-        auto_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
-        auto_lay.addWidget(auto_hint)
-        self.camera_source_stack.addWidget(auto_page)
-
-        # page 1 - USB index
-        usb_page = QWidget()
-        usb_lay = QVBoxLayout(usb_page)
-        usb_lay.setContentsMargins(0, 0, 0, 0)
-        usb_lay.addWidget(QLabel("Device index (0, 1, 2 ...)"))
-        self.camera_index_edit = QLineEdit("0")
-        self.camera_index_edit.setStyleSheet(self._edit_style())
-        usb_lay.addWidget(self.camera_index_edit)
-        self.camera_source_stack.addWidget(usb_page)
-
-        # page 2 - network URL
-        net_page = QWidget()
-        net_lay = QVBoxLayout(net_page)
-        net_lay.setContentsMargins(0, 0, 0, 0)
-        net_lay.addWidget(QLabel("Stream URL"))
-        self.camera_url_edit = QLineEdit()
-        self.camera_url_edit.setPlaceholderText("rtsp://192.168.1.10:554/...")
-        self.camera_url_edit.setStyleSheet(self._edit_style())
-        net_lay.addWidget(self.camera_url_edit)
-        self.camera_source_stack.addWidget(net_page)
-
-        # page 3 - GStreamer
-        gst_page = QWidget()
-        gst_lay = QVBoxLayout(gst_page)
-        gst_lay.setContentsMargins(0, 0, 0, 0)
-        gst_lay.setSpacing(4)
-        port_row = QHBoxLayout()
-        port_row.addWidget(QLabel("UDP port"))
-        self.gst_port_edit = QLineEdit("5600")
-        self.gst_port_edit.setFixedWidth(64)
-        self.gst_port_edit.setStyleSheet(self._edit_style())
-        port_row.addWidget(self.gst_port_edit)
-        port_row.addWidget(QLabel("Codec"))
-        self.gst_codec_combo = QComboBox()
-        self.gst_codec_combo.addItems(["H264", "H265"])
-        self.gst_codec_combo.setStyleSheet(self._combo_style())
-        port_row.addWidget(self.gst_codec_combo)
-        gst_lay.addLayout(port_row)
-
-        size_row = QHBoxLayout()
-        size_row.addWidget(QLabel("Frame size"))
-        self.gst_width_edit = QLineEdit("1280")
-        self.gst_width_edit.setFixedWidth(56)
-        self.gst_width_edit.setStyleSheet(self._edit_style())
-        self.gst_height_edit = QLineEdit("720")
-        self.gst_height_edit.setFixedWidth(56)
-        self.gst_height_edit.setStyleSheet(self._edit_style())
-        size_row.addWidget(self.gst_width_edit)
-        size_row.addWidget(QLabel("x"))
-        size_row.addWidget(self.gst_height_edit)
-        size_row.addStretch()
-        gst_lay.addLayout(size_row)
-
-        gst_lay.addWidget(QLabel("Pipeline (blank = build from port/codec)"))
-        self.gst_pipeline_edit = QLineEdit()
-        self.gst_pipeline_edit.setPlaceholderText(
-            "udpsrc port=5600 caps=... ! rtph264depay ! ... ! appsink")
-        self.gst_pipeline_edit.setStyleSheet(self._edit_style())
-        gst_lay.addWidget(self.gst_pipeline_edit)
-
-        self.gst_status_label = QLabel("")
-        self.gst_status_label.setWordWrap(True)
-        self.gst_status_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 10px;")
-        gst_lay.addWidget(self.gst_status_label)
-        self.camera_source_stack.addWidget(gst_page)
-
-        dlg_lay.addWidget(self.camera_source_stack)
+        self.camera_form = CameraSourceForm(self._combo_style,
+                                            self._edit_style)
+        dlg_lay.addWidget(self.camera_form)
 
         done = self._make_button("Done", self.camera_settings_dialog.accept)
         dlg_lay.addWidget(done)
         self.camera_settings_dialog.setFixedWidth(330)
-        self._refresh_gst_capability()
+
+        # Names the rest of the app (and the flight-check tools) already
+        # use for the main camera's fields.
+        self.camera_type_combo = self.camera_form.type_combo
+        self.camera_source_stack = self.camera_form.stack
+        self.camera_index_edit = self.camera_form.index_edit
+        self.camera_url_edit = self.camera_form.url_edit
+        self.gst_port_edit = self.camera_form.port_edit
+        self.gst_codec_combo = self.camera_form.codec_combo
+        self.gst_width_edit = self.camera_form.width_edit
+        self.gst_height_edit = self.camera_form.height_edit
+        self.gst_pipeline_edit = self.camera_form.pipeline_edit
+        self.gst_status_label = self.camera_form.gst_status_label
+
+    def _build_hud_camera_settings_dialog(self):
+        """Source picker for the SECOND camera - the one that plays behind
+        the artificial horizon. Kept separate from the main camera dialog
+        so each feed is chosen (and lost) independently: a background
+        camera dropping out must not disturb the main video panel."""
+        # A theme switch rebuilds the whole Data tab and lands here again.
+        # Stop any feed still running for the horizon we are replacing:
+        # otherwise its capture thread lives on holding the device open,
+        # and the freshly built horizon could never connect to it.
+        previous = getattr(self, "hud_camera_thread", None)
+        if previous is not None:
+            try:
+                previous.frame_ready.disconnect(self.on_hud_camera_frame)
+            except (TypeError, RuntimeError):
+                pass
+            previous.stop()
+        self.stop_hud_camera_probe()
+        self.hud_camera_thread = None
+        self.hud_camera_probe = None
+
+        self.hud_camera_settings_dialog = QDialog(self)
+        self.hud_camera_settings_dialog.setWindowTitle(
+            "Horizon Background Camera")
+        self.hud_camera_settings_dialog.setStyleSheet(
+            f"QDialog {{ background-color: {PANEL}; }}"
+            f"QLabel {{ color: {TEXT}; font-size: 11px; }}")
+        dlg_lay = QVBoxLayout(self.hud_camera_settings_dialog)
+        dlg_lay.setContentsMargins(12, 12, 12, 12)
+        dlg_lay.setSpacing(6)
+
+        intro = QLabel(
+            "This camera is drawn behind the artificial horizon, so the "
+            "attitude ball, pitch ladder and tapes sit over a live view "
+            "from the aircraft.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        dlg_lay.addWidget(intro)
+
+        # Default USB index 1: index 0 is normally the main camera, and one
+        # device cannot feed two captures.
+        self.hud_camera_form = CameraSourceForm(
+            self._combo_style, self._edit_style, usb_default="1",
+            auto_hint=("Tries the aircraft's GStreamer feed first, then any "
+                       "network URL below, then local USB cameras - skipping "
+                       "whatever the main camera is already using."))
+        dlg_lay.addWidget(self.hud_camera_form)
+
+        done = self._make_button("Done",
+                                 self.hud_camera_settings_dialog.accept)
+        dlg_lay.addWidget(done)
+        self.hud_camera_settings_dialog.setFixedWidth(330)
 
     def _refresh_gst_capability(self):
-        """Tell the operator which GStreamer route is actually available -
-        this is the difference between a working feed and a black panel."""
-        if not hasattr(self, "gst_status_label"):
-            return
-        if cv2_has_gstreamer():
-            msg = "OpenCV has GStreamer support: pipeline runs in-process."
-        elif gst_launch_path():
-            msg = ("OpenCV lacks GStreamer, but the GStreamer runtime was "
-                   "found: frames will be read from gst-launch-1.0 "
-                   "(set the frame size above to match the stream).")
-        else:
-            msg = ("No GStreamer available. Install the GStreamer runtime "
-                   "(gst-launch-1.0 on PATH) or a GStreamer-enabled "
-                   "OpenCV build.")
-        self.gst_status_label.setText(msg)
+        """Re-check which GStreamer route is available, on both forms."""
+        for form in (getattr(self, "camera_form", None),
+                     getattr(self, "hud_camera_form", None)):
+            if form is not None:
+                form.refresh_gst_capability()
 
     def camera_source_spec(self):
         """The source the operator has configured, as a spec dict."""
-        idx = self.camera_type_combo.currentIndex()
-        if idx == 1:
-            text = self.camera_index_edit.text().strip()
-            return {"kind": "usb", "label": "USB camera",
-                    "value": int(text) if text.isdigit() else 0}
-        if idx == 2:
-            url = self.camera_url_edit.text().strip()
-            if not url:
-                return None
-            return {"kind": "network", "label": "network stream",
-                    "value": url}
-        if idx == 3:
-            pipeline = self.gst_pipeline_edit.text().strip()
-            port = self.gst_port_edit.text().strip() or "5600"
-            codec = self.gst_codec_combo.currentText().lower()
-            if not pipeline:
-                pipeline = default_gst_pipeline(
-                    int(port) if port.isdigit() else 5600, codec)
-            w = self.gst_width_edit.text().strip()
-            h = self.gst_height_edit.text().strip()
-            return {"kind": "gst", "label": f"GStreamer UDP {port}",
-                    "value": pipeline,
-                    "width": int(w) if w.isdigit() else 1280,
-                    "height": int(h) if h.isdigit() else 720}
-        return None            # index 0 = auto-detect
+        return self.camera_form.spec()
 
     def camera_candidates(self):
-        """Every plausible source, best first, for auto-detect."""
-        candidates = []
-        port = "5600"
-        if hasattr(self, "gst_port_edit"):
-            port = self.gst_port_edit.text().strip() or "5600"
-        port_num = int(port) if port.isdigit() else 5600
-        w = h = None
-        if hasattr(self, "gst_width_edit"):
-            wt, ht = (self.gst_width_edit.text().strip(),
-                      self.gst_height_edit.text().strip())
-            w = int(wt) if wt.isdigit() else 1280
-            h = int(ht) if ht.isdigit() else 720
-        # 1. the aircraft's own downlink, both common codecs
-        if cv2_has_gstreamer() or gst_launch_path():
-            custom = ""
-            if hasattr(self, "gst_pipeline_edit"):
-                custom = self.gst_pipeline_edit.text().strip()
-            if custom:
-                candidates.append({"kind": "gst", "value": custom,
-                                   "label": "configured GStreamer pipeline",
-                                   "width": w or 1280, "height": h or 720})
-            for codec in ("h264", "h265"):
-                candidates.append({
-                    "kind": "gst",
-                    "value": default_gst_pipeline(port_num, codec),
-                    "label": f"GStreamer {codec.upper()} on UDP {port_num}",
-                    "width": w or 1280, "height": h or 720})
-        # 2. a configured network URL
-        if hasattr(self, "camera_url_edit"):
-            url = self.camera_url_edit.text().strip()
-            if url:
-                candidates.append({"kind": "network", "value": url,
-                                   "label": "network stream"})
-        # 3. local cameras
-        for index in range(3):
-            candidates.append({"kind": "usb", "value": index,
-                               "label": f"USB camera {index}"})
-        return candidates
+        """Every plausible source for the main camera, best first."""
+        return self.camera_form.candidates()
+
+    def hud_camera_candidates(self):
+        """Candidates for the background camera, minus the source the main
+        camera currently holds open - one device cannot serve both."""
+        in_use = None
+        if self.camera_thread is not None:
+            in_use = self.camera_thread.spec
+        return self.hud_camera_form.candidates(exclude=in_use)
 
     def open_camera_settings(self):
         self.camera_settings_dialog.exec()
 
-    def _on_camera_type_changed(self, index):
-        self.camera_source_stack.setCurrentIndex(index)
-        if index == 3:
-            self._refresh_gst_capability()
+    def open_hud_camera_settings(self):
+        self.hud_camera_settings_dialog.exec()
 
     def stop_camera_probe(self):
         probe = getattr(self, "camera_probe", None)
@@ -4115,15 +4393,7 @@ class GroundControlStation(QMainWindow):
         self.camera_probe = None
         # reflect the winning source in the settings dialog so the
         # operator can see what was picked (and tweak it)
-        kind = spec.get("kind")
-        if kind == "usb":
-            self.camera_type_combo.setCurrentIndex(1)
-            self.camera_index_edit.setText(str(spec["value"]))
-        elif kind == "network":
-            self.camera_type_combo.setCurrentIndex(2)
-        elif kind == "gst":
-            self.camera_type_combo.setCurrentIndex(3)
-            self.gst_pipeline_edit.setText(spec["value"])
+        self.camera_form.reflect(spec)
         self.start_camera(spec)
 
     @pyqtSlot(str)
@@ -4172,6 +4442,100 @@ class GroundControlStation(QMainWindow):
             else Qt.TransformationMode.FastTransformation,
         )
         self.camera_video_label.setPixmap(pixmap)
+
+    # ---- background (HUD) camera: the video behind the horizon ----
+
+    def stop_hud_camera_probe(self):
+        probe = getattr(self, "hud_camera_probe", None)
+        if probe is not None:
+            self.hud_camera_probe = None
+            probe.stop()
+
+    def toggle_hud_camera(self):
+        """Connect / disconnect the camera drawn behind the horizon."""
+        if self.hud_camera_thread is None:
+            if getattr(self, "hud_camera_probe", None) is not None:
+                return                      # auto-detect already running
+            spec = self.hud_camera_form.spec()
+            if spec is None:
+                if self.hud_camera_form.type_combo.currentIndex() == 2:
+                    self.horizon_view.set_status("Enter a stream URL first")
+                    return
+                self.start_hud_camera_autodetect()
+                return
+            self.start_hud_camera(spec)
+        else:
+            # Same ordering as the main camera: drop our reference first so
+            # a frame still queued in the event loop cannot repaint the
+            # backdrop right after we clear it.
+            thread = self.hud_camera_thread
+            self.hud_camera_thread = None
+            try:
+                thread.frame_ready.disconnect(self.on_hud_camera_frame)
+            except (TypeError, RuntimeError):
+                pass
+            thread.stop()
+            self.horizon_widget.clear_live_background()
+            self.horizon_view.connect_btn.setText("BG Cam")
+            self.horizon_view.set_status("")
+
+    def start_hud_camera(self, spec):
+        """Open one specific source and stream it behind the horizon."""
+        if self.hud_camera_thread is not None:
+            return
+        self.horizon_view.set_status("Connecting...")
+        self.hud_camera_thread = CameraThread(spec.get("value"), spec=spec)
+        self.hud_camera_thread.frame_ready.connect(self.on_hud_camera_frame)
+        self.hud_camera_thread.status.connect(self.on_hud_camera_status)
+        self.hud_camera_thread.start()
+
+    def start_hud_camera_autodetect(self):
+        """Find a second source for the horizon backdrop, off the GUI
+        thread. Silent when nothing is found: the horizon simply keeps its
+        still-photo background, which is a normal single-camera setup and
+        not an error worth shouting about."""
+        if self.hud_camera_thread is not None or \
+                getattr(self, "hud_camera_probe", None) is not None:
+            return
+        self.horizon_view.set_status("Searching...")
+        self.hud_camera_probe = CameraProbeThread(
+            self.hud_camera_candidates())
+        self.hud_camera_probe.found.connect(self._on_hud_camera_found)
+        self.hud_camera_probe.none_found.connect(
+            self._on_hud_camera_none_found)
+        self.hud_camera_probe.start()
+
+    @pyqtSlot(dict)
+    def _on_hud_camera_found(self, spec):
+        self.hud_camera_probe = None
+        self.hud_camera_form.reflect(spec)
+        self.start_hud_camera(spec)
+
+    @pyqtSlot(str)
+    def _on_hud_camera_none_found(self, message):
+        self.hud_camera_probe = None
+        self.horizon_view.set_status("No 2nd camera")
+
+    def on_hud_camera_status(self, text):
+        if text == "Connected":
+            self.horizon_view.connect_btn.setText("BG Off")
+            self.horizon_view.set_status("")
+            return
+        self.horizon_view.set_status(text)
+        if text.startswith("Failed") or text.startswith("OpenCV not installed") \
+                or text.startswith("Source opened") or text == "Camera feed lost":
+            self.hud_camera_thread = None
+            self.horizon_view.connect_btn.setText("BG Cam")
+            # back to the still photo, so the horizon never freezes on the
+            # last frame of a feed that has already died
+            self.horizon_widget.clear_live_background()
+
+    @pyqtSlot(QImage)
+    def on_hud_camera_frame(self, qimg):
+        # Drop frames queued before the disconnect (see on_camera_frame).
+        if self.hud_camera_thread is None:
+            return
+        self.horizon_widget.set_live_background(qimg)
 
     def take_photo(self):
         if self.camera_thread is None:
@@ -4753,6 +5117,9 @@ class GroundControlStation(QMainWindow):
         self.stop_camera_probe()
         if self.camera_thread is not None:
             self.camera_thread.stop()
+        self.stop_hud_camera_probe()
+        if self.hud_camera_thread is not None:
+            self.hud_camera_thread.stop()
         self.tile_server.stop()
         event.accept()
 

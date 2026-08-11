@@ -36,6 +36,11 @@ HUD / artificial horizon) and **map / panel readouts**. Both are fed from the sa
 
 The centre aircraft marker is fixed while the horizon rotates and shifts behind it.
 
+Behind the ball is either the still photo `assets/horizon_sky.jpg` or, when a
+**background camera** is connected from the horizon panel's own strip, that camera's
+live video — sky and ground then become a light tint over the picture. See
+[Camera & video → The background camera](camera-and-video.md#the-background-camera-behind-the-horizon).
+
 ---
 
 ## Status readouts

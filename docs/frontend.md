@@ -115,13 +115,19 @@ controls are provided. See [Logging](user-guide/logging.md).
 ## Camera subsystem
 
 - `CameraView` — the video widget with capture / record controls.
+- `HorizonView` — the artificial horizon plus a strip for its background camera.
 - `CameraThread` — captures frames from the selected source and emits `QImage`s.
 - `CameraProbeThread` — auto-detects a working source among USB / network / GStreamer
   candidates.
+- `CameraSourceForm` — the source picker (type + fields, `spec()` / `candidates()`)
+  shared by both cameras.
 - `GstProcessReader` — reads frames from a GStreamer pipeline when OpenCV lacks
   GStreamer support.
 - The **Camera Source** dialog (`_build_camera_settings_dialog`) selects Auto-detect,
-  USB, Network (RTSP/HTTP), or GStreamer UDP.
+  USB, Network (RTSP/HTTP), or GStreamer UDP for the main video panel; the **Horizon
+  Background Camera** dialog (`_build_hud_camera_settings_dialog`) does the same for the
+  second feed drawn behind the horizon (`toggle_hud_camera`,
+  `AttitudeIndicator.set_live_background`).
 
 Full details in [Camera & video](user-guide/camera-and-video.md).
 
