@@ -31,6 +31,11 @@ import statistics
 import sys
 import time
 
+# mt11_logger.py sits in the repo's temp/ directory, not beside this
+# file, so its folder has to go on the import path first.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, "temp"))
+
 from mt11_logger import Pod, Cmd, DEFAULT_IP, SDK_PORT
 
 N_SAMPLES = 15

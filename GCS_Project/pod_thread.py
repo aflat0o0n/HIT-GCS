@@ -1,9 +1,10 @@
 """
 pod_thread.py — UniPod MT11 attitude telemetry for the GCS frontend.
 
-Drop this next to gcs_frontend_pyqt6.py, together with mt11_logger.py
-(this imports the protocol client from there, so there is one source of
-truth for the framing rather than a second copy to keep in sync).
+Drop this next to gcs_frontend_pyqt6.py. The protocol client is imported
+from mt11_logger.py, which lives in the repo's temp/ directory, so there
+is one source of truth for the framing rather than a second copy to keep
+in sync.
 
 The pod is on its own LAN and has nothing to do with the MAVLink link,
 so this thread is completely independent of mav_thread / DroneClient.
@@ -25,13 +26,22 @@ file, then edit AXIS_MAP and set AXES_CONFIRMED = True.
 
 from __future__ import annotations
 
+import os
 import queue
 import socket
+import sys
 import time
 
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
 import struct
+
+# mt11_logger.py sits in the repo's temp/ directory, not beside this
+# file, so its folder has to go on the import path first. Resolved from
+# __file__ rather than the working directory, because the GCS is
+# launched from wherever the operator happens to be.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, "temp"))
 
 from mt11_logger import Pod, Cmd, DEFAULT_IP, SDK_PORT, RTSP_PORT
 
