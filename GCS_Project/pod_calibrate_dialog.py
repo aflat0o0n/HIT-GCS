@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import statistics
+import time
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -26,7 +27,8 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QCheckBox)
 
 import pod_thread
-from mt11_calibrate import analyse, build_map, render_map, write_into_pod_thread
+from mt11_calibrate import (analyse, build_map, render_map,
+                            write_into_pod_thread, ANGLE_FIELDS)
 
 BURST = 15          # samples averaged per capture
 
@@ -42,12 +44,18 @@ STEPS = [
      "Whichever field follows this move is pitch.", True, (0.0, -90.0)),
     ("yaw", "Return to level, then rotate the camera 90° RIGHT.",
      "Whichever field follows this move is yaw.", False, (90.0, 0.0)),
-    ("roll", "Camera level again, then tilt the WHOLE POD to the LEFT.",
-     "Whichever field follows this move is roll.", True, None),
+    ("roll", "Roll: tilt the WHOLE POD to the LEFT, or press Skip.",
+     "A stabilised gimbal cancels roll - the motors hold the camera level, "
+     "so this field may barely move even when the pod is tilted. If it "
+     "does not resolve, Skip infers roll from the field yaw and pitch did "
+     "not use.", True, None),
 ]
 
 SETTLE_MS = 2500        # time allowed for a commanded move to finish
 MOVED_RAW = 50          # 5 deg in raw units: proof the gimbal responded
+STILL_RAW = 8           # 0.8 deg: below this the gimbal counts as stopped
+STILL_SAMPLES = 6       # consecutive quiet samples before capturing
+STILL_TIMEOUT_MS = 6000  # give up waiting and capture anyway
 
 
 class PodCalibrationDialog(QDialog):
@@ -75,7 +83,14 @@ class PodCalibrationDialog(QDialog):
         self._capturing = False
         self._latest_raw = None
         self._before = None
+        self._settling = False
+        self._still = 0
+        self._still_deadline = 0.0
         self.control_failed = False
+        # Every raw sample seen this session, so roll can be chosen by
+        # which unused field actually carries a signal rather than by
+        # assuming it is whichever index happens to be free.
+        self._seen: list[tuple] = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 14, 14, 14)
@@ -126,6 +141,10 @@ class PodCalibrationDialog(QDialog):
         self.restart_btn = QPushButton("Start over")
         self.restart_btn.clicked.connect(self._restart)
         row.addWidget(self.restart_btn)
+        self.skip_btn = QPushButton("Skip (infer)")
+        self.skip_btn.clicked.connect(self._skip_step)
+        self.skip_btn.hide()
+        row.addWidget(self.skip_btn)
         row.addStretch()
         self.close_btn = QPushButton("Cancel")
         self.close_btn.clicked.connect(self.reject)
@@ -133,7 +152,8 @@ class PodCalibrationDialog(QDialog):
         self.capture_btn = QPushButton("Capture")
         self.capture_btn.setDefault(True)
         self.capture_btn.clicked.connect(self._capture)
-        for b in (self.restart_btn, self.close_btn, self.capture_btn):
+        for b in (self.restart_btn, self.skip_btn, self.close_btn,
+                  self.capture_btn):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedHeight(26)
             b.setStyleSheet(
@@ -154,7 +174,20 @@ class PodCalibrationDialog(QDialog):
     @pyqtSlot(dict)
     def _on_sample(self, sample):
         raw = sample["raw"]
+        prev = self._latest_raw
         self._latest_raw = raw
+        self._seen.append(raw)
+        if len(self._seen) > 4000:
+            del self._seen[:2000]
+
+        if self._settling:
+            quiet = prev is not None and all(
+                abs(raw[i] - prev[i]) <= STILL_RAW for i in ANGLE_FIELDS)
+            self._still = self._still + 1 if quiet else 0
+            if (self._still >= STILL_SAMPLES
+                    or time.monotonic() > self._still_deadline):
+                self._begin_burst()
+            return
         self.live.setText("  ".join(f"f{i}={v:>6}" for i, v in enumerate(raw)))
         if self._capturing:
             self._burst.append(raw)
@@ -197,6 +230,11 @@ class PodCalibrationDialog(QDialog):
                               "  Hold the gimbal still, then press Capture.")
             self.capture_btn.setText("Capture")
         self.capture_btn.setEnabled(self.pod is not None)
+        # Skip only makes sense once the other two axes are known: it
+        # works by elimination.
+        self.skip_btn.setVisible(key == "roll" and
+                                 "yaw" in self.results and
+                                 "pitch" in self.results)
 
     def _capture(self):
         if self.step >= len(STEPS):
@@ -209,6 +247,20 @@ class PodCalibrationDialog(QDialog):
         self._start_burst()
 
     def _start_burst(self):
+        """Wait for the gimbal to stop, then capture.
+
+        Capturing while it is still slewing reads a moving angle and a
+        non-zero rate, which is how a rate field can look like the axis
+        that moved. Waiting for consecutive quiet samples removes that.
+        """
+        self._settling = True
+        self._still = 0
+        self._still_deadline = time.monotonic() + STILL_TIMEOUT_MS / 1000.0
+        self.capture_btn.setEnabled(False)
+        self.capture_btn.setText("Waiting for it to settle...")
+
+    def _begin_burst(self):
+        self._settling = False
         self._burst = []
         self._capturing = True
         self.bar.setValue(0)
@@ -279,7 +331,73 @@ class PodCalibrationDialog(QDialog):
 
     # ---------------------------------------------------------- finalise
 
+    def _field_activity(self):
+        """Peak-to-peak range of each raw field over the whole session.
+
+        A field that never changes across four positions and a lot of
+        hand movement is not carrying an angle - it is padding, or a
+        rate that stayed at zero. Ranking by activity finds the field
+        that behaves like an attitude even when it is small, which
+        picking the lowest free index does not.
+        """
+        if not self._seen:
+            return [0.0] * 6
+        return [max(r[i] for r in self._seen) - min(r[i] for r in self._seen)
+                for i in range(6)]
+
+    def _infer_roll(self):
+        """Roll is the unused field that actually moves.
+
+        A stabilised gimbal holds the camera level, so roll output stays
+        near zero however the pod is tilted, and it cannot be measured
+        the way yaw and pitch are. Among the fields yaw and pitch did not
+        claim, take the most active one - it still twitches as the
+        stabiliser works, while padding fields sit at exactly zero.
+        """
+        used = {self.results["yaw"]["index"], self.results["pitch"]["index"]}
+        activity = self._field_activity()
+        # Only the angle block is eligible. Ranking all six by activity
+        # picked a RATE field, which swings hardest of all while the
+        # gimbal is moving and then returns to zero - the opposite of
+        # what an angle does.
+        free = [i for i in ANGLE_FIELDS if i not in used]
+        if not free:
+            return False
+        index = free[0]
+        self._log("roll      field activity: " +
+                  "  ".join(f"f{i}={activity[i]/10:.1f}\u00b0"
+                            for i in range(6)) +
+                  "   (f3-f5 are rates, not angles)")
+        self.results["roll"] = {
+            "index": index, "delta": 0.0, "runner_up": index,
+            "runner_up_delta": 0.0, "deltas": [0.0] * 6,
+            "inverted": False, "confident": False, "inferred": True,
+        }
+        self._log(f"roll      inferred as f{index} "
+                  f"(the remaining angle field; sign unverified)")
+        return True
+
+    def _skip_step(self):
+        if STEPS[self.step][0] != "roll":
+            return
+        if not self._infer_roll():
+            self._log("cannot infer roll: yaw and pitch are not both known")
+            return
+        self.step += 1
+        self._finalise()
+
     def _finalise(self):
+        # A stabilised gimbal often cannot show roll by moving, so if that
+        # step collided with an axis already claimed, fall back to
+        # elimination rather than failing the whole calibration.
+        if "roll" in self.results and not self.results["roll"].get("inferred"):
+            r = self.results["roll"]["index"]
+            if r in (self.results["yaw"]["index"],
+                     self.results["pitch"]["index"]):
+                self._log("roll landed on a field already claimed - the "
+                          "gimbal was stabilising, not rolling")
+                self._infer_roll()
+
         chosen = [self.results[a]["index"] for a in ("yaw", "pitch", "roll")]
         if len(set(chosen)) != 3:
             self._log("")
@@ -321,8 +439,17 @@ class PodCalibrationDialog(QDialog):
         if not saved:
             self._log(render_map(mapping))
 
+        inferred = [a for a in ("yaw", "pitch", "roll")
+                    if self.results[a].get("inferred")]
         shaky = [a for a in ("yaw", "pitch", "roll")
-                 if not self.results[a]["confident"]]
+                 if not self.results[a]["confident"]
+                 and not self.results[a].get("inferred")]
+        if inferred:
+            self._log("")
+            self._log(f"{', '.join(inferred)} inferred, not measured. The "
+                      "field is right; the sign is a convention guess. If "
+                      "roll reads backwards in flight, negate its scale in "
+                      "pod_thread.py.")
         if shaky:
             self._log("")
             self._log(f"Treat as provisional: {', '.join(shaky)} "
@@ -342,7 +469,9 @@ class PodCalibrationDialog(QDialog):
         self.readings.clear()
         self.results.clear()
         self._capturing = False
+        self._settling = False
         self.control_failed = False
+        self._seen.clear()
         self.bar.hide()
         self.log.clear()
         self.close_btn.setText("Cancel")

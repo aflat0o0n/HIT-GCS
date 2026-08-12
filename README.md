@@ -102,6 +102,9 @@ The complete wiki lives in [`docs/`](docs/Home.md). Start here:
   [Testing with SITL](docs/development/testing-with-sitl.md)
 - [Troubleshooting](docs/troubleshooting.md)
 
+  rtsp://192.168.144.25:8554/video1
+
+
 ---
 
 ## Repository layout
