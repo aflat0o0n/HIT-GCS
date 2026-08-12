@@ -42,11 +42,29 @@ from PyQt6.QtWidgets import (
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPointF, QRectF
+from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
+                          QPointF, QRect, QRectF)
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from pymavlink import mavutil
+
+# UniPod MT11 gimbal support is optional: run.py imports this module at
+# startup, so a missing pod_thread.py must not stop the GCS from opening.
+try:
+    from pod_thread import (PodTelemetryThread, pod_stream_reachable,
+                            POD_RTSP_URL)
+except ImportError:
+    PodTelemetryThread = None
+    POD_RTSP_URL = ""
+
+    def pod_stream_reachable(*_args, **_kwargs):
+        return False
+
+try:
+    from pod_calibrate_dialog import PodCalibrationDialog
+except ImportError:
+    PodCalibrationDialog = None
 
 
 TILE_MIN_ZOOM = 12
@@ -1172,6 +1190,24 @@ class GstProcessReader:
             self.proc = None
 
 
+def _force_rtsp_tcp(source):
+    """Make FFmpeg carry RTSP over TCP instead of UDP.
+
+    A lost UDP packet in H.265 costs not just its own frame but every
+    later frame that references it, which FFmpeg reports as "Could not
+    find ref with POC" and shows as smearing or a brief freeze. TCP
+    retransmits instead, trading a little latency for an intact picture.
+
+    This is an environment variable read by FFmpeg when the capture is
+    opened, not a property of the object, so it MUST be set before
+    cv2.VideoCapture() rather than after.
+    """
+    if "rtsp" not in str(source).lower():
+        return
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+        "rtsp_transport;tcp|max_delay;500000|buffer_size;2097152")
+
+
 class CameraProbeThread(QThread):
     """Finds a working video source at startup so the operator does not
     have to configure anything for the common cases.
@@ -1242,9 +1278,14 @@ class CameraProbeThread(QThread):
                 if not reader.isOpened():
                     return False
             else:
+                _force_rtsp_tcp(spec["value"])
                 reader = cv2.VideoCapture(spec["value"])
                 if not reader.isOpened():
                     return False
+                try:
+                    reader.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
 
             deadline = time.time() + self.timeout
             while time.time() < deadline:
@@ -1341,6 +1382,7 @@ class CameraThread(QThread):
             # but delivers no frames). Try DSHOW first for integer
             # indexes, then fall back to the platform default.
             attempts = []
+            _force_rtsp_tcp(self.source)
             if isinstance(self.source, int) and hasattr(cv2, "CAP_DSHOW"):
                 attempts.append(("DirectShow", lambda: cv2.VideoCapture(
                     self.source, cv2.CAP_DSHOW)))
@@ -1358,8 +1400,11 @@ class CameraThread(QThread):
                     f"(tried {', '.join(n for n, _ in attempts)})")
                 return
 
-            # Keep only the newest frame: without this, network streams
-            # drift seconds behind the aircraft.
+        # Keep only the newest frame: without this, network streams drift
+        # seconds behind the aircraft. Applies to the network branch too,
+        # which is the one this was written for - it previously ran only
+        # for USB cameras because of where it sat.
+        if kind != "gst":
             try:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             except Exception:
@@ -1397,11 +1442,24 @@ class CameraThread(QThread):
         self.status.emit("Connected")
 
         video_writer = None
+        # A single failed read is not a dead camera. Panning the gimbal
+        # changes the whole scene at once, which spikes the H.265 bitrate
+        # and costs a few frames; breaking on the first False turned that
+        # brief glitch into a permanent disconnect that only Connect could
+        # undo. Tolerate a run of failures and only give up once the feed
+        # has really stopped.
+        MAX_READ_FAILURES = 30          # ~1 s of genuine silence
+        read_failures = 0
         while self.running:
             ret, frame = cap.read()
-            if not ret:
-                self.status.emit("Camera feed lost")
-                break
+            if not ret or frame is None:
+                read_failures += 1
+                if read_failures >= MAX_READ_FAILURES:
+                    self.status.emit("Camera feed lost")
+                    break
+                time.sleep(0.02)
+                continue
+            read_failures = 0
             h, w = frame.shape[:2]
 
             if self.snapshot_requested:
@@ -1766,6 +1824,13 @@ class CameraSourceForm(QWidget):
         if url:
             candidates.append({"kind": "network", "value": url,
                                "label": "network stream"})
+        # 2b. the MT11 pod, offered first but only when it actually
+        # answers, so a live aircraft downlink is never displaced by a pod
+        # that is not plugged in - and vice versa. exclude= below still
+        # stops both cameras opening the same pod stream.
+        if pod_stream_reachable():
+            candidates.insert(0, {"kind": "network", "value": POD_RTSP_URL,
+                                  "label": "UniPod MT11"})
         # 3. local cameras
         for index in usb_indexes:
             candidates.append({"kind": "usb", "value": index,
@@ -1788,6 +1853,161 @@ class CameraSourceForm(QWidget):
         elif kind == "gst":
             self.type_combo.setCurrentIndex(3)
             self.pipeline_edit.setText(spec["value"])
+
+
+class PodOverlay(QWidget):
+    """Reticle and gimbal attitude, painted over the camera video.
+
+    A transparent sibling of the video label rather than a set of QLabels:
+    the reticle has to sit on the video's true centre, and the video is
+    letterboxed inside the label whenever the stream's aspect ratio does
+    not match the panel, so the centre moves as the panel is resized or
+    swapped between thumbnail and fullscreen. Painting lets us follow the
+    picture instead of the widget.
+
+    It is transparent to the mouse, so the FloatingPanel drag/swap
+    handler underneath keeps working exactly as before.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self.sample = None          # latest pod telemetry dict
+        self.show_reticle = True
+        self.video_rect = QRect()   # where the picture actually is
+
+    # ---- inputs -------------------------------------------------------
+
+    def set_sample(self, sample):
+        self.sample = sample
+        self.update()
+
+    def set_video_rect(self, rect):
+        if rect != self.video_rect:
+            self.video_rect = rect
+        self.update()
+
+    # ---- drawing ------------------------------------------------------
+
+    @staticmethod
+    def _halo(painter, x, y, text, colour, align_right=False):
+        """Light text on a dark halo: legible over both sky and ground,
+        which a plain coloured label is not."""
+        fm = painter.fontMetrics()
+        if align_right:
+            x -= fm.horizontalAdvance(text)
+        painter.setPen(QPen(QColor(0, 0, 0, 200)))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                       (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            painter.drawText(int(x + dx), int(y + dy), text)
+        painter.setPen(QPen(colour))
+        painter.drawText(int(x), int(y), text)
+        return fm.horizontalAdvance(text)
+
+    def paintEvent(self, event):
+        # The reticle marks where the camera is aimed, so it is only
+        # meaningful on an actual picture. The attitude readout is not:
+        # the gimbal keeps reporting whether or not video is arriving, and
+        # hiding the angles whenever a frame is missing would blank the
+        # numbers exactly when the operator most wants to know where the
+        # pod is pointing. So they get separate rectangles.
+        video = self.video_rect
+        has_video = (not video.isEmpty()) and video.width() >= 40
+        text_area = video if has_video else self.rect()
+        if text_area.isEmpty() or text_area.width() < 40:
+            return
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.show_reticle and has_video:
+            self._draw_reticle(p, video)
+        if self.sample is not None:
+            self._draw_attitude(p, text_area)
+        p.end()
+
+    def _draw_reticle(self, p, r):
+        """Centre cross with a gap, so the aim point stays visible."""
+        cx, cy = r.center().x(), r.center().y()
+        arm = max(8, int(min(r.width(), r.height()) * 0.045))
+        gap = max(3, arm // 3)
+
+        # dark pass first, then the bright line on top: the reticle stays
+        # readable against a light sky or a bright road surface
+        for colour, width in ((QColor(0, 0, 0, 170), 3.0),
+                              (QColor(210, 235, 210, 230), 1.2)):
+            p.setPen(QPen(colour, width))
+            p.drawLine(cx - arm, cy, cx - gap, cy)
+            p.drawLine(cx + gap, cy, cx + arm, cy)
+            p.drawLine(cx, cy - arm, cx, cy - gap)
+            p.drawLine(cx, cy + gap, cx, cy + arm)
+
+        p.setPen(QPen(QColor(210, 235, 210, 160), 1.0))
+        p.drawPoint(cx, cy)
+
+    def _draw_attitude(self, p, r):
+        """Gimbal angles bottom-left, link/mode bottom-right, both inside
+        the picture so they cannot drift onto the black letterbox bars."""
+        s = self.sample
+        big = max(9, int(min(r.width(), r.height()) * 0.030))
+        small = max(8, int(big * 0.78))
+        pad = max(6, int(r.width() * 0.012))
+
+        gold = QColor(HIT_GOLD)
+        warn = QColor(235, 170, 60)
+        unverified = not s.get("confirmed", False)
+
+        f = QFont("Consolas")
+        f.setPixelSize(big)
+        f.setBold(True)
+        p.setFont(f)
+        line_h = p.fontMetrics().height()
+
+        x = r.left() + pad
+        y = r.bottom() - pad - int(line_h * 0.3)
+
+        # bottom up, so the block grows away from the control strip
+        rows = [("ROLL", s.get("roll")), ("PITCH", s.get("pitch")),
+                ("YAW", s.get("yaw"))]
+        for name, value in rows:
+            if value is None:
+                continue
+            text = f"{name:<5} {value:+7.1f}\u00b0"
+            self._halo(p, x, y, text, warn if unverified else gold)
+            y -= line_h
+
+        if unverified:
+            f2 = QFont("Consolas")
+            f2.setPixelSize(small)
+            p.setFont(f2)
+            self._halo(p, x, y - 2, "AXES UNCALIBRATED", warn)
+
+        # right side: zoom, mode, link quality
+        f3 = QFont("Consolas")
+        f3.setPixelSize(small)
+        p.setFont(f3)
+        rline = p.fontMetrics().height()
+        rx = r.right() - pad
+        ry = r.bottom() - pad - int(rline * 0.3)
+
+        bits = []
+        rtt = s.get("rtt_ms")
+        if rtt is not None:
+            bits.append(f"{rtt:.0f} ms")
+        if s.get("mode"):
+            bits.append(s["mode"])
+        if s.get("zoom") is not None:
+            bits.append(f"{s['zoom']:.1f}x")
+        for text in bits:
+            self._halo(p, rx, ry, text, gold, align_right=True)
+            ry -= rline
+
+        if s.get("recording"):
+            self._halo(p, rx, ry, "\u25cf REC", QColor(230, 70, 70),
+                       align_right=True)
 
 
 class CameraView(QWidget):
@@ -1820,6 +2040,11 @@ class CameraView(QWidget):
             f" font-size: 9px; border: none; padding: 1px 4px;")
         self.status_label.hide()
 
+        # Reticle + gimbal attitude, painted above the video. Created after
+        # the video label so it stacks on top of it.
+        self.pod_overlay = PodOverlay(self)
+        self.pod_overlay.hide()
+
         self.strip = QFrame(self)
         self.strip.setStyleSheet(
             f"background-color: rgba(18,16,15,220);"
@@ -1851,6 +2076,30 @@ class CameraView(QWidget):
             strip_lay.addWidget(b)
         strip_lay.addStretch()
 
+        # Gimbal controls, right-hand group. Hidden until the pod answers,
+        # so an aircraft downlink or a webcam is not cluttered with
+        # controls for hardware that is not there.
+        self.gimbal_btns = []
+        self.gimbal_up = mk("\u25b2", "Tilt up (hold)", 24)
+        self.gimbal_down = mk("\u25bc", "Tilt down (hold)", 24)
+        self.gimbal_left = mk("\u25c0", "Pan left (hold)", 24)
+        self.gimbal_right = mk("\u25b6", "Pan right (hold)", 24)
+        self.gimbal_center = mk("\u2316", "Recentre the gimbal", 26)
+        self.zoom_in_btn = mk("+", "Zoom in (hold)", 22)
+        self.zoom_out_btn = mk("\u2212", "Zoom out (hold)", 22)
+        for b in (self.gimbal_left, self.gimbal_up, self.gimbal_down,
+                  self.gimbal_right, self.gimbal_center,
+                  self.zoom_out_btn, self.zoom_in_btn):
+            b.setAutoRepeat(False)     # held, not repeated: we send start/stop
+            strip_lay.addWidget(b)
+            self.gimbal_btns.append(b)
+            b.hide()
+
+    def set_gimbal_controls_visible(self, visible):
+        """Show the pan/tilt/zoom group only while a pod is answering."""
+        for b in self.gimbal_btns:
+            b.setVisible(visible)
+
     def resizeEvent(self, event):
         # The strip always keeps its full height so the buttons never
         # become unclickable; panel minimums guarantee room for it.
@@ -1864,7 +2113,50 @@ class CameraView(QWidget):
         self.status_label.adjustSize()
         self.status_label.move(4, 4)
         self.status_label.raise_()
+        self.pod_overlay.setGeometry(0, 0, w, max(0, h - strip_h))
+        self.pod_overlay.set_video_rect(self._video_rect())
+        self.pod_overlay.raise_()
+        self.strip.raise_()           # strip stays clickable above both
         super().resizeEvent(event)
+
+    def _video_rect(self):
+        """Where the picture actually is inside the video label.
+
+        The pixmap is scaled KeepAspectRatio and centred, so it rarely
+        fills the label; the reticle must sit on the picture's centre,
+        not the widget's, or it drifts off-aim on a letterboxed feed.
+        """
+        box = self.video_label.geometry()
+        pm = self.video_label.pixmap()
+        if pm is None or pm.isNull():
+            return QRect()
+        dpr = pm.devicePixelRatio() or 1.0
+        pw, ph = int(pm.width() / dpr), int(pm.height() / dpr)
+        return QRect(box.left() + max(0, (box.width() - pw) // 2),
+                     box.top() + max(0, (box.height() - ph) // 2),
+                     min(pw, box.width()), min(ph, box.height()))
+
+    def set_pod_sample(self, sample):
+        """Latest gimbal telemetry, or None to clear the overlay."""
+        self.pod_overlay.set_sample(sample)
+        self.pod_overlay.setVisible(sample is not None)
+        if sample is not None:
+            self.pod_overlay.setGeometry(
+                0, 0, self.width(), max(0, self.height() - self.STRIP_H))
+            self.pod_overlay.set_video_rect(self._video_rect())
+            self.pod_overlay.raise_()
+            self.strip.raise_()       # controls stay clickable on top
+
+    def refresh_pod_overlay(self):
+        """Re-measure the picture after a new frame: the letterbox bars
+        change the moment the stream's resolution or the panel size does.
+
+        Not guarded on isVisible(): a widget reports itself invisible
+        while any ancestor is hidden, which happens during the
+        map/camera swap, and skipping the update there left the reticle
+        measured against the previous layout.
+        """
+        self.pod_overlay.set_video_rect(self._video_rect())
 
     def set_status(self, text):
         self.status_label.setText(text)
@@ -4101,6 +4393,7 @@ class GroundControlStation(QMainWindow):
         self.camera_view.photo_btn.clicked.connect(self.take_photo)
         self.camera_view.record_btn.clicked.connect(self.toggle_recording)
         self.camera_view.settings_btn.clicked.connect(self.open_camera_settings)
+        self._wire_gimbal_buttons()
         self._build_camera_settings_dialog()
         # Connect to whatever video source is available, without waiting
         # for the operator: probing happens on a worker thread shortly
@@ -4252,6 +4545,16 @@ class GroundControlStation(QMainWindow):
         and the floating camera widget must stay compact."""
         self.camera_thread = None
 
+        # Pod telemetry is independent of both the camera and the MAVLink
+        # link, and reconnects on its own, so starting it here is safe even
+        # when the pod is not powered yet.
+        self.pod_thread = None
+        if PodTelemetryThread is not None:
+            self.pod_thread = PodTelemetryThread()
+            self.pod_thread.sample.connect(self.on_pod_sample)
+            self.pod_thread.link.connect(self.on_pod_link)
+            self.pod_thread.start()
+
         self.camera_settings_dialog = QDialog(self)
         self.camera_settings_dialog.setWindowTitle("Camera Source")
         self.camera_settings_dialog.setStyleSheet(
@@ -4264,6 +4567,14 @@ class GroundControlStation(QMainWindow):
         self.camera_form = CameraSourceForm(self._combo_style,
                                             self._edit_style)
         dlg_lay.addWidget(self.camera_form)
+
+        # Gimbal axis calibration lives here because it is a property of
+        # the video source, and it is the only pod setting the operator
+        # ever has to touch.
+        if PodCalibrationDialog is not None:
+            self.pod_calib_btn = self._make_button(
+                "Calibrate Gimbal Axes", self.open_pod_calibration)
+            dlg_lay.addWidget(self.pod_calib_btn)
 
         done = self._make_button("Done", self.camera_settings_dialog.accept)
         dlg_lay.addWidget(done)
@@ -4478,6 +4789,71 @@ class GroundControlStation(QMainWindow):
             else Qt.TransformationMode.FastTransformation,
         )
         self.camera_video_label.setPixmap(pixmap)
+        # the picture's size and position just changed, so the reticle
+        # has to be re-centred on it
+        self.camera_view.refresh_pod_overlay()
+
+    GIMBAL_SPEED = 40          # -100..100; moderate so a hold is controllable
+
+    def _wire_gimbal_buttons(self):
+        """Press-and-hold pan/tilt: pressed() starts the motion, released()
+        stops it. A gimbal takes a speed and keeps going until told
+        otherwise, so a plain clicked() would leave it slewing."""
+        v = self.camera_view
+        s = self.GIMBAL_SPEED
+        moves = ((v.gimbal_left, (-s, 0)), (v.gimbal_right, (s, 0)),
+                 (v.gimbal_up, (0, s)), (v.gimbal_down, (0, -s)))
+        for btn, (yaw, pitch) in moves:
+            btn.pressed.connect(
+                lambda y=yaw, p=pitch: self._gimbal_rotate(y, p))
+            btn.released.connect(self._gimbal_stop)
+        v.gimbal_center.clicked.connect(self._gimbal_center)
+        v.zoom_in_btn.pressed.connect(lambda: self._gimbal_zoom(1))
+        v.zoom_out_btn.pressed.connect(lambda: self._gimbal_zoom(-1))
+        for b in (v.zoom_in_btn, v.zoom_out_btn):
+            b.released.connect(lambda: self._gimbal_zoom(0))
+
+    def _gimbal_rotate(self, yaw_speed, pitch_speed):
+        if self.pod_thread is not None:
+            self.pod_thread.cmd_rotate(yaw_speed, pitch_speed)
+
+    def _gimbal_stop(self):
+        if self.pod_thread is not None:
+            self.pod_thread.cmd_stop()
+
+    def _gimbal_center(self):
+        if self.pod_thread is not None:
+            self.pod_thread.cmd_center()
+
+    def _gimbal_zoom(self, direction):
+        if self.pod_thread is not None:
+            self.pod_thread.cmd_zoom(direction)
+
+    def open_pod_calibration(self):
+        """Guided axis calibration, driven by the telemetry stream that is
+        already running - a second socket to the pod would steal its
+        replies and both links would look dead."""
+        if PodCalibrationDialog is None:
+            return
+        if self.pod_thread is None:
+            self.camera_view.set_status("Pod telemetry is not available")
+            return
+        PodCalibrationDialog(self.pod_thread, self,
+                             panel=PANEL, text=TEXT,
+                             gold=HIT_GOLD, red=HIT_RED).exec()
+
+    @pyqtSlot(dict)
+    def on_pod_sample(self, sample):
+        self.camera_view.set_pod_sample(sample)
+        self.camera_view.set_gimbal_controls_visible(True)
+
+    @pyqtSlot(bool, str)
+    def on_pod_link(self, up, message):
+        if not up:
+            self.camera_view.set_pod_sample(None)
+            self.camera_view.set_gimbal_controls_visible(False)
+            # never leave the gimbal slewing on a link we no longer have
+            self._gimbal_stop()
 
     # ---- background (HUD) camera: the video behind the horizon ----
 
@@ -5147,6 +5523,9 @@ class GroundControlStation(QMainWindow):
         self.stop_hud_camera_probe()
         if self.hud_camera_thread is not None:
             self.hud_camera_thread.stop()
+        if getattr(self, "pod_thread", None) is not None:
+            self.pod_thread.stop()
+            self.pod_thread.wait(3000)
         self.tile_server.stop()
         event.accept()
 
