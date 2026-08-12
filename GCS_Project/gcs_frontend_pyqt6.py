@@ -2521,10 +2521,11 @@ class MapOverlayContainer(QWidget):
                                        min_w=210, min_h=150)
         self.pip_panel.clicked.connect(self.swap_views)
         # horizon: square-ish minimum so the compass and tapes stay legible,
-        # plus room for its background-camera strip
+        # plus room for its background-camera strip.
+        # No corner tag - an artificial horizon is self-evident, and the chip
+        # only ate into the instrument.
         strip_h = self._horizon_strip_h = getattr(horizon_widget, "STRIP_H", 0)
-        self.horizon_panel = FloatingPanel(self, tag="HORIZON",
-                                           clickable=False,
+        self.horizon_panel = FloatingPanel(self, clickable=False,
                                            min_w=150, min_h=150 + strip_h)
         self.horizon_panel.set_content(horizon_widget, reserve_bottom=strip_h)
         self._panels_placed = False
@@ -2536,10 +2537,11 @@ class MapOverlayContainer(QWidget):
     def _apply(self):
         if self.camera_is_main:
             main, thumb = self.camera_view, self.map_view
-            self.pip_panel.tag = "MAP"
+            self.pip_panel.tag = ""
         else:
             main, thumb = self.map_view, self.camera_view
-            self.pip_panel.tag = "CAMERA"
+            # No tag on the camera thumbnail: a video feed needs no label.
+            self.pip_panel.tag = ""
         main.setParent(self)
         main.setGeometry(0, 0, self.width(), self.height())
         main.show()
@@ -2849,8 +2851,13 @@ class MissionPlannerWindow(QMainWindow):
         # Selected waypoint's altitude is edited directly in the table's
         # Altitude column; no separate detail panel is needed.
 
+        # Two different erases, side by side and labelled as such: "Clear All"
+        # only empties this plan, while "Clear on Vehicle" wipes the mission
+        # stored in the flight controller - which is what the Data map shows.
         clear_row = QHBoxLayout()
         clear_row.addWidget(self._make_button("Clear All", self.clear_waypoints))
+        clear_row.addWidget(
+            self._make_button("Clear on Vehicle", self.clear_mission_on_vehicle))
         right.addLayout(clear_row)
 
         # Vehicle mission Read/Write
@@ -3210,11 +3217,57 @@ class MissionPlannerWindow(QMainWindow):
             self._selected_row = rows[0].row()
 
     def clear_waypoints(self):
+        """Empty the plan on THIS screen only. The mission already written to
+        the flight controller is untouched, so it keeps flying in AUTO and
+        keeps showing on the Data map - use Clear on Vehicle for that."""
+        had_any = bool(self.waypoints)
         self.waypoints = []
         self._refresh_wp_table()
         if self.map_ready:
             self.map_view.page().runJavaScript("clearWaypointMarkers();")
-        self.status_label.setText("No waypoints yet")
+        self.status_label.setText(
+            "Plan cleared here - the vehicle still holds its mission "
+            "(use Clear on Vehicle)" if had_any else "No waypoints yet")
+
+    def clear_mission_on_vehicle(self):
+        """Erase the mission stored on the flight controller, then drop it
+        from both maps. This is what removes the waypoints from the Data
+        screen: that map mirrors the mission the VEHICLE holds, not the plan
+        being edited here."""
+        mav_thread = self.main_app.mav_thread
+        if mav_thread is None:
+            self.status_label.setText("Not connected - cannot clear the vehicle mission")
+            return
+        if not hasattr(mav_thread, "queue_mission_clear"):
+            self.status_label.setText(
+                "This backend build cannot clear the vehicle mission")
+            return
+        reply = QMessageBox.question(
+            self, "Confirm Clear on Vehicle",
+            "Erase the mission stored on the vehicle?\n\n"
+            "The flight controller will have NO mission left to fly in AUTO. "
+            "This cannot be undone - Write the mission again to restore it.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        mav_thread.queue_mission_clear()
+        self.status_label.setText("Clearing mission on vehicle...")
+
+    def on_mission_cleared(self, accepted):
+        """Vehicle answered the erase. Only wipe the maps if it ACCEPTED -
+        a rejected clear leaves the mission on board, and a blank map would
+        be a lie about what the aircraft would fly."""
+        if not accepted:
+            self.status_label.setText(
+                "Vehicle did NOT clear its mission - it still holds the old one")
+            return
+        self.waypoints = []
+        self._refresh_wp_table()
+        if self.map_ready:
+            self.map_view.page().runJavaScript("clearWaypointMarkers();")
+        self._sync_to_data_map()        # empties the Data map too
+        self.status_label.setText("Mission cleared on vehicle and on both maps")
 
     # ----- Read / Write mission to the vehicle -------------------------------
     def write_mission(self):
@@ -5157,6 +5210,10 @@ class GroundControlStation(QMainWindow):
             self.mav_thread.status.connect(self.on_status)
             self.mav_thread.mission_status.connect(self.on_mission_status)
             self.mav_thread.mission_downloaded.connect(self.on_mission_downloaded)
+            # Optional backend capability, like home_position below: older
+            # mavlink_thread builds have no mission-clear support.
+            if hasattr(self.mav_thread, "mission_cleared"):
+                self.mav_thread.mission_cleared.connect(self.on_mission_cleared)
             self.mav_thread.param_received.connect(self.on_param_received)
             # Optional backend capability: connect it only if this build's
             # mavlink_thread actually emits HOME_POSITION.
@@ -5236,6 +5293,21 @@ class GroundControlStation(QMainWindow):
     def on_mission_downloaded(self, waypoints):
         if self.mission_planner_window is not None:
             self.mission_planner_window.on_mission_downloaded(waypoints)
+
+    def on_mission_cleared(self, accepted):
+        """The vehicle's mission is gone, so the Data map must not keep
+        showing it. Cleared here rather than only in the Plan window, because
+        the Data map has to end up empty even if the Plan window was closed
+        (or was never opened) since the mission was drawn."""
+        if accepted:
+            self.show_mission_waypoints([])
+            self.log_message("Mission cleared on vehicle", "warning")
+        else:
+            self.log_message(
+                "Vehicle mission NOT cleared - it still holds the old mission",
+                "error")
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.on_mission_cleared(accepted)
 
     def _get_arm_safety_warnings(self):
         # Telemetry values can be the placeholder "--" (a string) when there

@@ -6,9 +6,11 @@ public contract is IDENTICAL, so the GUI is unchanged:
 
     signals : telemetry(dict), position(float,float), status(str),
               mission_status(str), mission_downloaded(list),
+              mission_cleared(bool),
               param_received(str, float), home_position(float,float,float)
     methods : queue_arm, queue_set_mode, queue_takeoff,
               queue_mission_upload, queue_mission_download,
+              queue_mission_clear,
               queue_param_refresh, queue_param_set, queue_set_home, stop
     ctor    : MavlinkThread(connection_string, baud=None)
 
@@ -60,6 +62,9 @@ class MavlinkThread(QThread):
     status = pyqtSignal(str)
     mission_status = pyqtSignal(str)
     mission_downloaded = pyqtSignal(list)
+    # True only when the VEHICLE acknowledged the erase, so the GUI never
+    # shows an empty map while the flight controller still holds a mission.
+    mission_cleared = pyqtSignal(bool)
     param_received = pyqtSignal(str, float)
     home_position = pyqtSignal(float, float, float)
 
@@ -79,6 +84,12 @@ class MavlinkThread(QThread):
 
     def queue_mission_download(self):
         self.command_queue.put(("download_mission", None))
+
+    def queue_mission_clear(self):
+        """Erase the mission stored on the flight controller (MISSION_CLEAR_ALL).
+        Wiping what the vehicle would fly in AUTO is safety-relevant; the GUI
+        confirms it before we ever get here."""
+        self.command_queue.put(("clear_mission", None))
 
     def queue_param_refresh(self):
         self.command_queue.put(("request_params", None))
@@ -243,6 +254,8 @@ class MavlinkThread(QThread):
                     self._do_mission_upload(payload)
                 elif cmd == "download_mission":
                     self._do_mission_download()
+                elif cmd == "clear_mission":
+                    self._do_mission_clear()
                 elif cmd == "request_params":
                     self._do_param_refresh()
                 elif cmd == "set_param":
@@ -340,6 +353,21 @@ class MavlinkThread(QThread):
             self.mission_downloaded.emit(wps)
         except Exception as e:
             self.mission_status.emit(f"Mission download failed: {e}")
+
+    def _do_mission_clear(self):
+        try:
+            self.mission_status.emit("Clearing mission on vehicle...")
+            r = self.bridge.mission_clear()
+            accepted = bool(r.get("accepted"))
+            if accepted:
+                self.mission_status.emit("Mission cleared on vehicle")
+            else:
+                self.mission_status.emit(
+                    f"Mission clear rejected by vehicle ({r.get('result')})")
+            self.mission_cleared.emit(accepted)
+        except Exception as e:
+            self.mission_status.emit(f"Mission clear failed: {e}")
+            self.mission_cleared.emit(False)
 
     def _do_param_refresh(self):
         try:
