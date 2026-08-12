@@ -1,0 +1,297 @@
+"""
+pod_thread.py — UniPod MT11 attitude telemetry for the GCS frontend.
+
+Drop this next to gcs_frontend_pyqt6.py, together with mt11_logger.py
+(this imports the protocol client from there, so there is one source of
+truth for the framing rather than a second copy to keep in sync).
+
+The pod is on its own LAN and has nothing to do with the MAVLink link,
+so this thread is completely independent of mav_thread / DroneClient.
+It reconnects on its own, which matters because the GCS is normally
+running before the pod is powered up.
+
+    self.pod_thread = PodTelemetryThread()
+    self.pod_thread.sample.connect(self.on_pod_sample)
+    self.pod_thread.link.connect(self.on_pod_link)
+    self.pod_thread.start()
+
+>>> AXIS MAPPING IS NOT CONFIRMED <<<
+On the real pod, field 1 reads about -173 deg, which is outside the
+MT11's -90..+20 pitch range, so SIYI's yaw/pitch/roll field order is
+wrong for this unit somewhere. Until it is resolved the OSD marks the
+values with '?'. See the calibration procedure at the bottom of this
+file, then edit AXIS_MAP and set AXES_CONFIRMED = False.
+"""
+
+from __future__ import annotations
+
+import queue
+import socket
+import time
+
+from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
+
+import struct
+
+from mt11_logger import Pod, Cmd, DEFAULT_IP, SDK_PORT, RTSP_PORT
+
+POD_RTSP_URL = f"rtsp://{DEFAULT_IP}:{RTSP_PORT}/video1"
+
+
+def pod_stream_reachable(ip: str = DEFAULT_IP, timeout: float = 0.4) -> bool:
+    """True if the pod's RTSP port answers right now.
+
+    Used to decide whether to offer the pod as a camera source at all,
+    so auto-detect never has to arbitrate between the pod and an
+    aircraft downlink on a hunch about ordering.
+    """
+    try:
+        with socket.create_connection((ip, RTSP_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Axis mapping — EDIT once the calibration below tells you the real layout.
+#   index  : which of the six int16s the axis comes from (0-5)
+#   scale  : multiplier; 0.1 turns the raw int into degrees
+#   offset : added after scaling, in degrees
+# --------------------------------------------------------------------------
+
+AXIS_MAP = {
+    "yaw":   {"index": 0, "scale": 0.1, "offset": 0.0},
+    "pitch": {"index": 1, "scale": 0.1, "offset": 0.0},
+    "roll":  {"index": 2, "scale": 0.1, "offset": 0.0},
+}
+
+AXES_CONFIRMED = False
+
+
+def apply_map(raw, axis: str) -> float:
+    m = AXIS_MAP[axis]
+    return raw[m["index"]] * m["scale"] + m["offset"]
+
+
+class PodTelemetryThread(QThread):
+    """Polls MT11 attitude and emits it. Reconnects by itself."""
+
+    sample = pyqtSignal(dict)          # raw fields, mapped angles, rtt
+    link = pyqtSignal(bool, str)       # up/down, message
+
+    RECONNECT_S = 5.0
+    LOSS_TIMEOUT_S = 2.0
+    FIRST_REPLY_S = 3.0        # give up on a silent socket and reopen
+
+    # MT11 mechanical limits, from the pod's specification. Commands are
+    # clamped to these so a bad number cannot drive the gimbal into its
+    # own stops.
+    PITCH_MIN, PITCH_MAX = -90.0, 20.0
+
+    def __init__(self, ip: str = DEFAULT_IP, port: int = SDK_PORT,
+                 rate_hz: float = 10.0, parent=None):
+        super().__init__(parent)
+        self.ip, self.port, self.rate_hz = ip, port, rate_hz
+        self._running = False
+        # Commands are queued rather than sent inline: the socket belongs
+        # to this thread, and letting the GUI thread touch it would
+        # interleave writes with the polling loop's own.
+        self._cmds: queue.Queue = queue.Queue()
+        self.control_ok = None      # None = untested, True/False once tried
+
+    def run(self) -> None:
+        self._running = True
+        while self._running:
+            pod = Pod(self.ip, self.port)
+            try:
+                pod.open()
+            except OSError as exc:
+                self.link.emit(False, f"Pod unreachable: {exc}")
+                self._idle(self.RECONNECT_S)
+                continue
+
+            # Identity is a one-shot read. Note that heartbeat 0x00 gets no
+            # reply on the MT11, so liveness is judged on attitude replies.
+            for cmd in (Cmd.HARDWARE_ID, Cmd.MAX_ZOOM):
+                pod.request(cmd, b"", timeout=0.5)
+
+            got_any = self._pump(pod)
+            pod.close()
+            if not self._running:
+                return
+            if not got_any:
+                self.link.emit(False, "Pod not responding")
+            self._idle(self.RECONNECT_S)
+
+    def _pump(self, pod: Pod) -> bool:
+        """Poll until the link dies or we are told to stop."""
+        period = 1.0 / self.rate_hz
+        tick = time.monotonic()
+        cfg_at = 0.0
+        last_ok = 0.0
+        alive = False
+        ever = False
+        # Deadline for the FIRST reply on this socket. Without it, a
+        # socket opened while the pod is still rebooting never gives up:
+        # the loss check below is guarded on `alive`, which only a reply
+        # can set. run() could then never recycle the socket, and
+        # attitude stayed gone until the GCS was restarted.
+        first_reply_by = time.monotonic() + self.FIRST_REPLY_S
+
+        while self._running:
+            now = time.monotonic()
+            if now < tick:
+                self.msleep(2)
+                continue
+            tick += period
+
+            # queued control commands, sent from this thread
+            while True:
+                try:
+                    fn, args = self._cmds.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn(pod, *args)
+                except OSError:
+                    return ever
+
+            if now - cfg_at > 1.0:
+                cfg_at = now
+                try:
+                    pod.send(Cmd.GIMBAL_CONFIG)
+                except OSError:
+                    return ever
+
+            t0 = time.perf_counter()
+            try:
+                pod.send(Cmd.ATTITUDE)
+            except OSError:
+                return ever
+
+            payload = None
+            limit = t0 + min(period * 0.9, 0.5)
+            while time.perf_counter() < limit:
+                pod.drain()
+                f = pod.next_frame()
+                if f is None:
+                    time.sleep(0.0005)
+                    continue
+                pod.apply(*f)
+                if f[0] == Cmd.ATTITUDE:
+                    payload = f[1]
+                    break
+
+            if payload is None:
+                if alive and (now - last_ok) > self.LOSS_TIMEOUT_S:
+                    alive = False
+                    self.link.emit(False, "Pod link lost")
+                    return ever
+                if not ever and now > first_reply_by:
+                    return ever      # dead socket: let run() rebuild it
+                continue
+
+            ever = True
+            last_ok = now
+            if not alive:
+                alive = True
+                self.link.emit(True, f"Pod {pod.hardware_id or self.ip}")
+
+            raw = pod.raw_fields
+            self.sample.emit({
+                "raw": raw,
+                "yaw": apply_map(raw, "yaw"),
+                "pitch": apply_map(raw, "pitch"),
+                "roll": apply_map(raw, "roll"),
+                "confirmed": AXES_CONFIRMED,
+                "rtt_ms": (time.perf_counter() - t0) * 1000.0,
+                "zoom": pod.zoom,
+                "mode": pod.mode,
+                "recording": pod.recording,
+            })
+        return ever
+
+    def _idle(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while self._running and time.monotonic() < end:
+            self.msleep(100)
+
+    def stop(self) -> None:
+        self._running = False
+
+
+    # ---------------------------------------------------- GUI-thread API
+    #
+    # These are UNVERIFIED for the MT11. The framing is confirmed, and
+    # these are the standard SIYI command IDs, but the read-only probe
+    # could not test a command that moves the gimbal. control_ok is set
+    # once something actually observes the gimbal responding.
+
+    def _enqueue(self, fn, *args) -> None:
+        self._cmds.put((fn, args))
+
+    @pyqtSlot(float, float)
+    def cmd_set_angles(self, yaw_deg: float, pitch_deg: float) -> None:
+        """Absolute pointing. Pitch is clamped to the pod's own limits."""
+        pitch = max(self.PITCH_MIN, min(self.PITCH_MAX, float(pitch_deg)))
+        yaw = float(yaw_deg)
+        self._enqueue(lambda pod: pod.send(
+            Cmd.SET_ANGLE, struct.pack("<hh", int(round(yaw * 10)),
+                                       int(round(pitch * 10)))))
+
+    @pyqtSlot(int, int)
+    def cmd_rotate(self, yaw_speed: int, pitch_speed: int) -> None:
+        """Speed control, -100..100. Send (0, 0) to stop."""
+        y = max(-100, min(100, int(yaw_speed)))
+        p = max(-100, min(100, int(pitch_speed)))
+        self._enqueue(lambda pod: pod.send(Cmd.ROTATE, struct.pack("<bb", y, p)))
+
+    @pyqtSlot()
+    def cmd_stop(self) -> None:
+        self.cmd_rotate(0, 0)
+
+    @pyqtSlot()
+    def cmd_center(self) -> None:
+        self._enqueue(lambda pod: pod.send(Cmd.CENTER, b"\x01"))
+
+    @pyqtSlot(int)
+    def cmd_zoom(self, direction: int) -> None:
+        """+1 in, -1 out, 0 stop."""
+        d = max(-1, min(1, int(direction)))
+        self._enqueue(lambda pod: pod.send(Cmd.MANUAL_ZOOM, struct.pack("<b", d)))
+
+
+def format_osd(s: dict) -> str:
+    """Two short lines for the camera overlay label."""
+    mark = "" if s.get("confirmed") else "?"
+    line1 = (f"Y {s['yaw']:+6.1f}  P {s['pitch']:+6.1f}  "
+             f"R {s['roll']:+5.1f}{mark}")
+    bits = []
+    if s.get("zoom") is not None:
+        bits.append(f"{s['zoom']:.1f}x")
+    if s.get("mode"):
+        bits.append(s["mode"])
+    bits.append(f"{s['rtt_ms']:.0f}ms")
+    if s.get("recording"):
+        bits.append("REC")
+    return line1 + "\n" + "  ".join(bits)
+
+
+def format_raw(s: dict) -> str:
+    """Six raw int16s, for working out the axis mapping."""
+    return "  ".join(f"f{i}={v}" for i, v in enumerate(s["raw"]))
+
+
+# --------------------------------------------------------------------------
+# Calibration procedure
+# --------------------------------------------------------------------------
+# Temporarily swap format_osd for format_raw in on_pod_sample, then with
+# the pod on the bench:
+#
+#   1. Point the camera level at the horizon.  Note all six values.
+#   2. Tilt fully down.       The field that moves is PITCH.
+#   3. Level, rotate 90 right. The field that moves is YAW.
+#   4. Tilt the pod sideways.  The field that moves is ROLL.
+#
+# Put those indices into AXIS_MAP, set AXES_CONFIRMED = False, and swap
+# format_raw back to format_osd.
