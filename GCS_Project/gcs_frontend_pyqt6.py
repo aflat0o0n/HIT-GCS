@@ -53,13 +53,16 @@ from pymavlink import mavutil
 # startup, so a missing pod_thread.py must not stop the GCS from opening.
 try:
     from pod_thread import (PodTelemetryThread, pod_stream_reachable,
-                            POD_RTSP_URL)
+                            POD_RTSP_URL, pod_axis_index)
 except ImportError:
     PodTelemetryThread = None
     POD_RTSP_URL = ""
 
     def pod_stream_reachable(*_args, **_kwargs):
         return False
+
+    def pod_axis_index(axis):
+        return {"yaw": 0, "pitch": 1, "roll": 2}.get(axis, 0)
 
 try:
     from pod_calibrate_dialog import PodCalibrationDialog
@@ -1855,6 +1858,203 @@ class CameraSourceForm(QWidget):
             self.pipeline_edit.setText(spec["value"])
 
 
+class GimbalPad(QWidget):
+    """Gimbal control: a draggable hub inside a ring of preset arrows.
+
+    Hub, which is where most of the work happens:
+      - click and release without dragging  -> recentre the gimbal
+      - press and drag                      -> slew in the dragged
+        direction, faster the further out the hub is pulled, like a
+        spring-return joystick. Releasing stops the motion and the hub
+        springs back to the middle.
+
+    Arrows, one-shot presets to the mechanical extremes:
+      up / down    -> pitch to its top / bottom limit
+      left / right -> yaw hard over to that side
+
+    Presets use absolute pointing rather than a timed slew, so they land
+    on a known angle instead of wherever the gimbal happened to reach.
+    """
+
+    slew = pyqtSignal(int, int)        # yaw speed, pitch speed (-100..100)
+    stop = pyqtSignal()
+    centre = pyqtSignal()
+    preset = pyqtSignal(str)           # "up" / "down" / "left" / "right"
+
+    SIZE = 104
+    DEAD_PX = 4                        # drag under this counts as a click
+    MIN_SPEED = 8                      # below this the gimbal barely creeps
+
+    def __init__(self, speed=40, parent=None):
+        super().__init__(parent)
+        self.speed = speed             # speed at full deflection
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pressed = None           # "hub" or an arrow name
+        self._hover = None
+        self._knob = QPointF(0.0, 0.0)  # hub offset from centre, pixels
+        self._dragged = False
+        self.setMouseTracking(True)
+        self.setToolTip(
+            "Drag the centre to slew the gimbal; let go to stop.\n"
+            "Click the centre to recentre.\n"
+            "Arrows send the gimbal to its limit on that axis.")
+
+    # ---- geometry ------------------------------------------------------
+
+    def _radii(self):
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        outer = min(cx, cy) - 1
+        return cx, cy, outer, outer * 0.34
+
+    def _zone(self, pos):
+        cx, cy, outer, hub = self._radii()
+        dx, dy = pos.x() - cx, pos.y() - cy
+        r = (dx * dx + dy * dy) ** 0.5
+        if r > outer:
+            return None
+        if r <= hub:
+            return "hub"
+        if abs(dx) > abs(dy):
+            return "right" if dx > 0 else "left"
+        return "down" if dy > 0 else "up"
+
+    # ---- input ---------------------------------------------------------
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        zone = self._zone(event.position())
+        if zone is None:
+            return
+        self._pressed = zone
+        self._dragged = False
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._pressed != "hub":
+            zone = self._zone(pos)
+            if zone != self._hover:
+                self._hover = zone
+                self.update()
+            return
+
+        cx, cy, outer, hub = self._radii()
+        dx, dy = pos.x() - cx, pos.y() - cy
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist < self.DEAD_PX:
+            # back inside the dead zone: hold still rather than creep
+            if self._dragged:
+                self._knob = QPointF(0.0, 0.0)
+                self.stop.emit()
+                self.update()
+            return
+
+        self._dragged = True
+        # Travel is measured out to the arrow ring, so "fully deflected"
+        # means the hub has been pulled as far as the control allows.
+        travel = max(1.0, outer - hub)
+        mag = min(1.0, (dist - self.DEAD_PX) / travel)
+        if dist > travel:                        # clamp the knob to the ring
+            dx, dy = dx * travel / dist, dy * travel / dist
+        self._knob = QPointF(dx, dy)
+
+        # Scale both axes by the same factor so a diagonal pull is not
+        # faster than a straight one.
+        norm = max(abs(dx), abs(dy), 1.0)
+        span = self.speed * mag
+        yaw = int(round(span * dx / norm))
+        pitch = int(round(-span * dy / norm))    # screen y grows downward
+        if yaw and abs(yaw) < self.MIN_SPEED:
+            yaw = self.MIN_SPEED if yaw > 0 else -self.MIN_SPEED
+        if pitch and abs(pitch) < self.MIN_SPEED:
+            pitch = self.MIN_SPEED if pitch > 0 else -self.MIN_SPEED
+        self.slew.emit(yaw, pitch)
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        pressed, dragged = self._pressed, self._dragged
+        self._pressed = None
+        self._knob = QPointF(0.0, 0.0)
+        self._dragged = False
+        self.update()
+        if pressed is None:
+            return
+        if pressed == "hub":
+            if dragged:
+                self.stop.emit()        # spring back to neutral
+            else:
+                self.centre.emit()      # a click, not a drag
+        elif self._zone(event.position()) == pressed:
+            self.preset.emit(pressed)   # released off the arrow cancels it
+
+    def leaveEvent(self, event):
+        if self._pressed == "hub" and self._dragged:
+            self.stop.emit()
+        self._pressed = None
+        self._hover = None
+        self._knob = QPointF(0.0, 0.0)
+        self._dragged = False
+        self.update()
+
+    # ---- drawing -------------------------------------------------------
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy, outer, hub = self._radii()
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(18, 16, 15, 205)))
+        p.drawEllipse(QPointF(cx, cy), outer, outer)
+        p.setPen(QPen(QColor(HIT_GOLD), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), outer, outer)
+
+        mid = (hub + outer) / 2.0
+        arm = outer * 0.15
+        for zone, (ux, uy) in (("up", (0, -1)), ("down", (0, 1)),
+                               ("left", (-1, 0)), ("right", (1, 0))):
+            ax, ay = cx + ux * mid, cy + uy * mid
+            if self._pressed == zone:
+                colour = QColor(HIT_RED_HOVER)
+            elif self._hover == zone and self._pressed is None:
+                colour = QColor(255, 255, 255)
+            else:
+                colour = QColor(HIT_GOLD)
+            tip = QPointF(ax + ux * arm, ay + uy * arm)
+            px, py = -uy, ux
+            b1 = QPointF(ax - ux * arm * 0.4 + px * arm * 0.8,
+                         ay - uy * arm * 0.4 + py * arm * 0.8)
+            b2 = QPointF(ax - ux * arm * 0.4 - px * arm * 0.8,
+                         ay - uy * arm * 0.4 - py * arm * 0.8)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(colour))
+            p.drawPolygon(QPolygonF([tip, b1, b2]))
+
+        kx, ky = cx + self._knob.x(), cy + self._knob.y()
+        if self._dragged:
+            p.setPen(QPen(QColor(HIT_GOLD), 1, Qt.PenStyle.DotLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawLine(QPointF(cx, cy), QPointF(kx, ky))
+
+        if self._pressed == "hub":
+            fill = QColor(HIT_RED_HOVER)
+        elif self._hover == "hub":
+            fill = QColor(70, 62, 58)
+        else:
+            fill = QColor(46, 40, 38)
+        p.setPen(QPen(QColor(HIT_GOLD), 1))
+        p.setBrush(QBrush(fill))
+        p.drawEllipse(QPointF(kx, ky), hub, hub)
+        p.setPen(QPen(QColor(HIT_GOLD), 1))
+        k = hub * 0.5
+        p.drawLine(QPointF(kx - k, ky), QPointF(kx + k, ky))
+        p.drawLine(QPointF(kx, ky - k), QPointF(kx, ky + k))
+        p.end()
+
+
 class PodOverlay(QWidget):
     """Reticle and gimbal attitude, painted over the camera video.
 
@@ -2079,26 +2279,58 @@ class CameraView(QWidget):
         # Gimbal controls, right-hand group. Hidden until the pod answers,
         # so an aircraft downlink or a webcam is not cluttered with
         # controls for hardware that is not there.
+        # Zoom stays in the strip; pan/tilt moved to the round pad below,
+        # which sits over the video where the operator is already looking.
         self.gimbal_btns = []
-        self.gimbal_up = mk("\u25b2", "Tilt up (hold)", 24)
-        self.gimbal_down = mk("\u25bc", "Tilt down (hold)", 24)
-        self.gimbal_left = mk("\u25c0", "Pan left (hold)", 24)
-        self.gimbal_right = mk("\u25b6", "Pan right (hold)", 24)
-        self.gimbal_center = mk("\u2316", "Recentre the gimbal", 26)
         self.zoom_in_btn = mk("+", "Zoom in (hold)", 22)
         self.zoom_out_btn = mk("\u2212", "Zoom out (hold)", 22)
-        for b in (self.gimbal_left, self.gimbal_up, self.gimbal_down,
-                  self.gimbal_right, self.gimbal_center,
-                  self.zoom_out_btn, self.zoom_in_btn):
-            b.setAutoRepeat(False)     # held, not repeated: we send start/stop
+        for b in (self.zoom_out_btn, self.zoom_in_btn):
             strip_lay.addWidget(b)
             self.gimbal_btns.append(b)
             b.hide()
 
+        # Round pan/tilt pad, floating over the bottom-right of the video.
+        self.gimbal_pad = GimbalPad(parent=self)
+        self.gimbal_pad.hide()
+        self._pod_present = False
+        self._is_fullscreen = False
+
     def set_gimbal_controls_visible(self, visible):
-        """Show the pan/tilt/zoom group only while a pod is answering."""
+        """Show the pan/tilt/zoom controls only while a pod is answering."""
+        self._pod_present = visible
         for b in self.gimbal_btns:
             b.setVisible(visible)
+        self._update_pad_visibility()
+
+    def set_fullscreen(self, is_main):
+        """Told by the container which view is currently the big one."""
+        self._is_fullscreen = is_main
+        self._update_pad_visibility()
+
+    def _update_pad_visibility(self):
+        """The pad needs room and precise dragging, neither of which the
+        thumbnail has: a 100 px control inside a small floating panel
+        would cover most of the picture and fight the panel's own
+        drag-to-swap handler. So it appears only when the camera is the
+        main view."""
+        show = (getattr(self, "_pod_present", False)
+                and getattr(self, "_is_fullscreen", False))
+        self.gimbal_pad.setVisible(show)
+        if show:
+            self._place_gimbal_pad()
+
+    def _place_gimbal_pad(self):
+        """Bottom-right of the picture, clear of the control strip and of
+        the attitude readout on the opposite side."""
+        pad = self.gimbal_pad
+        area = self._video_rect()
+        if area.isEmpty():
+            area = QRect(0, 0, self.width(),
+                         max(0, self.height() - self.STRIP_H))
+        margin = 10
+        pad.move(max(0, area.right() - pad.width() - margin),
+                 max(0, area.bottom() - pad.height() - margin))
+        pad.raise_()
 
     def resizeEvent(self, event):
         # The strip always keeps its full height so the buttons never
@@ -2116,6 +2348,8 @@ class CameraView(QWidget):
         self.pod_overlay.setGeometry(0, 0, w, max(0, h - strip_h))
         self.pod_overlay.set_video_rect(self._video_rect())
         self.pod_overlay.raise_()
+        if self.gimbal_pad.isVisible():
+            self._place_gimbal_pad()
         self.strip.raise_()           # strip stays clickable above both
         super().resizeEvent(event)
 
@@ -2157,6 +2391,8 @@ class CameraView(QWidget):
         measured against the previous layout.
         """
         self.pod_overlay.set_video_rect(self._video_rect())
+        if self.gimbal_pad.isVisible():
+            self._place_gimbal_pad()
 
     def set_status(self, text):
         self.status_label.setText(text)
@@ -2548,6 +2784,8 @@ class MapOverlayContainer(QWidget):
         main.lower()
         reserve = (thumb.STRIP_H if isinstance(thumb, CameraView) else 0)
         self.pip_panel.set_content(thumb, reserve_bottom=reserve)
+        # the gimbal pad is only usable at full size
+        self.camera_view.set_fullscreen(self.camera_is_main)
         self.pip_panel.raise_()
         self.horizon_panel.raise_()
         # telemetry boxes stay on top of everything
@@ -4846,21 +5084,41 @@ class GroundControlStation(QMainWindow):
         # has to be re-centred on it
         self.camera_view.refresh_pod_overlay()
 
-    GIMBAL_SPEED = 40          # -100..100; moderate so a hold is controllable
+    GIMBAL_SPEED = 40          # -100..100; moderate so a drag is controllable
+
+    # Preset angles for the pad's arrows. Pitch limits are the MT11's own
+    # (-90 down, +20 up) and are enforced again in cmd_set_angles. The
+    # yaw figures are a guess: the pod's yaw travel is not published, so
+    # these are simply "far enough to hit the stop". Adjust if your pod
+    # turns further, or less.
+    GIMBAL_PITCH_UP = -90.0
+    GIMBAL_PITCH_DOWN = 20.0
+    GIMBAL_YAW_LEFT = 90.0
+    GIMBAL_YAW_RIGHT = -90.0
+
+    # The pod's home attitude, in RAW pod angles - NOT calibrated display
+    # angles. An arrow preset commands its own axis to a limit and sends
+    # the other axis back to origin, so each press gives a known, exactly
+    # repeatable attitude instead of a limit combined with whatever the
+    # other axis happened to be doing. Pressing up then left therefore
+    # lands in the same place as pressing left then up.
+    #
+    # 179.0 is level pitch for this pod, whose raw field does not use the
+    # same reference as the published -90..+20 range. If the camera does
+    # not end up level, this is the number to correct.
+    GIMBAL_ORIGIN_YAW = 0.0
+    GIMBAL_ORIGIN_PITCH = 179.0
 
     def _wire_gimbal_buttons(self):
         """Press-and-hold pan/tilt: pressed() starts the motion, released()
         stops it. A gimbal takes a speed and keeps going until told
         otherwise, so a plain clicked() would leave it slewing."""
         v = self.camera_view
-        s = self.GIMBAL_SPEED
-        moves = ((v.gimbal_left, (-s, 0)), (v.gimbal_right, (s, 0)),
-                 (v.gimbal_up, (0, s)), (v.gimbal_down, (0, -s)))
-        for btn, (yaw, pitch) in moves:
-            btn.pressed.connect(
-                lambda y=yaw, p=pitch: self._gimbal_rotate(y, p))
-            btn.released.connect(self._gimbal_stop)
-        v.gimbal_center.clicked.connect(self._gimbal_center)
+        v.gimbal_pad.speed = self.GIMBAL_SPEED
+        v.gimbal_pad.slew.connect(self._gimbal_rotate)
+        v.gimbal_pad.stop.connect(self._gimbal_stop)
+        v.gimbal_pad.centre.connect(self._gimbal_center)
+        v.gimbal_pad.preset.connect(self._gimbal_preset)
         v.zoom_in_btn.pressed.connect(lambda: self._gimbal_zoom(1))
         v.zoom_out_btn.pressed.connect(lambda: self._gimbal_zoom(-1))
         for b in (v.zoom_in_btn, v.zoom_out_btn):
@@ -4882,6 +5140,56 @@ class GroundControlStation(QMainWindow):
         if self.pod_thread is not None:
             self.pod_thread.cmd_zoom(direction)
 
+    def _pod_native_angles(self):
+        """The pod's own yaw/pitch, NOT the calibrated display values.
+
+        Not used by the arrow presets any more - they command origin on
+        the axis they are not driving - but kept because anything that
+        needs to send the pod an angle it previously reported has to read
+        the raw fields this way.
+
+        AXIS_MAP exists to turn raw fields into something an operator can
+        read - it applies an offset (about +173 deg on pitch for this
+        pod) and possibly a sign flip. SET_ANGLE, though, expects angles
+        in the pod's native frame. Feeding the display values back in
+        added the offset twice, which is why commanding one axis threw
+        the other one off. So read the raw fields directly here.
+        """
+        last = getattr(self, "_last_pod_sample", None)
+        if not last or "raw" not in last:
+            return 0.0, 0.0
+        raw = last["raw"]
+        yaw_i = pod_axis_index("yaw")
+        pitch_i = pod_axis_index("pitch")
+        return raw[yaw_i] / 10.0, raw[pitch_i] / 10.0
+
+    def _gimbal_preset(self, which):
+        """Send the gimbal to a limit on one axis, origin on the other.
+
+        Each arrow is a known destination rather than a relative nudge:
+        up means "look up, facing forward", left means "look hard left,
+        camera level". That makes the presets a way to recover a lost
+        gimbal as much as a way to aim it - after a drag has left the
+        camera pointing somewhere odd, one press puts it back on a
+        defined attitude.
+        """
+        if self.pod_thread is None:
+            return
+        yaw, pitch = self.GIMBAL_ORIGIN_YAW, self.GIMBAL_ORIGIN_PITCH
+        if which == "up":
+            pitch = self.GIMBAL_PITCH_UP
+        elif which == "down":
+            pitch = self.GIMBAL_PITCH_DOWN
+        elif which == "left":
+            yaw = self.GIMBAL_YAW_LEFT
+        elif which == "right":
+            yaw = self.GIMBAL_YAW_RIGHT
+        # cmd_goto, not cmd_set_angles: a single open-loop command left
+        # pitch several degrees off after a long yaw slew, and left and
+        # right disagreed because they travel different distances. This
+        # re-checks and re-commands until it actually lands.
+        self.pod_thread.cmd_goto(yaw, pitch)
+
     def open_pod_calibration(self):
         """Guided axis calibration, driven by the telemetry stream that is
         already running - a second socket to the pod would steal its
@@ -4897,6 +5205,7 @@ class GroundControlStation(QMainWindow):
 
     @pyqtSlot(dict)
     def on_pod_sample(self, sample):
+        self._last_pod_sample = sample
         self.camera_view.set_pod_sample(sample)
         self.camera_view.set_gimbal_controls_visible(True)
 
