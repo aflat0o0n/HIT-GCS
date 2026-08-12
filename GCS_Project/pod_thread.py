@@ -20,7 +20,7 @@ On the real pod, field 1 reads about -173 deg, which is outside the
 MT11's -90..+20 pitch range, so SIYI's yaw/pitch/roll field order is
 wrong for this unit somewhere. Until it is resolved the OSD marks the
 values with '?'. See the calibration procedure at the bottom of this
-file, then edit AXIS_MAP and set AXES_CONFIRMED = False.
+file, then edit AXIS_MAP and set AXES_CONFIRMED = True.
 """
 
 from __future__ import annotations
@@ -60,17 +60,39 @@ def pod_stream_reachable(ip: str = DEFAULT_IP, timeout: float = 0.4) -> bool:
 # --------------------------------------------------------------------------
 
 AXIS_MAP = {
-    "yaw":   {"index": 0, "scale": 0.1, "offset": 0.0},
-    "pitch": {"index": 1, "scale": 0.1, "offset": 0.0},
-    "roll":  {"index": 2, "scale": 0.1, "offset": 0.0},
+    "yaw":   {"index": 0, "scale": 0.1, "offset": -0.0},
+    "pitch": {"index": 1, "scale": 0.1, "offset": -179.9},
+    "roll":  {"index": 2, "scale": 0.1, "offset": -0.0},
 }
 
 AXES_CONFIRMED = False
 
 
 def apply_map(raw, axis: str) -> float:
+    """Raw field -> degrees, wrapped to -180..+180.
+
+    The offset can push a value past the wrap: this pod's pitch sits at
+    about -179.9 raw and takes an offset near +179.9, so pointing 90
+    degrees down would otherwise display as +269.8 instead of -90.2.
+    """
     m = AXIS_MAP[axis]
-    return raw[m["index"]] * m["scale"] + m["offset"]
+    deg = raw[m["index"]] * m["scale"] + m["offset"]
+    while deg > 180.0:
+        deg -= 360.0
+    while deg < -180.0:
+        deg += 360.0
+    return deg
+
+
+def pod_axis_index(axis: str) -> int:
+    """Which raw field carries this axis.
+
+    Needed by anything that has to speak the pod's own frame rather than
+    the display frame: SET_ANGLE expects native angles, so the offset
+    and sign in AXIS_MAP must NOT be applied to a value being sent back
+    to the pod.
+    """
+    return AXIS_MAP[axis]["index"]
 
 
 class PodTelemetryThread(QThread):
@@ -83,10 +105,14 @@ class PodTelemetryThread(QThread):
     LOSS_TIMEOUT_S = 2.0
     FIRST_REPLY_S = 3.0        # give up on a silent socket and reopen
 
-    # MT11 mechanical limits, from the pod's specification. Commands are
-    # clamped to these so a bad number cannot drive the gimbal into its
-    # own stops.
-    PITCH_MIN, PITCH_MAX = -90.0, 20.0
+    # Command clamp. The MT11's published mechanical range is -90..+20 in
+    # pitch, but that is stated in the gimbal's own reference frame, and
+    # this pod's RAW pitch field reads about -173 when the camera is
+    # level - so the two are not the same numbers. Clamping raw commands
+    # to -90..+20 silently rewrote legitimate angles, so the limit here is
+    # only the protocol's own range. The pod enforces its real stops.
+    PITCH_MIN, PITCH_MAX = -180.0, 180.0
+    YAW_MIN, YAW_MAX = -180.0, 180.0
 
     def __init__(self, ip: str = DEFAULT_IP, port: int = SDK_PORT,
                  rate_hz: float = 10.0, parent=None):
@@ -98,6 +124,8 @@ class PodTelemetryThread(QThread):
         # interleave writes with the polling loop's own.
         self._cmds: queue.Queue = queue.Queue()
         self.control_ok = None      # None = untested, True/False once tried
+        # Closed-loop target: (yaw, pitch, deadline, tries_left) or None.
+        self._target = None
 
     def run(self) -> None:
         self._running = True
@@ -198,6 +226,7 @@ class PodTelemetryThread(QThread):
                 self.link.emit(True, f"Pod {pod.hardware_id or self.ip}")
 
             raw = pod.raw_fields
+            self._service_target(raw)
             self.sample.emit({
                 "raw": raw,
                 "yaw": apply_map(raw, "yaw"),
@@ -210,6 +239,41 @@ class PodTelemetryThread(QThread):
                 "recording": pod.recording,
             })
         return ever
+
+    def _service_target(self, raw) -> None:
+        """One step of the closed loop, run on each fresh attitude."""
+        t = self._target
+        if t is None:
+            return
+        want_yaw, want_pitch, deadline, tries = t
+        if time.monotonic() < deadline:
+            return                                  # still settling
+
+        # Native pod angles, NOT display values: AXIS_MAP's offset exists
+        # to make the numbers readable and must not be fed back to the pod.
+        have_yaw = raw[AXIS_MAP["yaw"]["index"]] / 10.0
+        have_pitch = raw[AXIS_MAP["pitch"]["index"]] / 10.0
+
+        def wrap(err):
+            """Shortest way round: 179 and -180 are one degree apart."""
+            while err > 180.0:
+                err -= 360.0
+            while err < -180.0:
+                err += 360.0
+            return err
+
+        yaw_err = wrap(want_yaw - have_yaw)
+        pitch_err = wrap(want_pitch - have_pitch)
+        if abs(yaw_err) <= self.ANGLE_TOL_DEG and \
+                abs(pitch_err) <= self.ANGLE_TOL_DEG:
+            self._target = None                     # landed
+            return
+        if tries <= 1:
+            self._target = None                     # give up, do not nag
+            return
+        self.cmd_set_angles(want_yaw, want_pitch)
+        self._target = [want_yaw, want_pitch,
+                        time.monotonic() + self.ANGLE_SETTLE_S, tries - 1]
 
     def _idle(self, seconds: float) -> None:
         end = time.monotonic() + seconds
@@ -230,11 +294,42 @@ class PodTelemetryThread(QThread):
     def _enqueue(self, fn, *args) -> None:
         self._cmds.put((fn, args))
 
+    # Closed-loop pointing tolerances
+    ANGLE_TOL_DEG = 1.5        # close enough; stop correcting
+    ANGLE_TRIES = 4            # re-commands before giving up
+    ANGLE_SETTLE_S = 1.2       # time allowed per attempt
+
+    @pyqtSlot(float, float)
+    def cmd_goto(self, yaw_deg: float, pitch_deg: float) -> None:
+        """Point at an absolute angle and KEEP correcting until it lands.
+
+        A single SET_ANGLE is open loop: the pod accepts it, slews, and
+        whatever the stabiliser does on the way is never accounted for.
+        On a large yaw move that left pitch several degrees off, and left
+        and right ended up disagreeing because they slew different
+        distances. This re-reads the actual attitude and re-commands
+        until the error is inside ANGLE_TOL_DEG or the tries run out.
+        """
+        self.cmd_set_angles(yaw_deg, pitch_deg)
+        self._target = [float(yaw_deg), float(pitch_deg),
+                        time.monotonic() + self.ANGLE_SETTLE_S,
+                        self.ANGLE_TRIES]
+
+    @pyqtSlot()
+    def cancel_goto(self) -> None:
+        """Drop any closed-loop target: a manual slew must win."""
+        self._target = None
+
     @pyqtSlot(float, float)
     def cmd_set_angles(self, yaw_deg: float, pitch_deg: float) -> None:
-        """Absolute pointing. Pitch is clamped to the pod's own limits."""
+        """Absolute pointing, in the POD's native frame.
+
+        Do NOT pass display angles here: AXIS_MAP's offset and sign exist
+        to make raw fields readable and must not be applied to a value
+        being sent back. Use pod_axis_index() to read the raw field.
+        """
         pitch = max(self.PITCH_MIN, min(self.PITCH_MAX, float(pitch_deg)))
-        yaw = float(yaw_deg)
+        yaw = max(self.YAW_MIN, min(self.YAW_MAX, float(yaw_deg)))
         self._enqueue(lambda pod: pod.send(
             Cmd.SET_ANGLE, struct.pack("<hh", int(round(yaw * 10)),
                                        int(round(pitch * 10)))))
@@ -244,6 +339,7 @@ class PodTelemetryThread(QThread):
         """Speed control, -100..100. Send (0, 0) to stop."""
         y = max(-100, min(100, int(yaw_speed)))
         p = max(-100, min(100, int(pitch_speed)))
+        self._target = None          # a hand on the stick outranks a goto
         self._enqueue(lambda pod: pod.send(Cmd.ROTATE, struct.pack("<bb", y, p)))
 
     @pyqtSlot()

@@ -56,6 +56,33 @@ def read_fields(pod: Pod, n: int = N_SAMPLES) -> list[float]:
     return [statistics.median(r[i] for r in rows) for i in range(6)]
 
 
+# The attitude payload is six int16s: three ANGLES then three RATES
+# (yaw, pitch, roll, yaw_rate, pitch_rate, roll_rate). Only the first
+# three can carry an axis. Rates are excluded deliberately: they spike
+# far harder than any angle while the gimbal is moving, so anything that
+# ranks fields by how much they changed will pick a rate every time.
+ANGLE_FIELDS = (0, 1, 2)
+
+# Raw units are tenths of a degree, so a full turn is 3600.
+FULL_TURN_RAW = 3600.0
+
+
+def wrap_raw(delta: float) -> float:
+    """Shortest way round, in raw tenths of a degree.
+
+    Angles are circular and this pod parks pitch at about -179.9, i.e.
+    right on the +/-180 boundary. Plain subtraction turns a two-tenths
+    wobble there into a 3598 jump, which then beats every genuine
+    movement and captures whichever axis is being measured. Comparing
+    the short way round removes that entirely.
+    """
+    while delta > FULL_TURN_RAW / 2:
+        delta -= FULL_TURN_RAW
+    while delta < -FULL_TURN_RAW / 2:
+        delta += FULL_TURN_RAW
+    return delta
+
+
 def analyse(level: list[float], moved: list[float],
             expect_negative: bool) -> dict:
     """Which field moved, by how much, and in which direction.
@@ -64,8 +91,8 @@ def analyse(level: list[float], moved: list[float],
     left should both drive their axis negative under the usual aerospace
     convention, so if the field went the other way the scale is inverted.
     """
-    deltas = [moved[i] - level[i] for i in range(6)]
-    ranked = sorted(range(6), key=lambda i: abs(deltas[i]), reverse=True)
+    deltas = [wrap_raw(moved[i] - level[i]) for i in range(6)]
+    ranked = sorted(ANGLE_FIELDS, key=lambda i: abs(deltas[i]), reverse=True)
     best, second = ranked[0], ranked[1]
 
     result = {
