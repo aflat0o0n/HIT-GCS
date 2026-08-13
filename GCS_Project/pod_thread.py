@@ -75,7 +75,7 @@ AXIS_MAP = {
     "roll":  {"index": 2, "scale": 0.1, "offset": -0.0},
 }
 
-AXES_CONFIRMED = False
+AXES_CONFIRMED = True
 
 
 def apply_map(raw, axis: str) -> float:
@@ -261,8 +261,8 @@ class PodTelemetryThread(QThread):
 
         # Native pod angles, NOT display values: AXIS_MAP's offset exists
         # to make the numbers readable and must not be fed back to the pod.
-        have_yaw = raw[AXIS_MAP["yaw"]["index"]] / 10.0
-        have_pitch = raw[AXIS_MAP["pitch"]["index"]] / 10.0
+        have_yaw = raw[AXIS_MAP["yaw"]["index"]] 
+        have_pitch = raw[AXIS_MAP["pitch"]["index"]] 
 
         def wrap(err):
             """Shortest way round: 179 and -180 are one degree apart."""
@@ -399,5 +399,5 @@ def format_raw(s: dict) -> str:
 #   3. Level, rotate 90 right. The field that moves is YAW.
 #   4. Tilt the pod sideways.  The field that moves is ROLL.
 #
-# Put those indices into AXIS_MAP, set AXES_CONFIRMED = False, and swap
+# Put those indices into AXIS_MAP, set AXES_CONFIRMED = True, and swap
 # format_raw back to format_osd.

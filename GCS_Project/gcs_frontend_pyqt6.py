@@ -5050,11 +5050,14 @@ class GroundControlStation(QMainWindow):
     # other axis happened to be doing. Pressing up then left therefore
     # lands in the same place as pressing left then up.
     #
-    # 179.0 is level pitch for this pod, whose raw field does not use the
-    # same reference as the published -90..+20 range. If the camera does
-    # not end up level, this is the number to correct.
+    # These are CALIBRATED angles, where level is zero - the same frame
+    # the OSD shows. The pod's own SET_ANGLE uses this frame too: the
+    # calibration dialog commanded -90 and the display then read -90.2.
+    # Sending raw field values here (this pod reads -179.9 while level)
+    # asks for an attitude far outside the mechanical range, and the pod
+    # clamps to its limit instead of going where it was told.
     GIMBAL_ORIGIN_YAW = 0.0
-    GIMBAL_ORIGIN_PITCH = 179.0
+    GIMBAL_ORIGIN_PITCH = 0.0
 
     def _wire_gimbal_buttons(self):
         """Press-and-hold pan/tilt: pressed() starts the motion, released()
@@ -5087,28 +5090,13 @@ class GroundControlStation(QMainWindow):
         if self.pod_thread is not None:
             self.pod_thread.cmd_zoom(direction)
 
-    def _pod_native_angles(self):
-        """The pod's own yaw/pitch, NOT the calibrated display values.
-
-        Not used by the arrow presets any more - they command origin on
-        the axis they are not driving - but kept because anything that
-        needs to send the pod an angle it previously reported has to read
-        the raw fields this way.
-
-        AXIS_MAP exists to turn raw fields into something an operator can
-        read - it applies an offset (about +173 deg on pitch for this
-        pod) and possibly a sign flip. SET_ANGLE, though, expects angles
-        in the pod's native frame. Feeding the display values back in
-        added the offset twice, which is why commanding one axis threw
-        the other one off. So read the raw fields directly here.
-        """
+    def _pod_angles(self):
+        """Latest yaw/pitch in the calibrated frame, which is the frame
+        SET_ANGLE expects. Zero if the pod has not reported yet."""
         last = getattr(self, "_last_pod_sample", None)
-        if not last or "raw" not in last:
+        if not last:
             return 0.0, 0.0
-        raw = last["raw"]
-        yaw_i = pod_axis_index("yaw")
-        pitch_i = pod_axis_index("pitch")
-        return raw[yaw_i] / 10.0, raw[pitch_i] / 10.0
+        return last.get("yaw", 0.0), last.get("pitch", 0.0)
 
     def _gimbal_preset(self, which):
         """Send the gimbal to a limit on one axis, origin on the other.
