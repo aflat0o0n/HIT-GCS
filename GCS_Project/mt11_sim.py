@@ -26,10 +26,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
 import socket
 import struct
+import sys
 import time
+
+# mt11_logger.py sits in the repo's temp/ directory, not beside this
+# file, so its folder has to go on the import path first.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, "temp"))
 
 from mt11_logger import Cmd, crc16
 
