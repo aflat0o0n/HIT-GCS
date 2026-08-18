@@ -2281,10 +2281,22 @@ class CameraView(QWidget):
         # controls for hardware that is not there.
         # Zoom stays in the strip; pan/tilt moved to the round pad below,
         # which sits over the video where the operator is already looking.
+        # Zoom stays in the strip; pan/tilt moved to the round pad below,
+        # which sits over the video where the operator is already looking.
         self.gimbal_btns = []
         self.zoom_in_btn = mk("+", "Zoom in (hold)", 22)
         self.zoom_out_btn = mk("\u2212", "Zoom out (hold)", 22)
-        for b in (self.zoom_out_btn, self.zoom_in_btn):
+        # Motion mode. These govern how the gimbal reacts to the
+        # AIRCRAFT, not to anything in the picture - Follow means yaw
+        # stays with the airframe nose, not that it tracks a target.
+        self.mode_lock_btn = mk("LOCK", "Hold a fixed compass direction", 44)
+        self.mode_follow_btn = mk("FOLLOW", "Yaw follows the airframe nose", 56)
+        self.mode_fpv_btn = mk("FPV", "Follow roll too, pilot's-eye view", 38)
+        self.mode_btns = {"lock": self.mode_lock_btn,
+                          "follow": self.mode_follow_btn,
+                          "fpv": self.mode_fpv_btn}
+        for b in (self.zoom_out_btn, self.zoom_in_btn, self.mode_lock_btn,
+                  self.mode_follow_btn, self.mode_fpv_btn):
             strip_lay.addWidget(b)
             self.gimbal_btns.append(b)
             b.hide()
@@ -2294,6 +2306,19 @@ class CameraView(QWidget):
         self.gimbal_pad.hide()
         self._pod_present = False
         self._is_fullscreen = False
+
+    def set_active_mode(self, mode):
+        """Highlight whichever mode the pod says it is actually in, so the
+        strip shows pod state rather than the last button pressed."""
+        want = (mode or "").strip().lower()
+        for name, btn in self.mode_btns.items():
+            on = (name == want)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color:"
+                f" {HIT_GOLD if on else HIT_RED};"
+                f" color: {'#1E1B1A' if on else '#FFFFFF'};"
+                f" border: none; border-radius: 3px; font-size: 10px;"
+                f" font-weight: bold; }}")
 
     def set_gimbal_controls_visible(self, visible):
         """Show the pan/tilt/zoom controls only while a pod is answering."""
@@ -2345,10 +2370,15 @@ class CameraView(QWidget):
         self.status_label.adjustSize()
         self.status_label.move(4, 4)
         self.status_label.raise_()
-        self.pod_overlay.setGeometry(0, 0, w, max(0, h - strip_h))
-        self.pod_overlay.set_video_rect(self._video_rect())
-        self.pod_overlay.raise_()
-        if self.gimbal_pad.isVisible():
+        # Guarded with getattr: Qt can deliver a resize while __init__ is
+        # still adding widgets, and these are created after the labels.
+        overlay = getattr(self, "pod_overlay", None)
+        if overlay is not None:
+            overlay.setGeometry(0, 0, w, max(0, h - strip_h))
+            overlay.set_video_rect(self._video_rect())
+            overlay.raise_()
+        pad = getattr(self, "gimbal_pad", None)
+        if pad is not None and pad.isVisible():
             self._place_gimbal_pad()
         self.strip.raise_()           # strip stays clickable above both
         super().resizeEvent(event)
@@ -5050,11 +5080,14 @@ class GroundControlStation(QMainWindow):
     # other axis happened to be doing. Pressing up then left therefore
     # lands in the same place as pressing left then up.
     #
-    # 179.0 is level pitch for this pod, whose raw field does not use the
-    # same reference as the published -90..+20 range. If the camera does
-    # not end up level, this is the number to correct.
+    # These are CALIBRATED angles, where level is zero - the same frame
+    # the OSD shows. The pod's own SET_ANGLE uses this frame too: the
+    # calibration dialog commanded -90 and the display then read -90.2.
+    # Sending raw field values here (this pod reads -179.9 while level)
+    # asks for an attitude far outside the mechanical range, and the pod
+    # clamps to its limit instead of going where it was told.
     GIMBAL_ORIGIN_YAW = 0.0
-    GIMBAL_ORIGIN_PITCH = 179.0
+    GIMBAL_ORIGIN_PITCH = 0.0
 
     def _wire_gimbal_buttons(self):
         """Press-and-hold pan/tilt: pressed() starts the motion, released()
@@ -5066,6 +5099,9 @@ class GroundControlStation(QMainWindow):
         v.gimbal_pad.stop.connect(self._gimbal_stop)
         v.gimbal_pad.centre.connect(self._gimbal_center)
         v.gimbal_pad.preset.connect(self._gimbal_preset)
+        for name, btn in v.mode_btns.items():
+            btn.clicked.connect(
+                lambda _checked=False, m=name: self._gimbal_mode(m))
         v.zoom_in_btn.pressed.connect(lambda: self._gimbal_zoom(1))
         v.zoom_out_btn.pressed.connect(lambda: self._gimbal_zoom(-1))
         for b in (v.zoom_in_btn, v.zoom_out_btn):
@@ -5087,28 +5123,16 @@ class GroundControlStation(QMainWindow):
         if self.pod_thread is not None:
             self.pod_thread.cmd_zoom(direction)
 
-    def _pod_native_angles(self):
-        """The pod's own yaw/pitch, NOT the calibrated display values.
-
-        Not used by the arrow presets any more - they command origin on
-        the axis they are not driving - but kept because anything that
-        needs to send the pod an angle it previously reported has to read
-        the raw fields this way.
-
-        AXIS_MAP exists to turn raw fields into something an operator can
-        read - it applies an offset (about +173 deg on pitch for this
-        pod) and possibly a sign flip. SET_ANGLE, though, expects angles
-        in the pod's native frame. Feeding the display values back in
-        added the offset twice, which is why commanding one axis threw
-        the other one off. So read the raw fields directly here.
-        """
+    def _pod_angles(self):
+        """Latest yaw/pitch in the calibrated frame, which is the frame
+        SET_ANGLE expects. Zero if the pod has not reported yet."""
         last = getattr(self, "_last_pod_sample", None)
-        if not last or "raw" not in last:
+        if not last:
             return 0.0, 0.0
-        raw = last["raw"]
-        yaw_i = pod_axis_index("yaw")
-        pitch_i = pod_axis_index("pitch")
-        return raw[yaw_i] / 10.0, raw[pitch_i] / 10.0
+        return last.get("yaw", 0.0), last.get("pitch", 0.0)
+    def _gimbal_mode(self, mode):
+        if self.pod_thread is not None:
+            self.pod_thread.cmd_motion_mode(mode)
 
     def _gimbal_preset(self, which):
         """Send the gimbal to a limit on one axis, origin on the other.
@@ -5155,6 +5179,7 @@ class GroundControlStation(QMainWindow):
         self._last_pod_sample = sample
         self.camera_view.set_pod_sample(sample)
         self.camera_view.set_gimbal_controls_visible(True)
+        self.camera_view.set_active_mode(sample.get("mode"))
 
     @pyqtSlot(bool, str)
     def on_pod_link(self, up, message):

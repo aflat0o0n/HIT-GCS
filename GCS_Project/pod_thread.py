@@ -75,7 +75,7 @@ AXIS_MAP = {
     "roll":  {"index": 2, "scale": 0.1, "offset": -0.0},
 }
 
-AXES_CONFIRMED = False
+AXES_CONFIRMED = True
 
 
 def apply_map(raw, axis: str) -> float:
@@ -261,8 +261,9 @@ class PodTelemetryThread(QThread):
 
         # Native pod angles, NOT display values: AXIS_MAP's offset exists
         # to make the numbers readable and must not be fed back to the pod.
-        have_yaw = raw[AXIS_MAP["yaw"]["index"]] / 10.0
-        have_pitch = raw[AXIS_MAP["pitch"]["index"]] / 10.0
+        
+        have_yaw = apply_map(raw, "yaw")
+        have_pitch = apply_map(raw, "pitch")
 
         def wrap(err):
             """Shortest way round: 179 and -180 are one degree apart."""
@@ -355,10 +356,30 @@ class PodTelemetryThread(QThread):
     @pyqtSlot()
     def cmd_stop(self) -> None:
         self.cmd_rotate(0, 0)
-
     @pyqtSlot()
     def cmd_center(self) -> None:
         self._enqueue(lambda pod: pod.send(Cmd.CENTER, b"\x01"))
+
+    # Motion modes. SIYI carries these on the photo/video command rather
+    # than a command of their own: 0x0C with 3, 4 or 5. UNVERIFIED for the
+    # MT11 - the read-only probe cannot test a command that changes state.
+    MOTION_MODES = {"lock": 3, "follow": 4, "fpv": 5}
+
+    @pyqtSlot(str)
+    def cmd_motion_mode(self, mode: str) -> None:
+        """Lock / Follow / FPV. These describe how the gimbal reacts to
+        the AIRCRAFT, not to anything in the picture:
+          lock   - hold a fixed compass direction
+          follow - yaw stays aligned with the airframe nose
+          fpv    - follow roll too, pilot's-eye view
+        """
+        code = self.MOTION_MODES.get(mode)
+        if code is None:
+            return
+        self._enqueue(lambda pod: pod.send(Cmd.PHOTO_VIDEO, bytes([code])))
+        # Read the config straight back so the OSD reflects it quickly
+        # instead of waiting for the next one-second poll.
+        self._enqueue(lambda pod: pod.send(Cmd.GIMBAL_CONFIG))
 
     @pyqtSlot(int)
     def cmd_zoom(self, direction: int) -> None:
@@ -399,5 +420,5 @@ def format_raw(s: dict) -> str:
 #   3. Level, rotate 90 right. The field that moves is YAW.
 #   4. Tilt the pod sideways.  The field that moves is ROLL.
 #
-# Put those indices into AXIS_MAP, set AXES_CONFIRMED = False, and swap
+# Put those indices into AXIS_MAP, set AXES_CONFIRMED = True, and swap
 # format_raw back to format_osd.
