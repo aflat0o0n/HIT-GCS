@@ -6,10 +6,14 @@ public contract is IDENTICAL, so the GUI is unchanged:
 
     signals : telemetry(dict), position(float,float), status(str),
               mission_status(str), mission_downloaded(list),
-              param_received(str, float), home_position(float,float,float)
+              mission_cleared(bool),
+              param_received(str, float), home_position(float,float,float),
+              param_write_progress(int, int, str), param_write_done(int, list)
     methods : queue_arm, queue_set_mode, queue_takeoff,
               queue_mission_upload, queue_mission_download,
-              queue_param_refresh, queue_param_set, queue_set_home, stop
+              queue_mission_clear,
+              queue_param_refresh, queue_param_set, queue_param_set_many,
+              queue_set_home, stop
     ctor    : MavlinkThread(connection_string, baud=None)
 
 What changes is underneath: instead of hand-rolling pymavlink, this delegates
@@ -60,8 +64,19 @@ class MavlinkThread(QThread):
     status = pyqtSignal(str)
     mission_status = pyqtSignal(str)
     mission_downloaded = pyqtSignal(list)
+    # True only when the VEHICLE acknowledged the erase, so the GUI never
+    # shows an empty map while the flight controller still holds a mission.
+    mission_cleared = pyqtSignal(bool)
     param_received = pyqtSignal(str, float)
     home_position = pyqtSignal(float, float, float)
+    # Batch parameter write. Each set is verified against the FC's own
+    # read-back, so progress reports what the VEHICLE accepted, not what we
+    # sent: (done_count, total, name_just_written).
+    param_write_progress = pyqtSignal(int, int, str)
+    # (written_ok_count, failures) where each failure is
+    # (name, requested, reason) - the GUI must show these, because a
+    # parameter the FC refused is still at its old value on the aircraft.
+    param_write_done = pyqtSignal(int, list)
 
     def __init__(self, connection_string, baud=None):
         super().__init__()
@@ -80,8 +95,24 @@ class MavlinkThread(QThread):
     def queue_mission_download(self):
         self.command_queue.put(("download_mission", None))
 
+    def queue_mission_clear(self):
+        """Erase the mission stored on the flight controller (MISSION_CLEAR_ALL).
+        Wiping what the vehicle would fly in AUTO is safety-relevant; the GUI
+        confirms it before we ever get here."""
+        self.command_queue.put(("clear_mission", None))
+
     def queue_param_refresh(self):
         self.command_queue.put(("request_params", None))
+
+    def queue_param_set_many(self, values):
+        """Write several parameters, each verified by the FC's read-back.
+
+        `values` is {name: value}. Copied here because the caller's dict is
+        the GUI's live pending-edit map: it keeps mutating on the GUI thread
+        while this worker walks it, which would otherwise raise
+        "dictionary changed size during iteration" mid-write - halfway
+        through changing the aircraft's configuration."""
+        self.command_queue.put(("set_params", dict(values)))
 
     def queue_param_set(self, name, value):
         self.command_queue.put(("set_param", (name, value)))
@@ -243,8 +274,12 @@ class MavlinkThread(QThread):
                     self._do_mission_upload(payload)
                 elif cmd == "download_mission":
                     self._do_mission_download()
+                elif cmd == "clear_mission":
+                    self._do_mission_clear()
                 elif cmd == "request_params":
                     self._do_param_refresh()
+                elif cmd == "set_params":
+                    self._do_param_set_many(payload)
                 elif cmd == "set_param":
                     self._do_set_param(*payload)
                 elif cmd == "set_arm":
@@ -341,6 +376,21 @@ class MavlinkThread(QThread):
         except Exception as e:
             self.mission_status.emit(f"Mission download failed: {e}")
 
+    def _do_mission_clear(self):
+        try:
+            self.mission_status.emit("Clearing mission on vehicle...")
+            r = self.bridge.mission_clear()
+            accepted = bool(r.get("accepted"))
+            if accepted:
+                self.mission_status.emit("Mission cleared on vehicle")
+            else:
+                self.mission_status.emit(
+                    f"Mission clear rejected by vehicle ({r.get('result')})")
+            self.mission_cleared.emit(accepted)
+        except Exception as e:
+            self.mission_status.emit(f"Mission clear failed: {e}")
+            self.mission_cleared.emit(False)
+
     def _do_param_refresh(self):
         try:
             self.status.emit("Requesting parameters from vehicle...")
@@ -351,6 +401,45 @@ class MavlinkThread(QThread):
                 + ("" if r["complete"] else " (incomplete - retry)"))
         except Exception as e:
             self.status.emit(f"Failed to read parameters: {e}")
+
+    def _do_param_set_many(self, values):
+        """Write a batch, one verified set at a time.
+
+        Deliberately sequential: bridge.param_set() reads the parameter back
+        from the FC to confirm it, and firing the whole batch at once would
+        race those read-backs against each other on a single MAVLink link -
+        a PARAM_VALUE for one name arriving while another set is waiting.
+        Slower, but every reported success is a value the FC actually holds.
+
+        One refusal does not abort the rest: the operator asked for all of
+        them, and stopping midway leaves a half-applied config that is harder
+        to reason about than a full attempt with a list of what failed."""
+        total = len(values)
+        written, failures = 0, []
+        self.status.emit(f"Writing {total} parameter(s) to vehicle...")
+        for i, (name, value) in enumerate(values.items(), start=1):
+            try:
+                r = self.bridge.param_set(name, value)
+                confirmed = r.get("confirmed", value)
+                # Emit the FC's value, not ours, so the table always shows
+                # what the aircraft holds - including a silent clamp, where
+                # the FC accepts the write but stores a limited value.
+                self.param_received.emit(name, float(confirmed))
+                if r.get("accepted"):
+                    written += 1
+                else:
+                    failures.append(
+                        (name, value, f"vehicle holds {confirmed}"))
+            except Exception as e:
+                failures.append((name, value, str(e)))
+            self.param_write_progress.emit(i, total, name)
+        if failures:
+            self.status.emit(
+                f"Parameter write: {written}/{total} written, "
+                f"{len(failures)} failed")
+        else:
+            self.status.emit(f"Parameter write: {written}/{total} confirmed")
+        self.param_write_done.emit(written, failures)
 
     def _do_set_param(self, name, value):
         try:

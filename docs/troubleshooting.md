@@ -31,8 +31,10 @@ export HIT_GCS_BACKEND_DIR=/path/to/GCS   # Windows: set HIT_GCS_BACKEND_DIR=...
 
 ### The map is blank
 
-Offline tiles may not be present yet. On first run the app auto-downloads them
-(needs brief internet). To pre-load them or use a different area, run
+Grey squares mean there are no tiles for that area and none can be fetched right now.
+With internet, tiles cache themselves as you pan — just wait a moment. Without it, use
+the map's **SAVE** control while you still have a connection to download the area you
+will be flying, or pre-load a region with
 [`download_tiles.py`](../GCS_Project/download_tiles.py). See
 [Maps & offline tiles](user-guide/maps-and-offline-tiles.md). Corrupt tiles can be
 cleaned with [`clean_bad_tiles.py`](../GCS_Project/clean_bad_tiles.py).

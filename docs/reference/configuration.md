@@ -72,13 +72,15 @@ A few behaviours are compile-time constants near the top of
 
 | Constant | Default | Meaning |
 | --- | --- | --- |
-| `AUTO_TILE_DOWNLOAD` | `True` | Auto-download offline map tiles on first run. |
-| `AUTO_TILE_SOURCE` | OpenStreetMap + Esri | Tile provider. |
-| `AUTO_TILE_API_KEY` | `""` | Key for a keyed provider (e.g. MapTiler). |
-| `AUTO_TILE_RETRIES` / `AUTO_TILE_RETRY_SECONDS` | `2` / `120` | Retry policy for field connectivity. |
-| `TILE_MIN_ZOOM` / `TILE_MAX_ZOOM` | `12` / `16` | Map zoom range. |
+| `ACTIVE_TILE_SOURCE` | MapTiler | Tile provider. Do **not** switch to OSM for area downloads — it blocks the IP. |
+| `TILE_API_KEY` | MapTiler key | Required by the default provider. |
+| `TILE_REJECT_MD5` / `TILE_REJECT_REPEATS` / `TILE_REPEAT_MIN_BYTES` | — / `12` / `1000` | Detection of "Access blocked" images served as HTTP 200. |
+| `TILE_FETCH_TIMEOUT` | `3` | Seconds before a live tile fetch gives up. |
+| `TILE_OFFLINE_AFTER_FAILURES` / `TILE_OFFLINE_BACKOFF_SECONDS` | `6` / `20` | When to stop retrying tiles, and for how long. |
+| `AREA_DOWNLOAD_MAX_TILES` | `20000` | Largest area the SAVE control will download. |
+| `AREA_DOWNLOAD_CONCURRENCY` / `AREA_DOWNLOAD_BATCH_PAUSE` | `8` / `0.1` | Parallel tiles per batch, and the pause between batches. |
+| `TILE_MIN_ZOOM` / `TILE_MAX_ZOOM` | `3` / `18` | Map zoom range. |
 | `MAP_CENTER_LAT` / `MAP_CENTER_LON` | `33.675` / `72.95` | Default map centre (Taxila). |
-| `COVERAGE_MIN/MAX_LAT/LON` | 33.55–33.80 / 72.75–73.15 | Offline coverage box. |
 | `LOCAL_TILE_PORT` | `8765` | Port of the local tile server. |
 | `MIN_SATS_FOR_ARM` / `MAX_HDOP_FOR_ARM` / `MIN_BATTERY_FOR_ARM` | `6` / `2.0` / `20` | Pre-arm safety thresholds. |
 | `DEFAULT_TAKEOFF_ALT_M` | `"10"` | Default takeoff altitude. |

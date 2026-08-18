@@ -26,10 +26,14 @@ import sys
 import os
 import json
 import math
+import hashlib
 import queue
+import re
 import time
+import zlib
 import functools
 import threading
+import concurrent.futures
 import http.server
 import urllib.request
 import urllib.error
@@ -40,7 +44,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout, QFrame, QComboBox,
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
-    QCheckBox, QPlainTextEdit,
+    QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
@@ -70,32 +74,112 @@ except ImportError:
     PodCalibrationDialog = None
 
 
-TILE_MIN_ZOOM = 12
-TILE_MAX_ZOOM = 16
+# Zoom range the map UI allows. There is no pre-downloaded coverage box any
+# more - tiles are cached on demand (see TileCache) - so this is simply the
+# useful range of a slippy map rather than "whatever happens to be on disk".
+TILE_MIN_ZOOM = 3
+TILE_MAX_ZOOM = 18
 
-# Offline map tiles are fetched on startup whenever none are present, with no
-# prompt and no button - this block is the only place the behaviour is
-# configured. Set AUTO_TILE_DOWNLOAD to False to disable it entirely. The zoom
-# range follows TILE_MIN_ZOOM..TILE_MAX_ZOOM so every zoom the map UI allows
-# has real tiles behind it rather than blank squares.
-AUTO_TILE_DOWNLOAD = True
-AUTO_TILE_SOURCE = "OpenStreetMap + Esri (no key)"
-# Needed only if AUTO_TILE_SOURCE is a keyed provider such as MapTiler. Set it
-# here: there is no dialog to type it into, by design.
-AUTO_TILE_API_KEY = ""
-# A field GCS often starts with no connectivity and gets it minutes later, so
-# a failed download is retried a bounded number of times. 0 disables retrying.
-AUTO_TILE_RETRIES = 2
-AUTO_TILE_RETRY_SECONDS = 120
 MAP_CENTER_LAT = 33.675   # Taxila/Rawalpindi area (Pakistan)
 MAP_CENTER_LON = 72.95
 LOCAL_TILE_PORT = 8765
 
-# Must match download_tiles.py's MIN_LAT/MAX_LAT/MIN_LON/MAX_LON
-COVERAGE_MIN_LAT = 33.55
-COVERAGE_MAX_LAT = 33.80
-COVERAGE_MIN_LON = 72.75
-COVERAGE_MAX_LON = 73.15
+# ---------------------------------------------------------------------------
+# Where tiles come from
+# ---------------------------------------------------------------------------
+# Used both by the on-demand cache and by the "download this area" job, so the
+# two can never disagree about which server a tile came from.
+TILE_SOURCES = {
+    "MapTiler (API key required)": {
+        # The /256/ segment is REQUIRED. Without it MapTiler serves 512 px
+        # tiles, which Leaflet - configured for the standard 256 px grid -
+        # renders at the wrong scale.
+        "street": "https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key={key}",
+        "satellite": "https://api.maptiler.com/maps/satellite/256/{z}/{x}/{y}.jpg?key={key}",
+        "needs_key": True,
+        "note": "Keyed service that permits caching - the right choice for "
+                "downloading an area.",
+    },
+    "OpenStreetMap + Esri (no key)": {
+        "street": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        # NOTE: Esri's World Imagery puts Y BEFORE X in its path.
+        "satellite": "https://server.arcgisonline.com/ArcGIS/rest/services/"
+                     "World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "needs_key": False,
+        # Do NOT make this the default. OSM's tile usage policy forbids bulk
+        # downloading, and enforcement is to serve an "Access blocked" image -
+        # with HTTP 200, so it looks like a perfectly good tile - to the whole
+        # IP, browsing included. See TILE_REJECT_MD5 below.
+        "note": "Casual browsing only. Bulk downloading gets the IP blocked.",
+    },
+}
+# MapTiler by default: an area download is exactly the bulk fetching OSM's
+# policy forbids. The key below is the one already used by download_tiles.py.
+ACTIVE_TILE_SOURCE = "MapTiler (API key required)"
+TILE_API_KEY = "uH9JsnUvohtqQczY3jsG"
+TILE_USER_AGENT = "HIT-GCS/1.0 (offline map cache for ground control station)"
+
+# The two base layers, and the file extension each one is stored under.
+TILE_LAYERS = (("street", "png"), ("satellite", "jpg"))
+
+# ---------------------------------------------------------------------------
+# On-demand tile caching
+# ---------------------------------------------------------------------------
+# Every tile the map asks for is served from map_tiles/ when it is there. When
+# it is not, it is fetched from the tile server, WRITTEN INTO map_tiles/ and
+# then served - so panning over an area while online caches it for the next
+# sortie with no internet. A tile that cannot be had is answered with a plain
+# grey square, never a broken image.
+TILE_FETCH_TIMEOUT = 3            # seconds - the map has to stay responsive
+# Once this many fetches in a row fail there is no usable link. Stop trying for
+# a while rather than stalling every single tile request on a timeout.
+TILE_OFFLINE_AFTER_FAILURES = 6
+TILE_OFFLINE_BACKOFF_SECONDS = 20
+TILE_PLACEHOLDER_COLOR = (0x2A, 0x26, 0x24)   # dark grey, reads as "no data"
+
+# A tile server that is refusing to serve does not necessarily say so in the
+# HTTP status: OpenStreetMap answers a blocked client with 200 OK and a valid
+# PNG that has "Access blocked" painted on it. Cached, that poisons the
+# offline map permanently - the GCS would show it in the field with no way to
+# tell it from real terrain. So tiles are checked on the way in.
+#
+# The give-away is that the bytes are IDENTICAL for every coordinate, which a
+# real map tile never is. Known offenders are listed by MD5; anything else
+# that repeats across this many DIFFERENT coordinates is caught at runtime.
+TILE_REJECT_MD5 = {
+    "c069a15b2cc2d6b6f527ad09eb93c61a":
+        "OpenStreetMap 'Access blocked' tile - the IP has been blocked for "
+        "bulk downloading",
+}
+TILE_REJECT_REPEATS = 12
+# ...but only for tiles big enough to CARRY a refusal notice. Open sea, empty
+# desert and unmapped land are legitimately the same picture tile after tile,
+# and those come back tiny - a flat colour compresses to about a hundred
+# bytes, while an "Access blocked" notice has text and artwork in it and runs
+# to several kilobytes. Without this cut the detector eats real map data:
+# this repo's own cache holds 100 identical 103-byte blank tiles.
+TILE_REPEAT_MIN_BYTES = 1000
+TILE_MIN_BYTES = 100          # below this it is an error page, not an image
+
+# ---------------------------------------------------------------------------
+# "Download this area"
+# ---------------------------------------------------------------------------
+# The map's SAVE control downloads the area currently on screen. Presets are
+# (label, min_zoom, max_zoom).
+AREA_DOWNLOAD_PRESETS = [
+    ("City view", 12, 15),
+    ("Street view  -  recommended", 12, 17),
+    ("Detailed  -  small area only", 15, 18),
+]
+AREA_DOWNLOAD_DEFAULT = 1
+# Refuse anything larger: at roughly 15 kB a tile this is already a few hundred
+# megabytes, fetched from someone else's tile server.
+AREA_DOWNLOAD_MAX_TILES = 20000
+# Tiles are fetched in small parallel batches with a breath between them. The
+# reference app uses 20 at a time; that is kept well down here because OSM's
+# usage policy treats heavy parallel bulk fetching as abuse and blocks the IP.
+AREA_DOWNLOAD_CONCURRENCY = 8
+AREA_DOWNLOAD_BATCH_PAUSE = 0.1   # seconds
 
 
 HIT_RED        = "#A81818"
@@ -173,16 +257,270 @@ HEARTBEAT_TIMEOUT_SECONDS = 5
 GPS_FIX_TYPES = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
 
 
+def _solid_png(rgb, size=256):
+    """A single-colour PNG assembled by hand.
+
+    Used for the placeholder tile. Written out byte by byte rather than with
+    an imaging library so the GCS keeps its short dependency list - it is
+    only a header, one deflated scanline block and a terminator."""
+    red, green, blue = rgb
+    raw = b"".join(b"\x00" + bytes((red, green, blue)) * size for _ in range(size))
+
+    def chunk(tag, payload):
+        body = tag + payload
+        return (struct.pack(">I", len(payload)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+TILE_PATH_RE = re.compile(
+    r"^/map_tiles/(street|satellite)/(\d+)/(\d+)/(\d+)\.(png|jpg)$")
+TILE_CONTENT_TYPES = {"png": "image/png", "jpg": "image/jpeg"}
+
+
+class TileValidator:
+    """Keeps error tiles out of the offline cache.
+
+    A blocked or rate-limited tile server may answer with HTTP 200 and a
+    valid image that reads 'Access blocked' - indistinguishable from a real
+    tile to anything that only checks the status code. Stored, it becomes
+    permanent: the GCS would show it in the field, over the operating area,
+    with nothing to mark it as bogus.
+
+    Two checks. Known offenders are matched by content hash outright. Anything
+    else that comes back byte-identical for TILE_REJECT_REPEATS different
+    coordinates is treated as an error tile from then on - a real map tile is
+    never the same picture in a dozen places. Shared by the live cache and the
+    area downloader, so one blocked response teaches both."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._seen = {}               # md5 -> set of coordinates it arrived for
+        self._rejected = {}           # md5 -> why
+        self.rejections = 0
+        self.last_reason = None
+
+    def _reject(self, digest, reason):
+        self._rejected[digest] = reason
+        self.rejections += 1
+        self.last_reason = reason
+
+    def accepts(self, data, layer, z, x, y):
+        """True if this payload should be cached."""
+        if not data or len(data) < TILE_MIN_BYTES:
+            return False              # an error page, or nothing at all
+        digest = hashlib.md5(data).hexdigest()
+        with self._lock:
+            known = TILE_REJECT_MD5.get(digest)
+            if known is not None:
+                self._reject(digest, known)
+                return False
+            if digest in self._rejected:
+                self.rejections += 1
+                return False
+            if len(data) < TILE_REPEAT_MIN_BYTES:
+                return True       # too small to be a notice; blank map tile
+            coords = self._seen.setdefault(digest, set())
+            coords.add((layer, z, x, y))
+            if len(coords) >= TILE_REJECT_REPEATS:
+                self._reject(
+                    digest,
+                    f"identical image returned for {len(coords)} different "
+                    f"tiles - the server is refusing, not mapping")
+                return False
+        return True
+
+
+class TileCache:
+    """The offline tile store, and the rule for filling gaps in it.
+
+    Disk first, network second - and anything fetched from the network is
+    KEPT, so flying or panning over an area while there is a link caches it
+    for the next sortie without one. A tile that can be had from neither is
+    answered with a flat grey square: an operator sees an obviously empty
+    area rather than a broken-image icon or a hole in the map.
+
+    Shared by every tile-server thread, so the counters are taken under a
+    lock. The on-disk layout is unchanged - map_tiles/<layer>/<z>/<x>/<y>.ext
+    - which is what download_tiles.py writes and what the pre-packed tiles
+    already shipping with the repo use."""
+
+    def __init__(self, root, validator=None):
+        self.root = root                  # .../GCS_Project/map_tiles
+        self.validator = validator or TileValidator()
+        self._lock = threading.Lock()
+        self._failures = 0                # consecutive network failures
+        self._offline_until = 0.0
+        self.hits = 0
+        self.fetched = 0
+        self.placeholders = 0
+        self._last_placeholder = 0.0
+        self._placeholder_png = None
+
+    # ----- disk -----------------------------------------------------------
+    def path_for(self, layer, z, x, y, ext):
+        return os.path.join(self.root, layer, str(z), str(x), f"{y}.{ext}")
+
+    @staticmethod
+    def read(path):
+        try:
+            if os.path.getsize(path) > 0:
+                with open(path, "rb") as handle:
+                    return handle.read()
+        except OSError:
+            pass                          # missing, unreadable, or empty
+        return None
+
+    @staticmethod
+    def store(path, data):
+        """Write a tile via a temp file, so a reader can never pick up a
+        half-written one - the download thread and the map are both looking
+        at this folder at the same time."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def count_tiles(self):
+        """How many tiles are cached. Walks the tree, so call it off the
+        back of an operator action rather than on a timer."""
+        total = 0
+        for _dirpath, _dirnames, filenames in os.walk(self.root):
+            total += sum(1 for name in filenames if not name.endswith(".part"))
+        return total
+
+    # ----- network --------------------------------------------------------
+    def offline(self):
+        return time.monotonic() < self._offline_until
+
+    def _note_failure(self):
+        with self._lock:
+            self._failures += 1
+            if self._failures >= TILE_OFFLINE_AFTER_FAILURES:
+                self._offline_until = (time.monotonic()
+                                       + TILE_OFFLINE_BACKOFF_SECONDS)
+                self._failures = 0
+
+    def fetch(self, layer, z, x, y):
+        """One tile from upstream, or None if it cannot be had."""
+        if self.offline():
+            return None                   # backing off; do not stall the map
+        source = TILE_SOURCES.get(ACTIVE_TILE_SOURCE)
+        if source is None or layer not in source:
+            return None
+        url = source[layer].replace("{key}", TILE_API_KEY).format(z=z, x=x, y=y)
+        request = urllib.request.Request(
+            url, headers={"User-Agent": TILE_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=TILE_FETCH_TIMEOUT) as resp:
+                data = resp.read()
+        except Exception:
+            self._note_failure()
+            return None
+        if not self.validator.accepts(data, layer, z, x, y):
+            # A refusal dressed up as a tile. Treat it as a failure so the
+            # backoff engages instead of asking again for every tile on
+            # screen, and never let it reach the disk.
+            self._note_failure()
+            return None
+        with self._lock:
+            self._failures = 0
+            self.fetched += 1
+        return data
+
+    # ----- placeholder ----------------------------------------------------
+    def placeholder(self):
+        if self._placeholder_png is None:
+            self._placeholder_png = _solid_png(TILE_PLACEHOLDER_COLOR)
+        with self._lock:
+            self.placeholders += 1
+            self._last_placeholder = time.monotonic()
+        return self._placeholder_png
+
+    def serving_placeholders(self, within=4.0):
+        """True if a grey tile went out just now - i.e. the operator is
+        looking at an area that is neither cached nor reachable. Drives the
+        map's 'no offline map data' hint."""
+        return (self._last_placeholder > 0.0
+                and time.monotonic() - self._last_placeholder < within)
+
+    # ----- the one call the tile server makes ------------------------------
+    def get(self, layer, z, x, y, ext):
+        """(bytes, content_type, is_placeholder) for a single tile."""
+        path = self.path_for(layer, z, x, y, ext)
+        data = self.read(path)
+        if data is not None:
+            with self._lock:
+                self.hits += 1
+            return data, TILE_CONTENT_TYPES[ext], False
+        data = self.fetch(layer, z, x, y)
+        if data is not None:
+            self.store(path, data)
+            return data, TILE_CONTENT_TYPES[ext], False
+        return self.placeholder(), "image/png", True
+
+
+class _SmartTileHandler(http.server.SimpleHTTPRequestHandler):
+    """Serves the GCS_Project folder to the map, but answers tile URLs
+    through the TileCache instead of straight off disk."""
+
+    def __init__(self, *args, tile_cache=None, **kwargs):
+        # Must be set BEFORE super().__init__ - the base class handles the
+        # whole request from inside its own constructor.
+        self.tile_cache = tile_cache
+        super().__init__(*args, **kwargs)
+
+    def do_GET(self):
+        match = TILE_PATH_RE.match(self.path.split("?", 1)[0])
+        if match is None or self.tile_cache is None:
+            return super().do_GET()       # leaflet/, assets/, everything else
+        layer, z, x, y, ext = match.groups()
+        data, content_type, placeholder = self.tile_cache.get(
+            layer, int(z), int(x), int(y), ext)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        # A grey square must never be cached by the web view, or the area
+        # stays grey for the rest of the session once the link comes back.
+        self.send_header("Cache-Control",
+                         "no-store" if placeholder else "max-age=86400")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except OSError:
+            # The map panned or zoomed away and cancelled the request
+            # mid-write. Routine, and noisy if left to reach stderr - on
+            # Windows it arrives as ConnectionAbortedError (WinError 10053),
+            # not the BrokenPipeError the same thing raises elsewhere.
+            pass
+
+    def log_message(self, *args, **kwargs):
+        pass                              # every tile would print a line
+
+
 class LocalTileServer:
-    def __init__(self, directory, port=LOCAL_TILE_PORT):
+    def __init__(self, directory, port=LOCAL_TILE_PORT, tile_cache=None):
         self.directory = directory
         self.port = port
+        self.tile_cache = tile_cache
         self.httpd = None
         self.thread = None
 
     def start(self):
         handler = functools.partial(
-            http.server.SimpleHTTPRequestHandler, directory=self.directory
+            _SmartTileHandler, directory=self.directory,
+            tile_cache=self.tile_cache,
         )
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -218,6 +556,74 @@ DRONE_GLYPH_JS = """
                'style="display:block;width:' + size + 'px;height:' + size + 'px;' +
                'filter:drop-shadow(0 0 1px #14110D) drop-shadow(0 0 2px #14110D);"/>' +
           '</div>';
+    }
+"""
+
+
+# Map furniture shared by BOTH maps, injected by _fill_map_template so the
+# Data and Plan screens cannot drift apart:
+#
+#   - the SAVE control, which downloads the area currently on screen. It only
+#     RECORDS the request; Python polls getDownloadRequest(), asks the
+#     operator for a detail level and runs the download. Same record-and-poll
+#     shape as the click / goto handlers, so no QWebChannel is needed.
+#   - the offline hint. Tiles that cannot be fetched now come back as flat
+#     grey squares (see TileCache), so Leaflet's 'tileerror' never fires any
+#     more - Python watches the cache and calls setOfflineHint() instead.
+MAP_TOOLS_JS = """
+    var dlSeq = 0, dlBounds = null;
+    var DownloadControl = L.Control.extend({
+        options: { position: 'topleft' },
+        onAdd: function () {
+            var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
+            wrap.style.marginTop = '8px';
+            wrap.style.border = '2px solid #D4B02E';
+            wrap.style.borderRadius = '4px';
+            wrap.style.overflow = 'hidden';
+            var link = L.DomUtil.create('a', '', wrap);
+            link.href = '#';
+            link.title = 'Download the visible area for offline use';
+            link.style.width = '46px';
+            link.style.height = '38px';
+            link.style.display = 'flex';
+            link.style.flexDirection = 'column';
+            link.style.alignItems = 'center';
+            link.style.justifyContent = 'center';
+            link.style.background = '#1E1B1A';
+            link.style.color = '#D4B02E';
+            link.style.fontWeight = 'bold';
+            link.style.fontSize = '10px';
+            link.style.lineHeight = '12px';
+            link.style.textDecoration = 'none';
+            link.innerHTML =
+                '<span style="font-size:15px;line-height:15px;">\\u2913</span>' +
+                '<span>SAVE</span>';
+            L.DomEvent.on(link, 'click', function (e) {
+                L.DomEvent.stop(e);
+                var b = map.getBounds();
+                dlBounds = {south: b.getSouth(), north: b.getNorth(),
+                            west: b.getWest(), east: b.getEast()};
+                dlSeq += 1;
+            });
+            L.DomEvent.disableClickPropagation(wrap);
+            return wrap;
+        }
+    });
+    map.addControl(new DownloadControl());
+    function getDownloadRequest() {
+        return JSON.stringify({seq: dlSeq, bounds: dlBounds});
+    }
+
+    var offlineHint = document.createElement('div');
+    offlineHint.style.cssText = 'position:absolute; top:50%; left:50%;' +
+        'transform:translate(-50%,-50%); background:rgba(30,27,26,0.92); color:#9A938C;' +
+        'padding:10px 18px; border-radius:8px; font-family:sans-serif; font-size:13px;' +
+        'display:none; z-index:1500; border:1px solid #3A302E; pointer-events:none; text-align:center;';
+    offlineHint.innerText = 'No map data here yet - connect to the internet, ' +
+                            'or use SAVE to download this area';
+    document.body.appendChild(offlineHint);
+    function setOfflineHint(show) {
+        offlineHint.style.display = show ? 'block' : 'none';
     }
 """
 
@@ -321,12 +727,6 @@ __DRONE_GLYPH_FN__
     var pathLine = L.polyline([], {color: '#D4B02E', weight: 3}).addTo(map);
     var pathPoints = [];
     var firstFix = true;
-    var COVERAGE_MIN_LAT = __COV_MIN_LAT__, COVERAGE_MAX_LAT = __COV_MAX_LAT__;
-    var COVERAGE_MIN_LON = __COV_MIN_LON__, COVERAGE_MAX_LON = __COV_MAX_LON__;
-    function isWithinCoverage(lat, lon) {
-        return lat >= COVERAGE_MIN_LAT && lat <= COVERAGE_MAX_LAT &&
-               lon >= COVERAGE_MIN_LON && lon <= COVERAGE_MAX_LON;
-    }
     function updateDrone(lat, lon, hdg) {
         var pos = [lat, lon];
         marker.setLatLng(pos);
@@ -334,13 +734,10 @@ __DRONE_GLYPH_FN__
         if (typeof hdg === 'number') setDroneHeading(hdg);
         pathPoints.push(pos);
         pathLine.setLatLngs(pathPoints);
-        // Only follow the drone if it's inside our downloaded map coverage.
-        // Otherwise keep showing the local operational area instead of
-        // jumping to a blank region with no offline data.
-        if (isWithinCoverage(lat, lon)) {
-            if (firstFix) { map.setView(pos, 16); firstFix = false; }
-            else { map.panTo(pos); }
-        }
+        // Tiles are cached on demand wherever the aircraft goes, so there is
+        // no fixed "covered area" to stay inside any more - always follow.
+        if (firstFix) { map.setView(pos, 16); firstFix = false; }
+        else { map.panTo(pos); }
     }
     function clearPath() { pathPoints = []; pathLine.setLatLngs(pathPoints); firstFix = true; }
 
@@ -401,28 +798,7 @@ __DRONE_GLYPH_FN__
         return JSON.stringify({seq: gotoSeq, lat: gotoLat, lon: gotoLon});
     }
 
-    // --- Graceful "no offline data here" message instead of blank tiles ---
-    var noCoverageBanner = document.createElement('div');
-    noCoverageBanner.style.cssText = 'position:absolute; top:50%; left:50%;' +
-        'transform:translate(-50%,-50%); background:rgba(30,27,26,0.92); color:#9A938C;' +
-        'padding:10px 18px; border-radius:8px; font-family:sans-serif; font-size:13px;' +
-        'display:none; z-index:1500; border:1px solid #3A302E; pointer-events:none; text-align:center;';
-    noCoverageBanner.innerText = 'No offline map data for this area';
-    document.body.appendChild(noCoverageBanner);
-
-    var tileErrorCount = 0;
-    function onTileError() {
-        tileErrorCount++;
-        if (tileErrorCount > 6) { noCoverageBanner.style.display = 'block'; }
-    }
-    function onTileLoad() {
-        tileErrorCount = 0;
-        noCoverageBanner.style.display = 'none';
-    }
-    streetLayer.on('tileerror', onTileError);
-    streetLayer.on('tileload', onTileLoad);
-    satelliteLayer.on('tileerror', onTileError);
-    satelliteLayer.on('tileload', onTileLoad);
+__MAP_TOOLS__
   </script>
 </body>
 </html>
@@ -647,6 +1023,7 @@ __DRONE_GLYPH_FN__
         droneMarker.setLatLng([lat, lon]);
         applyDroneHeading(droneMarker);
     }
+__MAP_TOOLS__
   </script>
 </body>
 </html>
@@ -655,18 +1032,15 @@ __DRONE_GLYPH_FN__
 
 def _fill_map_template(template):
     html = template
-    # Glyph first: it carries a __PORT__ placeholder of its own, which the
-    # substitution below has to see.
+    # Injected fragments first: they carry __PORT__ placeholders of their own,
+    # which the substitution below has to see.
     html = html.replace("__DRONE_GLYPH_FN__", DRONE_GLYPH_JS)
+    html = html.replace("__MAP_TOOLS__", MAP_TOOLS_JS)
     html = html.replace("__CENTER_LAT__", str(MAP_CENTER_LAT))
     html = html.replace("__CENTER_LON__", str(MAP_CENTER_LON))
     html = html.replace("__PORT__", str(LOCAL_TILE_PORT))
     html = html.replace("__MAX_ZOOM__", str(TILE_MAX_ZOOM))
     html = html.replace("__MIN_ZOOM__", str(TILE_MIN_ZOOM))
-    html = html.replace("__COV_MIN_LAT__", str(COVERAGE_MIN_LAT))
-    html = html.replace("__COV_MAX_LAT__", str(COVERAGE_MAX_LAT))
-    html = html.replace("__COV_MIN_LON__", str(COVERAGE_MIN_LON))
-    html = html.replace("__COV_MAX_LON__", str(COVERAGE_MAX_LON))
     return html
 
 
@@ -2787,10 +3161,11 @@ class MapOverlayContainer(QWidget):
                                        min_w=210, min_h=150)
         self.pip_panel.clicked.connect(self.swap_views)
         # horizon: square-ish minimum so the compass and tapes stay legible,
-        # plus room for its background-camera strip
+        # plus room for its background-camera strip.
+        # No corner tag - an artificial horizon is self-evident, and the chip
+        # only ate into the instrument.
         strip_h = self._horizon_strip_h = getattr(horizon_widget, "STRIP_H", 0)
-        self.horizon_panel = FloatingPanel(self, tag="HORIZON",
-                                           clickable=False,
+        self.horizon_panel = FloatingPanel(self, clickable=False,
                                            min_w=150, min_h=150 + strip_h)
         self.horizon_panel.set_content(horizon_widget, reserve_bottom=strip_h)
         self._panels_placed = False
@@ -2802,10 +3177,11 @@ class MapOverlayContainer(QWidget):
     def _apply(self):
         if self.camera_is_main:
             main, thumb = self.camera_view, self.map_view
-            self.pip_panel.tag = "MAP"
+            self.pip_panel.tag = ""
         else:
             main, thumb = self.map_view, self.camera_view
-            self.pip_panel.tag = "CAMERA"
+            # No tag on the camera thumbnail: a video feed needs no label.
+            self.pip_panel.tag = ""
         main.setParent(self)
         main.setGeometry(0, 0, self.width(), self.height())
         main.show()
@@ -3006,6 +3382,7 @@ class MissionPlannerWindow(QMainWindow):
         self._last_click_seq = 0
         self._last_drag_seq = 0
         self._last_del_seq = 0
+        self._last_dl_seq = 0
         self._centered_on_drone = False
         self._home_pick_mode = False
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
@@ -3117,8 +3494,13 @@ class MissionPlannerWindow(QMainWindow):
         # Selected waypoint's altitude is edited directly in the table's
         # Altitude column; no separate detail panel is needed.
 
+        # Two different erases, side by side and labelled as such: "Clear All"
+        # only empties this plan, while "Clear on Vehicle" wipes the mission
+        # stored in the flight controller - which is what the Data map shows.
         clear_row = QHBoxLayout()
         clear_row.addWidget(self._make_button("Clear All", self.clear_waypoints))
+        clear_row.addWidget(
+            self._make_button("Clear on Vehicle", self.clear_mission_on_vehicle))
         right.addLayout(clear_row)
 
         # Vehicle mission Read/Write
@@ -3130,7 +3512,8 @@ class MissionPlannerWindow(QMainWindow):
         # File Load/Save
         file_row = QHBoxLayout()
         self.file_path_edit = QLineEdit()
-        self.file_path_edit.setPlaceholderText("mission.json")
+        self.file_path_edit.setPlaceholderText(
+            "mission.json / .waypoints / .plan")
         self.file_path_edit.setStyleSheet(self._edit_style())
         browse_btn = self._make_button("...", self.browse_file)
         browse_btn.setFixedWidth(30)
@@ -3379,6 +3762,25 @@ class MissionPlannerWindow(QMainWindow):
         if not self.map_ready or not self.isVisible():
             return
         self.map_view.page().runJavaScript("getPlanEvents();", self._handle_plan_events)
+        self.map_view.page().runJavaScript(
+            "getDownloadRequest();", self._handle_download_request)
+
+    def _handle_download_request(self, result_json):
+        """The Plan map carries the same SAVE control as the Data map. The
+        main window owns the download, so there is only ever one running."""
+        if not result_json:
+            return
+        try:
+            data = json.loads(result_json)
+        except (TypeError, ValueError):
+            return
+        seq = data.get("seq", 0)
+        if seq <= 0 or seq == getattr(self, "_last_dl_seq", 0):
+            return
+        self._last_dl_seq = seq
+        main = getattr(self, "main_app", None)
+        if main is not None:
+            main.start_area_download(data.get("bounds"))
 
     def _handle_plan_events(self, result_json):
         if not result_json:
@@ -3478,11 +3880,57 @@ class MissionPlannerWindow(QMainWindow):
             self._selected_row = rows[0].row()
 
     def clear_waypoints(self):
+        """Empty the plan on THIS screen only. The mission already written to
+        the flight controller is untouched, so it keeps flying in AUTO and
+        keeps showing on the Data map - use Clear on Vehicle for that."""
+        had_any = bool(self.waypoints)
         self.waypoints = []
         self._refresh_wp_table()
         if self.map_ready:
             self.map_view.page().runJavaScript("clearWaypointMarkers();")
-        self.status_label.setText("No waypoints yet")
+        self.status_label.setText(
+            "Plan cleared here - the vehicle still holds its mission "
+            "(use Clear on Vehicle)" if had_any else "No waypoints yet")
+
+    def clear_mission_on_vehicle(self):
+        """Erase the mission stored on the flight controller, then drop it
+        from both maps. This is what removes the waypoints from the Data
+        screen: that map mirrors the mission the VEHICLE holds, not the plan
+        being edited here."""
+        mav_thread = self.main_app.mav_thread
+        if mav_thread is None:
+            self.status_label.setText("Not connected - cannot clear the vehicle mission")
+            return
+        if not hasattr(mav_thread, "queue_mission_clear"):
+            self.status_label.setText(
+                "This backend build cannot clear the vehicle mission")
+            return
+        reply = QMessageBox.question(
+            self, "Confirm Clear on Vehicle",
+            "Erase the mission stored on the vehicle?\n\n"
+            "The flight controller will have NO mission left to fly in AUTO. "
+            "This cannot be undone - Write the mission again to restore it.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        mav_thread.queue_mission_clear()
+        self.status_label.setText("Clearing mission on vehicle...")
+
+    def on_mission_cleared(self, accepted):
+        """Vehicle answered the erase. Only wipe the maps if it ACCEPTED -
+        a rejected clear leaves the mission on board, and a blank map would
+        be a lie about what the aircraft would fly."""
+        if not accepted:
+            self.status_label.setText(
+                "Vehicle did NOT clear its mission - it still holds the old one")
+            return
+        self.waypoints = []
+        self._refresh_wp_table()
+        if self.map_ready:
+            self.map_view.page().runJavaScript("clearWaypointMarkers();")
+        self._sync_to_data_map()        # empties the Data map too
+        self.status_label.setText("Mission cleared on vehicle and on both maps")
 
     # ----- Read / Write mission to the vehicle -------------------------------
     def write_mission(self):
@@ -3530,27 +3978,223 @@ class MissionPlannerWindow(QMainWindow):
 
     # ----- Load / Save mission file ------------------------------------------
     def browse_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose mission file", "", "Mission files (*.json);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose mission file", "",
+            "All mission files (*.json *.waypoints *.txt *.plan *.mission);;"
+            "GCS mission (*.json);;"
+            "Mission Planner waypoints (*.waypoints *.txt);;"
+            "QGroundControl plan (*.plan);;"
+            "All files (*)")
         if path:
             self.file_path_edit.setText(path)
 
     def load_mission_file(self):
+        """Load a mission from disk in whichever of the three formats the
+        operator actually has.
+
+        Mission Planner writes QGC WPL 110 (.waypoints), QGroundControl
+        writes .plan, and this GCS writes its own JSON. Only the last used to
+        load, so a mission exported from the tool most operators plan in was
+        simply rejected.
+
+        Command / frame / param1-4 are carried through, not flattened to
+        plain waypoints: a file whose first item is TAKEOFF and whose last is
+        RTL has to reach the aircraft as TAKEOFF and RTL, or the vehicle
+        flies something other than the plan that was reviewed."""
         path = self.file_path_edit.text().strip()
         if not path:
             self.status_label.setText("Enter or browse a file path first")
             return
+        if not os.path.isfile(path):
+            self.status_label.setText(f"No such file: {path}")
+            return
         try:
-            with open(path, "r") as f:
-                data = json.load(f)
-            self.waypoints = [{"lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"]} for wp in data]
-            self._refresh_wp_table()
-            if self.map_ready:
-                self.map_view.page().runJavaScript("clearWaypointMarkers();")
-                for idx, wp in enumerate(self.waypoints, start=1):
-                    self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
-            self.status_label.setText(f"Loaded {len(self.waypoints)} waypoint(s) from file")
-        except Exception as e:
-            self.status_label.setText(f"Failed to load file: {e}")
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            self.status_label.setText(f"Could not read file: {e}")
+            return
+
+        try:
+            waypoints, fmt, skipped = self._parse_mission_text(text)
+        except ValueError as e:
+            self.status_label.setText(f"Could not load {os.path.basename(path)}: {e}")
+            QMessageBox.warning(
+                self, "Mission Not Loaded",
+                f"{os.path.basename(path)} could not be read:\n\n{e}\n\n"
+                "Supported formats:\n"
+                "  - this GCS's own .json  [{\"lat\":..,\"lon\":..,\"alt\":..}, ...]\n"
+                "  - Mission Planner .waypoints (QGC WPL 110)\n"
+                "  - QGroundControl .plan")
+            return
+
+        if not waypoints:
+            self.status_label.setText(
+                f"{os.path.basename(path)} ({fmt}) holds no usable waypoints")
+            return
+
+        self.waypoints = waypoints
+        self._refresh_wp_table()
+        if self.map_ready:
+            self.map_view.page().runJavaScript("clearWaypointMarkers();")
+            for idx, wp in enumerate(self.waypoints, start=1):
+                self.map_view.page().runJavaScript(
+                    f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+            self._fit_map_to_waypoints()
+        msg = f"Loaded {len(self.waypoints)} waypoint(s) from {fmt} file"
+        if skipped:
+            msg += (f" - {len(skipped)} item(s) skipped: "
+                    + ", ".join(skipped[:3])
+                    + (" ..." if len(skipped) > 3 else ""))
+        msg += " (Write to send them to the vehicle)"
+        self.status_label.setText(msg)
+
+    def _fit_map_to_waypoints(self):
+        """Zoom the plan map to the mission just loaded - a file from another
+        site otherwise lands off-screen and looks like it failed to load."""
+        if not (self.map_ready and self.waypoints):
+            return
+        lats = [w["lat"] for w in self.waypoints]
+        lons = [w["lon"] for w in self.waypoints]
+        self.map_view.page().runJavaScript(
+            f"if (window.map) map.fitBounds(["
+            f"[{min(lats)},{min(lons)}],[{max(lats)},{max(lons)}]],"
+            f" {{padding:[40,40], maxZoom:17}});")
+
+    # ----- mission file parsing --------------------------------------------
+    @classmethod
+    def _parse_mission_text(cls, text):
+        """Sniff the format from the content, not the extension - operators
+        rename these files. Returns (waypoints, format_name, skipped_notes)
+        and raises ValueError with a readable reason."""
+        stripped = text.lstrip()
+        if stripped.startswith("QGC WPL"):
+            return cls._parse_wpl(text)
+        if stripped.startswith(("{", "[")):
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"not valid JSON (line {e.lineno}): {e.msg}")
+            if isinstance(data, dict):
+                return cls._parse_qgc_plan(data)
+            if isinstance(data, list):
+                return cls._parse_native_json(data)
+            raise ValueError("JSON must be a list of waypoints or a .plan object")
+        raise ValueError("unrecognised format - expected JSON or 'QGC WPL 110'")
+
+    # MAV_CMD values that carry a real lat/lon the map can draw.
+    _NAV_CMDS = {16, 17, 18, 19, 21, 22, 31, 82, 85}   # WAYPOINT/LOITER*/LAND/TAKEOFF/SPLINE
+    _CMD_NAMES = {16: "WAYPOINT", 17: "LOITER_UNLIM", 18: "LOITER_TURNS",
+                  19: "LOITER_TIME", 20: "RTL", 21: "LAND", 22: "TAKEOFF",
+                  82: "SPLINE_WAYPOINT", 85: "PAYLOAD_PLACE",
+                  31: "LOITER_TO_ALT", 189: "DO_LAND_START",
+                  177: "DO_JUMP", 178: "DO_CHANGE_SPEED"}
+
+    @classmethod
+    def _keep(cls, item, skipped, index_label):
+        """A mission item is keepable if it has a position to fly to. Items
+        without one (RTL, DO_JUMP, DO_CHANGE_SPEED) are dropped rather than
+        uploaded at 0,0 - which is a real place in the Gulf of Guinea, and
+        exactly the sort of waypoint that should never reach an aircraft."""
+        cmd = int(item.get("command", 16))
+        lat, lon = float(item["lat"]), float(item["lon"])
+        if cmd not in cls._NAV_CMDS:
+            skipped.append(f"#{index_label} {cls._CMD_NAMES.get(cmd, f'cmd {cmd}')}")
+            return False
+        if lat == 0 and lon == 0:
+            skipped.append(f"#{index_label} at 0,0")
+            return False
+        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+            skipped.append(f"#{index_label} out of range ({lat},{lon})")
+            return False
+        return True
+
+    @classmethod
+    def _parse_wpl(cls, text):
+        """Mission Planner / QGC WPL 110: tab-separated, one item per line,
+        seq 0 is home. Columns:
+        seq, current, frame, command, p1, p2, p3, p4, lat, lon, alt, autocont
+        """
+        waypoints, skipped = [], []
+        lines = [l for l in text.splitlines() if l.strip()]
+        for line in lines[1:]:                       # [0] is the QGC WPL header
+            f = line.split("\t") if "\t" in line else line.split()
+            if len(f) < 11:
+                skipped.append(f"short line '{line.strip()[:20]}'")
+                continue
+            try:
+                seq = int(float(f[0]))
+                item = {"frame": int(float(f[2])), "command": int(float(f[3])),
+                        "param1": float(f[4]), "param2": float(f[5]),
+                        "param3": float(f[6]), "param4": float(f[7]),
+                        "lat": float(f[8]), "lon": float(f[9]),
+                        "alt": float(f[10])}
+            except ValueError:
+                skipped.append(f"unparseable line '{line.strip()[:20]}'")
+                continue
+            if seq == 0:
+                continue      # home; the uploader supplies its own home item
+            if cls._keep(item, skipped, seq):
+                waypoints.append(item)
+        if not waypoints and not skipped:
+            raise ValueError("no mission items found after the QGC WPL header")
+        return waypoints, "Mission Planner (QGC WPL)", skipped
+
+    @classmethod
+    def _parse_qgc_plan(cls, data):
+        """QGroundControl .plan. Mission items carry
+        params = [p1, p2, p3, p4, lat, lon, alt] (p4 may be null)."""
+        mission = data.get("mission")
+        if not isinstance(mission, dict):
+            raise ValueError("not a QGroundControl plan (no 'mission' section)")
+        items = mission.get("items") or []
+        waypoints, skipped = [], []
+        for i, it in enumerate(items, start=1):
+            if it.get("type") == "ComplexItem" or "params" not in it:
+                skipped.append(f"#{i} {it.get('complexItemType', it.get('type', 'item'))}")
+                continue
+            p = list(it.get("params") or [])
+            if len(p) < 7:
+                skipped.append(f"#{i} malformed params")
+                continue
+            p = [0.0 if v is None else v for v in p]
+            item = {"command": int(it.get("command", 16)),
+                    "frame": int(it.get("frame", 3)),
+                    "param1": float(p[0]), "param2": float(p[1]),
+                    "param3": float(p[2]), "param4": float(p[3]),
+                    "lat": float(p[4]), "lon": float(p[5]), "alt": float(p[6])}
+            if cls._keep(item, skipped, i):
+                waypoints.append(item)
+        return waypoints, "QGroundControl plan", skipped
+
+    @classmethod
+    def _parse_native_json(cls, data):
+        """This GCS's own format: a list of {lat, lon, alt}, optionally with
+        command / frame / param1-4 when it came from a richer source."""
+        waypoints, skipped = [], []
+        for i, wp in enumerate(data, start=1):
+            if not isinstance(wp, dict):
+                skipped.append(f"#{i} not an object")
+                continue
+            missing = [k for k in ("lat", "lon", "alt") if k not in wp]
+            if missing:
+                skipped.append(f"#{i} missing {'/'.join(missing)}")
+                continue
+            try:
+                item = {"lat": float(wp["lat"]), "lon": float(wp["lon"]),
+                        "alt": float(wp["alt"]),
+                        "command": int(wp.get("command", 16)),
+                        "frame": int(wp.get("frame", 3))}
+                for n in (1, 2, 3, 4):
+                    item[f"param{n}"] = float(wp.get(f"param{n}", 0) or 0)
+            except (TypeError, ValueError):
+                skipped.append(f"#{i} non-numeric lat/lon/alt")
+                continue
+            if cls._keep(item, skipped, i):
+                waypoints.append(item)
+        if not waypoints and not skipped:
+            raise ValueError("the JSON list is empty")
+        return waypoints, "GCS JSON", skipped
 
     def save_mission_file(self):
         path = self.file_path_edit.text().strip()
@@ -3560,15 +4204,61 @@ class MissionPlannerWindow(QMainWindow):
         if not self.waypoints:
             self.status_label.setText("No waypoints to save")
             return
+        # The extension picks the format, so a plan can be handed to Mission
+        # Planner without a converter: .waypoints writes QGC WPL 110,
+        # anything else writes this GCS's JSON.
         try:
-            if not path.lower().endswith(".json"):
-                path += ".json"
-                self.file_path_edit.setText(path)
-            with open(path, "w") as f:
-                json.dump(self.waypoints, f, indent=2)
-            self.status_label.setText(f"Saved {len(self.waypoints)} waypoint(s) to file")
-        except Exception as e:
+            if path.lower().endswith((".waypoints", ".mission")):
+                body = self._to_wpl(self.waypoints)
+                fmt = "Mission Planner (QGC WPL)"
+            else:
+                if not path.lower().endswith(".json"):
+                    path += ".json"
+                    self.file_path_edit.setText(path)
+                body = json.dumps(self._full_waypoints(), indent=2)
+                fmt = "GCS JSON"
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(body)
+            self.status_label.setText(
+                f"Saved {len(self.waypoints)} waypoint(s) as {fmt}")
+        except OSError as e:
             self.status_label.setText(f"Failed to save file: {e}")
+
+    def _full_waypoints(self):
+        """Save the command/frame/params too, so a mission loaded from
+        Mission Planner and saved here does not quietly degrade into plain
+        waypoints the next time it is loaded."""
+        out = []
+        for wp in self.waypoints:
+            item = {"lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"],
+                    "command": int(wp.get("command", 16)),
+                    "frame": int(wp.get("frame", 3))}
+            for n in (1, 2, 3, 4):
+                item[f"param{n}"] = float(wp.get(f"param{n}", 0) or 0)
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _to_wpl(waypoints):
+        """QGC WPL 110. Item 0 must be home; the plan does not carry one, so
+        the first waypoint's position is written there - which is what
+        Mission Planner itself does when a plan has no explicit home."""
+        lines = ["QGC WPL 110"]
+        first = waypoints[0]
+        lines.append("\t".join(str(x) for x in [
+            0, 1, 0, 16, 0, 0, 0, 0,
+            f"{first['lat']:.8f}", f"{first['lon']:.8f}",
+            f"{float(first['alt']):.6f}", 1]))
+        for seq, wp in enumerate(waypoints, start=1):
+            lines.append("\t".join(str(x) for x in [
+                seq, 0, int(wp.get("frame", 3)), int(wp.get("command", 16)),
+                f"{float(wp.get('param1', 0) or 0):.8f}",
+                f"{float(wp.get('param2', 0) or 0):.8f}",
+                f"{float(wp.get('param3', 0) or 0):.8f}",
+                f"{float(wp.get('param4', 0) or 0):.8f}",
+                f"{wp['lat']:.8f}", f"{wp['lon']:.8f}",
+                f"{float(wp['alt']):.6f}", 1]))
+        return "\n".join(lines) + "\n"
 
 
 
@@ -3577,24 +4267,9 @@ class MissionPlannerWindow(QMainWindow):
 # ---------------------------------------------------------------------------
 # The map HTML reads tiles from map_tiles/street/{z}/{x}/{y}.png and
 # map_tiles/satellite/{z}/{x}/{y}.jpg, so anything written here must land in
-# that exact layout to be picked up.
+# that exact layout to be picked up. The servers themselves are configured up
+# top in TILE_SOURCES, shared with the on-demand TileCache.
 
-TILE_SOURCES = {
-    "MapTiler (API key required)": {
-        "street": "https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key={key}",
-        "satellite": "https://api.maptiler.com/tiles/satellite-v2/{z}/{x}/{y}.jpg?key={key}",
-        "needs_key": True,
-        "note": "Matches the attribution the existing offline maps already carry.",
-    },
-    "OpenStreetMap + Esri (no key)": {
-        "street": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        # NOTE: Esri's World Imagery puts Y BEFORE X in its path.
-        "satellite": "https://server.arcgisonline.com/ArcGIS/rest/services/"
-                     "World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        "needs_key": False,
-        "note": "OSM's tile policy forbids bulk downloads - keep the area small.",
-    },
-}
 UI_SCALE = 1.2
 
 TERRAIN_DIR = "terrain"
@@ -3659,95 +4334,184 @@ def count_tiles(bounds, zmin, zmax):
 
 
 class TileDownloadThread(QThread):
-    """Fetches map tiles in the background, one at a time.
+    """Fetches the tiles covering an area, in the background.
 
-    Deliberately serial and rate-limited: these are other people's tile
-    servers, and hammering them in parallel is how an IP gets blocked.
-    Already-present tiles are skipped, so an interrupted download resumes
-    where it stopped rather than starting over."""
+    The whole tile list is built up front, then worked through in small
+    parallel batches with a short breath between them - the shape the
+    reference Flutter app's TileDownloader.downloadArea uses, which keeps
+    progress smooth and memory flat on a big area.
+
+    Tiles already on disk are skipped, so an interrupted download resumes
+    where it stopped rather than starting over, and a batch that skipped
+    everything takes no pause at all."""
 
     progress = pyqtSignal(int, int, str)       # done, total, message
     finished_ok = pyqtSignal(int, int, int)    # downloaded, skipped, failed
     failed = pyqtSignal(str)
 
-    USER_AGENT = "HIT-GCS/1.0 (offline map cache for ground control station)"
-
-    def __init__(self, jobs, out_dir, bounds, zmin, zmax, delay=0.12):
+    def __init__(self, jobs, out_dir, bounds, zmin, zmax,
+                 concurrency=AREA_DOWNLOAD_CONCURRENCY,
+                 batch_pause=AREA_DOWNLOAD_BATCH_PAUSE, validator=None):
         super().__init__()
         self.jobs = jobs            # list of (layer_name, url_template, ext)
         self.out_dir = out_dir
         self.bounds = bounds
         self.zmin, self.zmax = zmin, zmax
-        self.delay = delay
+        self.concurrency = max(1, concurrency)
+        self.batch_pause = batch_pause
+        # Shared with the live cache when one is passed in, so a blocked
+        # response seen here also stops the map from re-fetching it.
+        self.validator = validator or TileValidator()
         self._cancel = False
 
     def cancel(self):
         self._cancel = True
 
-    def _fetch(self, url):
-        req = urllib.request.Request(url, headers={"User-Agent": self.USER_AGENT})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.read()
+    def _tile_list(self):
+        tiles = []
+        for layer, template, ext in self.jobs:
+            for z in range(self.zmin, self.zmax + 1):
+                x0, x1, y0, y1 = tile_range(self.bounds, z)
+                for x in range(x0, x1 + 1):
+                    for y in range(y0, y1 + 1):
+                        tiles.append((layer, template, ext, z, x, y))
+        return tiles
+
+    def _fetch_one(self, tile):
+        """One tile -> 'skipped', 'downloaded' or 'failed'."""
+        layer, template, ext, z, x, y = tile
+        path = os.path.join(self.out_dir, layer, str(z), str(x), f"{y}.{ext}")
+        try:
+            if os.path.getsize(path) > 0:
+                return "skipped"
+        except OSError:
+            pass                          # not there yet - go and get it
+        url = template.format(z=z, x=x, y=y)
+        request = urllib.request.Request(
+            url, headers={"User-Agent": TILE_USER_AGENT})
+        for attempt in range(3):
+            if self._cancel:
+                return "failed"
+            try:
+                with urllib.request.urlopen(request, timeout=20) as resp:
+                    data = resp.read()
+                if not self.validator.accepts(data, layer, z, x, y):
+                    # "Access blocked" and friends arrive with HTTP 200 and a
+                    # perfectly valid image. Retrying gets another one, so
+                    # give up on this tile rather than saving a fake.
+                    return "failed"
+                # same atomic write the live map's cache uses - the tile
+                # server may be reading this folder at the same moment
+                TileCache.store(path, data)
+                return "downloaded"
+            except Exception:
+                time.sleep(0.4 * (attempt + 1))   # transient rate limit
+        return "failed"
 
     def run(self):
         try:
-            total = count_tiles(self.bounds, self.zmin, self.zmax) * len(self.jobs)
+            tiles = self._tile_list()
+            total = len(tiles)
             done = downloaded = skipped = failed = 0
-            consecutive_failures = 0
+            dry_batches = 0               # batches where every tile failed
 
-            for layer, template, ext in self.jobs:
-                for z in range(self.zmin, self.zmax + 1):
-                    x0, x1, y0, y1 = tile_range(self.bounds, z)
-                    for x in range(x0, x1 + 1):
-                        for y in range(y0, y1 + 1):
-                            if self._cancel:
-                                self.progress.emit(done, total, "Cancelled")
-                                self.finished_ok.emit(downloaded, skipped, failed)
-                                return
-                            done += 1
-                            folder = os.path.join(self.out_dir, layer, str(z), str(x))
-                            path = os.path.join(folder, f"{y}.{ext}")
-                            # resume: a tile already on disk is left alone
-                            if os.path.isfile(path) and os.path.getsize(path) > 0:
-                                skipped += 1
-                                if done % 25 == 0:
-                                    self.progress.emit(done, total,
-                                                       f"{layer} z{z}: skipping cached tiles")
-                                continue
-                            url = template.format(z=z, x=x, y=y)
-                            data = None
-                            for attempt in range(3):
-                                if self._cancel:
-                                    break
-                                try:
-                                    data = self._fetch(url)
-                                    break
-                                except Exception:
-                                    # transient rate-limits are common; back off
-                                    time.sleep(0.4 * (attempt + 1))
-                            if data:
-                                os.makedirs(folder, exist_ok=True)
-                                with open(path, "wb") as f:
-                                    f.write(data)
-                                downloaded += 1
-                                consecutive_failures = 0
-                            else:
-                                failed += 1
-                                consecutive_failures += 1
-                                # Nothing at all is getting through: a bad key,
-                                # a wrong URL, or no internet. Stop now instead
-                                # of grinding through thousands of timeouts.
-                                if consecutive_failures >= 10:
-                                    self.failed.emit(
-                                        "10 tiles failed in a row - check the API key, "
-                                        "the tile URL, and the internet connection.")
-                                    return
-                            self.progress.emit(
-                                done, total, f"{layer} z{z}  x{x} y{y}")
-                            time.sleep(self.delay)
+            with concurrent.futures.ThreadPoolExecutor(self.concurrency) as pool:
+                for start in range(0, total, self.concurrency):
+                    if self._cancel:
+                        self.progress.emit(done, total, "Cancelled")
+                        break
+                    batch = tiles[start:start + self.concurrency]
+                    results = list(pool.map(self._fetch_one, batch))
+
+                    got = results.count("downloaded")
+                    downloaded += got
+                    skipped += results.count("skipped")
+                    batch_failed = results.count("failed")
+                    failed += batch_failed
+                    done += len(batch)
+
+                    if batch_failed == len(batch):
+                        dry_batches += 1
+                        # Nothing at all is getting through: a bad key, a wrong
+                        # URL, or no internet. Stop now rather than grinding
+                        # through thousands of timeouts.
+                        if dry_batches >= 3:
+                            self.failed.emit(
+                                "Several batches failed outright - check the "
+                                "API key, the tile URL, and the internet "
+                                "connection.")
+                            return
+                    else:
+                        dry_batches = 0
+
+                    layer, _t, _e, z, x, y = batch[-1]
+                    self.progress.emit(done, total, f"{layer} z{z}  x{x} y{y}")
+                    if got:
+                        time.sleep(self.batch_pause)   # let the server breathe
             self.finished_ok.emit(downloaded, skipped, failed)
         except Exception as e:
             self.failed.emit(f"Download error: {e}")
+
+
+class AreaDownloadDialog(QDialog):
+    """Detail-level picker shown before downloading the visible area.
+
+    Same three presets the reference app offers, with a live tile estimate
+    against the bounds actually on screen."""
+
+    def __init__(self, parent, bounds, cached_count):
+        super().__init__(parent)
+        self.setWindowTitle("Download map area")
+        self.setModal(True)
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {PANEL}; }}"
+            f"QLabel {{ color: {TEXT}; }}"
+            f"QRadioButton {{ color: {TEXT}; padding: 4px 0px; }}")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(6)
+
+        heading = QLabel("Choose a detail level for the area on screen:")
+        heading.setStyleSheet(f"color: {TEXT}; font-weight: bold;")
+        layout.addWidget(heading)
+
+        self.group = QButtonGroup(self)
+        for index, (label, zmin, zmax) in enumerate(AREA_DOWNLOAD_PRESETS):
+            count = count_tiles(bounds, zmin, zmax) * len(TILE_LAYERS)
+            button = QRadioButton(
+                f"{label}\n     zoom {zmin}-{zmax}   -   {count:,} tiles"
+                f" (~{count * 15 / 1024:,.0f} MB)")
+            button.setChecked(index == AREA_DOWNLOAD_DEFAULT)
+            self.group.addButton(button, index)
+            layout.addWidget(button)
+
+        note = QLabel(
+            f"Street and satellite are both fetched.  Limit "
+            f"{AREA_DOWNLOAD_MAX_TILES:,} tiles - zoom in for a smaller area.\n"
+            f"{cached_count:,} tiles already cached.")
+        note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        download = QPushButton("Download")
+        download.setDefault(True)
+        download.clicked.connect(self.accept)
+        for button in (cancel, download):
+            button.setStyleSheet(
+                f"QPushButton {{ background-color: {HIT_RED}; color: white;"
+                f" border: none; border-radius: 4px; padding: 6px 18px;"
+                f" font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}")
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+
+    def selected_zooms(self):
+        _label, zmin, zmax = AREA_DOWNLOAD_PRESETS[self.group.checkedId()]
+        return zmin, zmax
 
 
 
@@ -3773,10 +4537,10 @@ class GroundControlStation(QMainWindow):
         self.home_alt = None
         self._last_heading_sent = None      # last angle pushed into the maps
         self._last_heading_push = 0.0       # monotonic time of that push
-        self._auto_tile_started = False
-        self._auto_tile_attempts = 0
-        self._auto_tile_thread = None
-        self._auto_tile_refreshed = False
+        self._area_tile_thread = None
+        self._area_tile_dialog = None
+        self._last_dl_seq = 0
+        self._offline_hint_shown = None
         self._last_tile_status = 0.0
         self.param_rows = {}
         self.current_mode_name = None
@@ -3785,80 +4549,140 @@ class GroundControlStation(QMainWindow):
         self.last_battery = None
         self.last_gps_fix = None      # fix type text, for the pre-arm check
         self.last_ekf_ok = None       # None = not reported yet, not "fine"
-        self.last_known_params = {}
+        self.last_known_params = {}     # what the VEHICLE last confirmed
+        # Edits staged in the table but not yet written to the flight
+        # controller, {name: new_value}. Kept on the window rather than the
+        # tab so a pending edit survives the Parameter tool window being
+        # closed and reopened, and survives a theme rebuild.
+        self.pending_params = {}
         self.current_theme = "night"
 
         here = os.path.dirname(os.path.abspath(__file__))
         tiles_dir = os.path.join(here, "map_tiles")
-        self.tile_server = LocalTileServer(here, LOCAL_TILE_PORT)
+        os.makedirs(tiles_dir, exist_ok=True)
+        # One cache, shared by every tile-server thread. It is what turns a
+        # cache miss into a fetch-and-keep instead of a hole in the map.
+        self.tile_cache = TileCache(tiles_dir)
+        self.tile_server = LocalTileServer(here, LOCAL_TILE_PORT, self.tile_cache)
         self.tile_server.start()
-        self.tiles_available = os.path.isdir(tiles_dir) and len(os.listdir(tiles_dir)) > 0
+        self.tiles_available = len(os.listdir(tiles_dir)) > 0
         self.leaflet_available = os.path.isfile(os.path.join(here, "leaflet", "leaflet.js")) and \
             os.path.isfile(os.path.join(here, "leaflet", "leaflet.css"))
 
         self._build_central_widget()
 
-        # No map on disk: just go and get one. An operator opening the GCS
-        # in the field with a blank map wants tiles, not a dialog. Delayed so
-        # the window is up and the log exists before it starts.
-        if not self.tiles_available:
-            QTimer.singleShot(1200, self.start_auto_tile_download)
-
-    # ----- automatic offline map download ----------------------------------
+    # ----- offline map tiles ------------------------------------------------
     def tile_download_active(self):
-        """True while a tile download is running."""
-        return (self._auto_tile_thread is not None
-                and self._auto_tile_thread.isRunning())
+        """True while an area download is running."""
+        return (self._area_tile_thread is not None
+                and self._area_tile_thread.isRunning())
 
-    def start_auto_tile_download(self):
-        """Fetch the configured coverage area with no prompt.
-
-        Runs at most once per session: if it fails because there is no
-        internet - the likely case in the field - it stays failed instead of
-        retrying in a loop. The Maps button remains for a manual retry, or
-        for a keyed source that covers a different area."""
-        if (not AUTO_TILE_DOWNLOAD or self.tiles_available
-                or self._auto_tile_started or self.tile_download_active()):
+    def _poll_download_request(self):
+        """Detect a press of the map's SAVE control."""
+        if not self.map_ready:
             return
-        src = TILE_SOURCES.get(AUTO_TILE_SOURCE)
-        if src is None:
+        self.map_view.page().runJavaScript(
+            "getDownloadRequest();", self._handle_download_request)
+
+    def _handle_download_request(self, result_json):
+        if not result_json:
+            return
+        try:
+            data = json.loads(result_json)
+        except (TypeError, ValueError):
+            return
+        seq = data.get("seq", 0)
+        if seq <= 0 or seq == self._last_dl_seq:
+            return
+        self._last_dl_seq = seq
+        self.start_area_download(data.get("bounds"))
+
+    def start_area_download(self, map_bounds):
+        """Download the map area the operator has on screen.
+
+        Called from either map's SAVE control - the Plan window forwards to
+        here rather than running a second download of its own, so there is
+        only ever one tile download in flight."""
+        if not map_bounds:
+            return
+        if self.tile_download_active():
+            self.statusBar().showMessage(
+                "A map download is already running - wait for it to finish")
+            return
+        source = TILE_SOURCES.get(ACTIVE_TILE_SOURCE)
+        if source is None:
             self.log_message(
-                f"Automatic map download skipped: unknown source "
-                f"'{AUTO_TILE_SOURCE}'", "error")
+                f"Cannot download map: unknown tile source "
+                f"'{ACTIVE_TILE_SOURCE}'", "error")
             return
-        if src["needs_key"] and not AUTO_TILE_API_KEY:
+        if source["needs_key"] and not TILE_API_KEY:
             self.log_message(
-                f"Automatic map download skipped: '{AUTO_TILE_SOURCE}' needs an "
-                "API key - set AUTO_TILE_API_KEY at the top of this file",
-                "warning")
+                f"Cannot download map: '{ACTIVE_TILE_SOURCE}' needs an API key"
+                " - set TILE_API_KEY at the top of this file", "warning")
             return
-        self._auto_tile_started = True
-        self._auto_tile_attempts += 1
 
-        bounds = (COVERAGE_MIN_LAT, COVERAGE_MAX_LAT,
-                  COVERAGE_MIN_LON, COVERAGE_MAX_LON)
-        jobs = [("street", src["street"].replace("{key}", AUTO_TILE_API_KEY), "png"),
-                ("satellite", src["satellite"].replace("{key}", AUTO_TILE_API_KEY), "jpg")]
-        total = count_tiles(bounds, TILE_MIN_ZOOM, TILE_MAX_ZOOM) * len(jobs)
-        # the coarse zooms finish first and already give a usable map, so
-        # reload once they are in rather than waiting for the whole run
-        self._auto_tile_early = count_tiles(bounds, TILE_MIN_ZOOM,
-                                            min(TILE_MIN_ZOOM + 1, TILE_MAX_ZOOM))
+        try:
+            bounds = (float(map_bounds["south"]), float(map_bounds["north"]),
+                      float(map_bounds["west"]), float(map_bounds["east"]))
+        except (KeyError, TypeError, ValueError):
+            return
+
+        dialog = AreaDownloadDialog(self, bounds, self.tile_cache.count_tiles())
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        zmin, zmax = dialog.selected_zooms()
+
+        total = count_tiles(bounds, zmin, zmax) * len(TILE_LAYERS)
+        if total > AREA_DOWNLOAD_MAX_TILES:
+            QMessageBox.warning(
+                self, "Area too large",
+                f"That area needs {total:,} tiles, over the "
+                f"{AREA_DOWNLOAD_MAX_TILES:,} limit.\n\n"
+                "Zoom in, or pick a lower detail level.")
+            return
+
+        jobs = [(layer, source[layer].replace("{key}", TILE_API_KEY), ext)
+                for layer, ext in TILE_LAYERS]
         out_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "map_tiles")
         os.makedirs(out_dir, exist_ok=True)
 
-        self._auto_tile_thread = TileDownloadThread(
-            jobs, out_dir, bounds, TILE_MIN_ZOOM, TILE_MAX_ZOOM)
-        self._auto_tile_thread.progress.connect(self._on_auto_tile_progress)
-        self._auto_tile_thread.finished_ok.connect(self._on_auto_tile_finished)
-        self._auto_tile_thread.failed.connect(self._on_auto_tile_failed)
-        self._auto_tile_thread.start()
-        self.log_message(
-            f"No offline map found - downloading about {total:,} tiles "
-            f"(z{TILE_MIN_ZOOM}-{TILE_MAX_ZOOM}) in the background", "notice")
+        progress = QProgressDialog(
+            "Downloading map tiles...", "Cancel", 0, total, self)
+        progress.setWindowTitle("Downloading map area")
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(self._cancel_area_download)
+        self._area_tile_dialog = progress
 
-    def _on_auto_tile_progress(self, done, total, message):
+        self._area_tile_thread = TileDownloadThread(
+            jobs, out_dir, bounds, zmin, zmax,
+            validator=self.tile_cache.validator)
+        self._rejects_before = self.tile_cache.validator.rejections
+        self._area_tile_thread.progress.connect(self._on_area_tile_progress)
+        self._area_tile_thread.finished_ok.connect(self._on_area_tile_finished)
+        self._area_tile_thread.failed.connect(self._on_area_tile_failed)
+        self._area_tile_thread.start()
+        self.log_message(
+            f"Downloading {total:,} map tiles (z{zmin}-{zmax}) for the "
+            "visible area", "notice")
+
+    def _cancel_area_download(self):
+        if self._area_tile_thread is not None:
+            self._area_tile_thread.cancel()
+
+    def _close_area_progress(self):
+        if self._area_tile_dialog is not None:
+            self._area_tile_dialog.close()
+            self._area_tile_dialog = None
+
+    def _on_area_tile_progress(self, done, total, message):
+        if self._area_tile_dialog is not None:
+            self._area_tile_dialog.setMaximum(total)
+            self._area_tile_dialog.setValue(done)
+            self._area_tile_dialog.setLabelText(
+                f"{done:,} / {total:,} tiles\n{message}")
         # the status bar is shared with connection messages, so do not
         # repaint it faster than an operator can read
         now = time.monotonic()
@@ -3867,32 +4691,44 @@ class GroundControlStation(QMainWindow):
             pct = (100.0 * done / total) if total else 0.0
             self.statusBar().showMessage(
                 f"Downloading offline map: {done:,}/{total:,} tiles ({pct:.0f}%)")
-        if not self._auto_tile_refreshed and done >= self._auto_tile_early:
-            self._auto_tile_refreshed = True
-            self.refresh_offline_maps()
 
-    def _on_auto_tile_finished(self, downloaded, skipped, failed):
-        msg = (f"Offline map ready: {downloaded:,} tiles downloaded, "
+    def _on_area_tile_finished(self, downloaded, skipped, failed):
+        self._close_area_progress()
+        msg = (f"Map area saved: {downloaded:,} tiles downloaded, "
                f"{skipped:,} already present, {failed:,} failed")
         self.statusBar().showMessage(msg)
         self.log_message(msg, "warning" if failed else "success")
+        self._report_tile_rejections()
         if downloaded:
             self.refresh_offline_maps()
 
-    def _on_auto_tile_failed(self, message):
-        self.statusBar().showMessage(f"Offline map download stopped: {message}")
-        self.log_message(f"Automatic map download failed: {message}", "error")
-        # Most likely there was no connectivity yet. Allow a bounded number of
-        # retries so an operator who gets a link a few minutes later still ends
-        # up with a map, without hammering the tile server forever.
-        if self._auto_tile_attempts <= AUTO_TILE_RETRIES:
-            self._auto_tile_started = False
+    def _report_tile_rejections(self):
+        """Say so plainly when the server was refusing rather than mapping.
+        Without this the run just looks like 'lots of tiles failed'."""
+        validator = self.tile_cache.validator
+        rejected = validator.rejections - getattr(self, "_rejects_before", 0)
+        if rejected > 0 and validator.last_reason:
             self.log_message(
-                f"Retrying the map download in {AUTO_TILE_RETRY_SECONDS}s "
-                f"(attempt {self._auto_tile_attempts + 1} of "
-                f"{AUTO_TILE_RETRIES + 1})", "notice")
-            QTimer.singleShot(AUTO_TILE_RETRY_SECONDS * 1000,
-                              self.start_auto_tile_download)
+                f"{rejected:,} tiles were refused by the server and NOT saved: "
+                f"{validator.last_reason}", "error")
+
+    def _on_area_tile_failed(self, message):
+        self._close_area_progress()
+        self.statusBar().showMessage(f"Map download stopped: {message}")
+        self.log_message(f"Map area download failed: {message}", "error")
+        self._report_tile_rejections()
+
+    def _sync_offline_hint(self):
+        """Show the map's hint while it is being handed grey placeholder
+        tiles - the area is neither cached nor reachable right now."""
+        if not self.map_ready:
+            return
+        show = self.tile_cache.serving_placeholders()
+        if show == self._offline_hint_shown:
+            return                        # only cross the JS bridge on change
+        self._offline_hint_shown = show
+        self.map_view.page().runJavaScript(
+            f"setOfflineHint({'true' if show else 'false'});")
 
     def refresh_offline_maps(self):
         """Re-check the tile folder and reload both maps so newly downloaded
@@ -3901,10 +4737,20 @@ class GroundControlStation(QMainWindow):
         tiles_dir = os.path.join(here, "map_tiles")
         self.tiles_available = (os.path.isdir(tiles_dir)
                                 and len(os.listdir(tiles_dir)) > 0)
+        self._offline_hint_shown = None      # re-push after the reload
+        # The reload restarts the map's own counters at zero, so Python's
+        # "last seen" marks have to go back to zero too or the next press of
+        # a map control looks like an old one and is dropped.
+        self._last_dl_seq = 0
+        self._last_goto_seq = 0
         self.map_ready = False
         self.map_view.setHtml(build_map_html())
         if self.mission_planner_window is not None:
             self.mission_planner_window.map_ready = False
+            self.mission_planner_window._last_dl_seq = 0
+            self.mission_planner_window._last_click_seq = 0
+            self.mission_planner_window._last_drag_seq = 0
+            self.mission_planner_window._last_del_seq = 0
             self.mission_planner_window.map_view.setHtml(build_plan_map_html())
             # _on_map_loaded calls sync_live_state, which redraws the drone
             # and home markers the reload just wiped
@@ -3940,7 +4786,8 @@ class GroundControlStation(QMainWindow):
         if self.tiles_available:
             status_parts.append("Offline map tiles loaded")
         else:
-            status_parts.append("No offline map tiles - downloading automatically")
+            status_parts.append("No offline map tiles yet - they cache as you "
+                                "pan, or use SAVE on the map")
         if not self.leaflet_available:
             status_parts.append("No offline map library - run download_leaflet.py once")
         self.statusBar().showMessage("  |  ".join(status_parts))
@@ -4501,6 +5348,8 @@ class GroundControlStation(QMainWindow):
             return
         self.map_view.page().runJavaScript(
             "activeLayer;", self._store_map_layer)
+        # same 1 Hz beat, and it is a plain in-process attribute read
+        self._sync_offline_hint()
 
     def _store_map_layer(self, name):
         if name in ("street", "satellite"):
@@ -4609,6 +5458,8 @@ class GroundControlStation(QMainWindow):
         # _log_records) is deliberately kept, so both windows repopulate in
         # full the next time they are opened.
         for attr in ("param_table", "param_count_label", "param_filter_edit",
+                     "param_write_btn", "param_revert_btn",
+                     "param_pending_label",
                      "log_view", "log_filter_combo", "log_autoscroll_chk"):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -4714,6 +5565,11 @@ class GroundControlStation(QMainWindow):
                 self._goto_timer = QTimer(self)
                 self._goto_timer.timeout.connect(self._poll_goto_request)
                 self._goto_timer.start(300)
+            # and for presses of the map's SAVE (download this area) control
+            if getattr(self, "_download_timer", None) is None:
+                self._download_timer = QTimer(self)
+                self._download_timer.timeout.connect(self._poll_download_request)
+                self._download_timer.start(400)
             self.set_map_layer(self.current_layer)
             # draw any mission waypoints that arrived before the map loaded
             pending = getattr(self, "_pending_mission_wps", None)
@@ -5359,13 +6215,34 @@ class GroundControlStation(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
+        # Two rows of controls: reading the vehicle and moving files on the
+        # top row, changing the vehicle on its own row below. Write is the
+        # only button here that alters the aircraft, so it does not sit in a
+        # row of harmless ones.
         top = QHBoxLayout()
         top.addWidget(self._make_button("Refresh Parameters", self.refresh_parameters))
+        top.addWidget(self._make_button("Load from File", self.load_parameters_from_file))
+        top.addWidget(self._make_button("Save to File", self.save_parameters_to_file))
         self.param_count_label = QLabel("0 parameters loaded")
         self.param_count_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 10px;")
         top.addWidget(self.param_count_label)
         top.addStretch()
         layout.addLayout(top)
+
+        write_row = QHBoxLayout()
+        self.param_write_btn = self._make_button(
+            "Write Changes to Vehicle", self.write_pending_parameters)
+        write_row.addWidget(self.param_write_btn)
+        self.param_revert_btn = self._make_button(
+            "Revert Changes", self.revert_pending_parameters)
+        write_row.addWidget(self.param_revert_btn)
+        self.param_pending_label = QLabel("")
+        self.param_pending_label.setStyleSheet(
+            f"color: {HIT_GOLD}; font-size: 11px; font-weight: bold;"
+            " margin-left: 10px;")
+        write_row.addWidget(self.param_pending_label)
+        write_row.addStretch()
+        layout.addLayout(write_row)
 
         # A copter reports 800+ parameters. Without a filter the operator is
         # scrolling blind looking for one name.
@@ -5375,27 +6252,57 @@ class GroundControlStation(QMainWindow):
         self.param_filter_edit.textChanged.connect(self._apply_param_filter)
         layout.addWidget(self.param_filter_edit)
 
-        hint = QLabel("Double-click a value to edit it, then press Enter to send the new value to the vehicle.")
+        hint = QLabel(
+            "Double-click a value to edit it. Edits are staged (shown in gold) "
+            "and only reach the aircraft when you press Write Changes to Vehicle. "
+            "'On Vehicle' is the value the flight controller confirmed it holds.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        self.param_table = QTableWidget(0, 2)
-        self.param_table.setHorizontalHeaderLabels(["Parameter", "Value"])
+        # Third column exists so a staged edit can never be mistaken for a
+        # value the aircraft holds: "Value" is what will be written, "On
+        # Vehicle" is what the FC last confirmed. They differ exactly while
+        # an edit is pending.
+        self.param_table = QTableWidget(0, 3)
+        self.param_table.setHorizontalHeaderLabels(
+            ["Parameter", "Value", "On Vehicle"])
         self.param_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.param_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.param_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.param_table.setStyleSheet(self._table_style())
         self.param_table.itemChanged.connect(self._on_param_table_edited)
         layout.addWidget(self.param_table, stretch=1)
         # show any parameters already received before this window was opened
         self.param_rows = {}
         for name, value in self.last_known_params.items():
-            self.on_param_received(name, value)
+            self._show_param_row(name, value)
+        # ...then re-apply any edits staged before it was closed, so the gold
+        # rows and the Write button come back exactly as they were left.
+        for name in list(self.pending_params):
+            self._paint_param_row(name)
+        self._update_pending_label()
         return tab
 
     def refresh_parameters(self):
         if self.mav_thread is None:
             self.statusBar().showMessage("Not connected")
             return
+        # A refresh replaces the table with the vehicle's own values, so any
+        # staged edit is about to vanish. Losing typed-but-unwritten changes
+        # without warning is exactly the surprise this dialog exists to stop.
+        if self.pending_params:
+            reply = QMessageBox.question(
+                self, "Discard Staged Changes?",
+                f"{len(self.pending_params)} staged change(s) have not been "
+                "written to the vehicle.\n\nRefreshing reloads the vehicle's "
+                "values and discards them. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            self.pending_params.clear()
+            self._update_pending_label()
         self.param_table.blockSignals(True)
         self.param_table.setRowCount(0)
         self.param_table.blockSignals(False)
@@ -5404,7 +6311,19 @@ class GroundControlStation(QMainWindow):
         self.statusBar().showMessage("Requesting parameters from vehicle...")
 
     def on_param_received(self, name, value):
+        """A value straight from the vehicle: either a refresh, or the
+        read-back confirming a write. It is therefore the truth about the
+        aircraft, and clears any pending edit for that name - the edit has
+        landed (or the FC clamped it, and the clamped value is what's real)."""
         self.last_known_params[name] = value
+        self.pending_params.pop(name, None)
+        self._show_param_row(name, value)
+
+    def _show_param_row(self, name, value):
+        """Draw one parameter into the table. Split out from
+        on_param_received because rebuilding the tab re-draws every cached
+        row, and that must NOT be mistaken for the vehicle reporting them -
+        going through on_param_received would clear every staged edit."""
         # the Parameter window may not be open yet; values are cached in
         # last_known_params and shown when it is first opened
         if not hasattr(self, "param_table"):
@@ -5419,11 +6338,60 @@ class GroundControlStation(QMainWindow):
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             self.param_table.setItem(row, 0, name_item)
             self.param_rows[name] = row
-        self.param_table.setItem(row, 1, QTableWidgetItem(str(value)))
+        self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(value)))
+        on_veh = QTableWidgetItem(self._fmt_param(value))
+        on_veh.setFlags(Qt.ItemFlag.ItemIsEnabled)   # never hand-editable
+        self.param_table.setItem(row, 2, on_veh)
         self.param_table.blockSignals(False)
+        self._paint_param_row(name)
         self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
+        self._update_pending_label()
         # a row arriving while a filter is active must respect that filter
         self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+
+    @staticmethod
+    def _fmt_param(value):
+        """Trim MAVLink's float noise without hiding real precision: 1.0 reads
+        as '1', but a genuine 0.0523 keeps its digits."""
+        try:
+            text = f"{float(value):.6f}".rstrip("0").rstrip(".")
+            return text if text not in ("", "-") else "0"
+        except (TypeError, ValueError):
+            return str(value)
+
+    def _paint_param_row(self, name):
+        """Gold + bold marks a row whose Value differs from the vehicle's.
+        The colour is the only thing separating 'I typed this' from 'the
+        aircraft is flying this', so it is driven purely off pending_params."""
+        if not hasattr(self, "param_table"):
+            return
+        row = self.param_rows.get(name)
+        if row is None:
+            return
+        pending = name in self.pending_params
+        self.param_table.blockSignals(True)
+        if pending:
+            self.param_table.setItem(
+                row, 1, QTableWidgetItem(self._fmt_param(self.pending_params[name])))
+        for col in (0, 1, 2):
+            item = self.param_table.item(row, col)
+            if item is None:
+                continue
+            font = item.font()
+            font.setBold(pending)
+            item.setFont(font)
+            item.setForeground(QColor(HIT_GOLD) if pending else QColor(TEXT))
+        self.param_table.blockSignals(False)
+
+    def _update_pending_label(self):
+        if not hasattr(self, "param_pending_label"):
+            return
+        n = len(self.pending_params)
+        self.param_pending_label.setText(
+            "" if n == 0 else
+            f"{n} unsaved change{'s' if n != 1 else ''} - not on the vehicle yet")
+        self.param_write_btn.setEnabled(n > 0)
+        self.param_revert_btn.setEnabled(n > 0)
 
     def _apply_param_filter(self, text, only_row=None):
         if not hasattr(self, "param_table"):
@@ -5439,6 +6407,10 @@ class GroundControlStation(QMainWindow):
                 row, bool(needle) and needle not in item.text().upper())
 
     def _on_param_table_edited(self, item):
+        """Stage the edit; do NOT send it. Writing to the aircraft is an
+        explicit act (Write Changes to Vehicle), so a mistyped digit or a
+        stray keystroke in a table of 800 rows cannot silently re-tune the
+        flight controller."""
         if item.column() != 1:
             return
         row = item.row()
@@ -5449,13 +6421,233 @@ class GroundControlStation(QMainWindow):
         try:
             value = float(item.text())
         except ValueError:
-            self.statusBar().showMessage(f"Invalid value for {name} - must be a number")
+            self.statusBar().showMessage(
+                f"Invalid value for {name} - must be a number")
+            # Put the last good value back, or the table would keep showing
+            # text that will never be written anywhere.
+            self.param_table.blockSignals(True)
+            self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(
+                self.pending_params.get(name, self.last_known_params.get(name, 0)))))
+            self.param_table.blockSignals(False)
             return
-        if self.mav_thread is not None:
-            self.mav_thread.queue_param_set(name, value)
-            self.statusBar().showMessage(f"Setting {name} = {value} ...")
+        on_vehicle = self.last_known_params.get(name)
+        if on_vehicle is not None and abs(value - float(on_vehicle)) < 1e-9:
+            # Typed back to the vehicle's own value: nothing to write.
+            self.pending_params.pop(name, None)
         else:
-            self.statusBar().showMessage("Not connected - cannot set parameter")
+            self.pending_params[name] = value
+            self.statusBar().showMessage(
+                f"{name} staged as {self._fmt_param(value)} "
+                "- press Write Changes to Vehicle to apply")
+        self._paint_param_row(name)
+        self._update_pending_label()
+
+    def write_pending_parameters(self):
+        """Send every staged edit to the flight controller. Each one is
+        verified against the FC's read-back in the worker, so the table only
+        goes back to plain text for values the aircraft actually took."""
+        if not self.pending_params:
+            self.statusBar().showMessage("No staged changes to write")
+            return
+        if self.mav_thread is None:
+            self.statusBar().showMessage("Not connected - cannot write parameters")
+            return
+        if not hasattr(self.mav_thread, "queue_param_set_many"):
+            self.statusBar().showMessage(
+                "This backend build cannot batch-write parameters")
+            return
+        n = len(self.pending_params)
+        preview = "\n".join(
+            f"  {name} : {self._fmt_param(self.last_known_params.get(name, '?'))}"
+            f"  ->  {self._fmt_param(value)}"
+            for name, value in list(self.pending_params.items())[:12])
+        if n > 12:
+            preview += f"\n  ... and {n - 12} more"
+        reply = QMessageBox.question(
+            self, "Confirm Parameter Write",
+            f"Write {n} parameter(s) to the vehicle?\n\n{preview}\n\n"
+            "Parameters change how the aircraft flies and take effect "
+            "immediately. Some require a reboot to apply.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.mav_thread.queue_param_set_many(self.pending_params)
+        self.statusBar().showMessage(f"Writing {n} parameter(s) to vehicle...")
+        self.log_message(f"Writing {n} parameter(s) to vehicle", "info")
+
+    def on_param_write_progress(self, done, total, name):
+        self.statusBar().showMessage(f"Writing parameters: {done}/{total} ({name})")
+
+    def on_param_write_done(self, written, failures):
+        """Report per-parameter, because a partial write is the dangerous
+        case: some of the aircraft's config changed and some did not."""
+        if failures:
+            detail = "\n".join(
+                f"  {name} -> {self._fmt_param(value)}: {reason}"
+                for name, value, reason in failures[:12])
+            if len(failures) > 12:
+                detail += f"\n  ... and {len(failures) - 12} more"
+            self.log_message(
+                f"Parameter write: {written} written, {len(failures)} FAILED",
+                "error")
+            QMessageBox.warning(
+                self, "Some Parameters Were Not Written",
+                f"{written} parameter(s) written and confirmed by the vehicle.\n"
+                f"{len(failures)} FAILED and still hold their old value:\n\n"
+                f"{detail}\n\nThe failed rows stay marked as unsaved.")
+        else:
+            self.log_message(
+                f"Parameter write: {written} confirmed by vehicle", "success")
+            self.statusBar().showMessage(
+                f"{written} parameter(s) written and confirmed")
+        self._update_pending_label()
+
+    def revert_pending_parameters(self):
+        """Throw away staged edits and show the vehicle's values again."""
+        if not self.pending_params:
+            return
+        names = list(self.pending_params)
+        self.pending_params.clear()
+        for name in names:
+            row = self.param_rows.get(name)
+            if row is not None and hasattr(self, "param_table"):
+                self.param_table.blockSignals(True)
+                self.param_table.setItem(row, 1, QTableWidgetItem(
+                    self._fmt_param(self.last_known_params.get(name, 0))))
+                self.param_table.blockSignals(False)
+            self._paint_param_row(name)
+        self._update_pending_label()
+        self.statusBar().showMessage(
+            f"Discarded {len(names)} staged change(s) - vehicle untouched")
+
+    # ----- Parameter files (.param, Mission Planner compatible) -------------
+    def save_parameters_to_file(self):
+        """Write the vehicle's parameters to a .param file.
+
+        Deliberately saves what the FC confirmed, NOT the staged edits: this
+        file is a backup of the aircraft's configuration, and the whole point
+        of taking one is to be able to get back to how the vehicle actually
+        is. Staged edits are called out so that is never a silent surprise."""
+        if not self.last_known_params:
+            self.statusBar().showMessage(
+                "No parameters loaded - press Refresh Parameters first")
+            return
+        default = os.path.join(
+            os.path.expanduser("~"),
+            f"gcs_params_{time.strftime('%Y%m%d_%H%M%S')}.param")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Parameters", default,
+            "Parameter files (*.param);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# HIT Integrated GCS parameter dump\n")
+                f.write(f"# Saved {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"# {len(self.last_known_params)} parameters "
+                        "as confirmed by the vehicle\n")
+                for name in sorted(self.last_known_params):
+                    f.write(f"{name},{float(self.last_known_params[name]):.6f}\n")
+        except OSError as e:
+            QMessageBox.critical(self, "Save Failed",
+                                 f"Could not write {path}:\n{e}")
+            return
+        msg = f"Saved {len(self.last_known_params)} parameters to {path}"
+        if self.pending_params:
+            msg += (f" (the {len(self.pending_params)} staged change(s) were "
+                    "NOT included - the file holds the vehicle's values)")
+        self.statusBar().showMessage(msg)
+        self.log_message(
+            f"Saved {len(self.last_known_params)} parameters to file", "success")
+
+    def load_parameters_from_file(self):
+        """Read a .param file and STAGE it. Nothing is sent to the aircraft
+        here - the operator reviews the gold rows and presses Write."""
+        if not self.last_known_params:
+            self.statusBar().showMessage(
+                "Refresh Parameters first, so loaded values can be checked "
+                "against the vehicle")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Parameters", os.path.expanduser("~"),
+            "Parameter files (*.param *.parm *.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError as e:
+            QMessageBox.critical(self, "Load Failed",
+                                 f"Could not read {path}:\n{e}")
+            return
+
+        parsed, bad_lines = self._parse_param_file(lines)
+        if not parsed:
+            QMessageBox.warning(
+                self, "Nothing Loaded",
+                f"No parameters could be read from {os.path.basename(path)}.\n\n"
+                "Expected lines like 'RTL_ALT,3000' or 'RTL_ALT 3000'.")
+            return
+
+        staged, unchanged, unknown = 0, 0, []
+        for name, value in parsed.items():
+            if name not in self.last_known_params:
+                # Writing a name the FC does not have cannot succeed, and
+                # each attempt costs a 5 s read timeout. Report, don't try.
+                unknown.append(name)
+                continue
+            if abs(value - float(self.last_known_params[name])) < 1e-9:
+                unchanged += 1
+                continue
+            self.pending_params[name] = value
+            self._paint_param_row(name)
+            staged += 1
+        self._update_pending_label()
+
+        summary = (f"Loaded {os.path.basename(path)}: {staged} change(s) staged, "
+                   f"{unchanged} already matching")
+        if unknown:
+            summary += f", {len(unknown)} not on this vehicle"
+        if bad_lines:
+            summary += f", {bad_lines} unreadable line(s)"
+        self.statusBar().showMessage(summary)
+        self.log_message(summary, "warning" if (unknown or bad_lines) else "info")
+        if staged:
+            QMessageBox.information(
+                self, "Parameters Loaded",
+                f"{summary}.\n\nNothing has been sent to the vehicle yet. "
+                "Review the highlighted rows, then press "
+                "'Write Changes to Vehicle'.")
+        else:
+            QMessageBox.information(
+                self, "Parameters Loaded",
+                f"{summary}.\n\nNo staged changes - the file matches the "
+                "vehicle (for the parameters it has).")
+
+    @staticmethod
+    def _parse_param_file(lines):
+        """Accept both common layouts: Mission Planner's 'NAME,VALUE' (or
+        whitespace-separated), and QGroundControl's 5-column
+        'sysid compid NAME VALUE type'. Returns ({name: value}, bad_count)."""
+        parsed, bad = {}, 0
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith(("#", "//")):
+                continue
+            fields = [p for p in line.replace(",", " ").split() if p]
+            if len(fields) >= 5 and fields[0].isdigit() and fields[1].isdigit():
+                name, value_text = fields[2], fields[3]     # QGC layout
+            elif len(fields) >= 2:
+                name, value_text = fields[0], fields[1]     # MP layout
+            else:
+                bad += 1
+                continue
+            try:
+                parsed[name.upper()] = float(value_text)
+            except ValueError:
+                bad += 1
+        return parsed, bad
 
     # ----- Connection lifecycle ----------------------------------------------
     def _build_connection_string(self):
@@ -5491,7 +6683,17 @@ class GroundControlStation(QMainWindow):
             self.mav_thread.status.connect(self.on_status)
             self.mav_thread.mission_status.connect(self.on_mission_status)
             self.mav_thread.mission_downloaded.connect(self.on_mission_downloaded)
+            # Optional backend capability, like home_position below: older
+            # mavlink_thread builds have no mission-clear support.
+            if hasattr(self.mav_thread, "mission_cleared"):
+                self.mav_thread.mission_cleared.connect(self.on_mission_cleared)
             self.mav_thread.param_received.connect(self.on_param_received)
+            # Optional backend capability, as above: batch parameter write.
+            if hasattr(self.mav_thread, "param_write_progress"):
+                self.mav_thread.param_write_progress.connect(
+                    self.on_param_write_progress)
+                self.mav_thread.param_write_done.connect(
+                    self.on_param_write_done)
             # Optional backend capability: connect it only if this build's
             # mavlink_thread actually emits HOME_POSITION.
             if hasattr(self.mav_thread, "home_position"):
@@ -5570,6 +6772,21 @@ class GroundControlStation(QMainWindow):
     def on_mission_downloaded(self, waypoints):
         if self.mission_planner_window is not None:
             self.mission_planner_window.on_mission_downloaded(waypoints)
+
+    def on_mission_cleared(self, accepted):
+        """The vehicle's mission is gone, so the Data map must not keep
+        showing it. Cleared here rather than only in the Plan window, because
+        the Data map has to end up empty even if the Plan window was closed
+        (or was never opened) since the mission was drawn."""
+        if accepted:
+            self.show_mission_waypoints([])
+            self.log_message("Mission cleared on vehicle", "warning")
+        else:
+            self.log_message(
+                "Vehicle mission NOT cleared - it still holds the old mission",
+                "error")
+        if self.mission_planner_window is not None:
+            self.mission_planner_window.on_mission_cleared(accepted)
 
     def _get_arm_safety_warnings(self):
         # Telemetry values can be the placeholder "--" (a string) when there
@@ -5844,9 +7061,9 @@ class GroundControlStation(QMainWindow):
             self.mission_planner_window.close()
         # a tile download can easily still be running - stop it or the app
         # hangs on exit waiting for the worker
-        if self._auto_tile_thread is not None and self._auto_tile_thread.isRunning():
-            self._auto_tile_thread.cancel()
-            self._auto_tile_thread.wait(3000)
+        if self._area_tile_thread is not None and self._area_tile_thread.isRunning():
+            self._area_tile_thread.cancel()
+            self._area_tile_thread.wait(5000)
         if self.mav_thread is not None:
             self.mav_thread.stop()
         # a probe may still be scanning sources - stop it first, or the
