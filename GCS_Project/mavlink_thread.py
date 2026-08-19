@@ -365,8 +365,19 @@ class MavlinkThread(QThread):
     def _do_mission_download(self):
         try:
             items = self.bridge.mission_download()
-            # GUI wants a simple [{lat,lon,alt}, ...]; drop the home item (seq 0)
-            wps = [{"lat": it["lat"], "lon": it["lon"], "alt": it["alt"]}
+            # Drop the home item (seq 0), keep everything else INCLUDING the
+            # command, frame and params. Flattening these to {lat,lon,alt}
+            # made every item read back as a plain WAYPOINT, so a Read
+            # followed by a Write quietly replaced the vehicle's TAKEOFF and
+            # RTL with waypoints - a different mission than the one that was
+            # reviewed, with no sign on screen that anything had changed.
+            wps = [{"lat": it["lat"], "lon": it["lon"], "alt": it["alt"],
+                    "command": int(it.get("command", 16)),
+                    "frame": int(it.get("frame", 3)),
+                    "param1": float(it.get("param1", 0) or 0),
+                    "param2": float(it.get("param2", 0) or 0),
+                    "param3": float(it.get("param3", 0) or 0),
+                    "param4": float(it.get("param4", 0) or 0)}
                    for it in items if it.get("seq", 0) != 0]
             if not wps:
                 self.mission_status.emit("Vehicle has no mission stored")

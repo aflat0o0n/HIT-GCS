@@ -224,7 +224,7 @@ A `QThread` that owns a `Bridge`, polls `snapshot()` at **10 Hz**, and emits onl
 | `position(float, float)` | lat, lon — emitted when lat/lon change |
 | `status(str)` | human-readable link/command status |
 | `mission_status(str)` | mission protocol progress and results |
-| `mission_downloaded(list)` | `[{"lat","lon","alt"}, ...]`, home (seq 0) stripped |
+| `mission_downloaded(list)` | `[{"lat","lon","alt","command","frame","param1".."param4"}, ...]`, home (seq 0) stripped. The command/frame/params are carried through deliberately: flattening them made every item read back as a plain WAYPOINT, so Read-then-Write silently replaced the vehicle's TAKEOFF and RTL with waypoints |
 | `mission_cleared(bool)` | True **only** when the vehicle acknowledged the erase |
 | `param_received(str, float)` | one parameter, streamed during a refresh |
 | `home_position(float, float, float)` | lat, lon, alt **AMSL** |
@@ -331,7 +331,7 @@ at runtime.
 | `clearPath()` | data | wipe the flight trail (on connect) |
 | `addMissionWaypoint(index, lat, lon)` | data | draw a committed mission waypoint |
 | `clearMissionWaypoints()` | data | erase the mission overlay |
-| `addWaypointMarker(index, lat, lon)` | plan | draggable, numbered, right-click-deletable |
+| `addWaypointMarker(index, lat, lon)` | plan | draggable, right-click-deletable; `index` is the 1-based TABLE ROW and is stored as `m.wpIndex` (rows whose command has no position are never drawn) |
 | `clearWaypointMarkers()` | plan | erase all plan markers |
 | `recenter(lat, lon)` | plan | centre the planning map |
 | `setHomeMarker(lat, lon)` / `clearHomeMarker()` | plan | home marker |
@@ -510,19 +510,67 @@ Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .t
 
 ### 6.9 Mission planning (`MissionPlannerWindow`)
 
-Left: the Plan map. Right (320 px fixed): waypoint table (`#`, Latitude, Longitude,
-Altitude — only altitude is editable), a compact HOME frame (Lat/Lon/Alt + Pick /
-Drone Pos / Set on Vehicle), then the button rows:
+Left: the Plan map. Right (480 px fixed): waypoint table (`#`, **Command**, **Delay**,
+Latitude, Longitude, Alt — Command, Delay and Alt are editable; lat/lon are set on the
+map), a compact HOME frame (Lat/Lon/Alt + Pick / Drone Pos / Set on Vehicle), then the
+button rows:
 
 | Row | Buttons |
 | --- | --- |
 | clear | **Clear All** (plan only) · **Clear on Vehicle** (MISSION_CLEAR_ALL) |
 | vehicle | **Read** · **Write** |
 | file | path + browse |
-| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt}, ...]`) |
+| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt,command,frame,param1..4}, ...]`) |
 
-Waypoint dict shape everywhere: `{"lat": float, "lon": float, "alt": float}` (alt defaults
-to 20.0 m, relative).
+Waypoint dict shape everywhere: `{"lat", "lon", "alt", "command", "frame", "param1".."param4"}`
+(alt defaults to 20.0 m relative; a click on the map adds `command` = `MAV_CMD_NAV_WAYPOINT`,
+`frame` = 3, params 0).
+
+#### The Command column
+
+The dropdown is built from `PLAN_COMMANDS`, an ordered `[(label, cmd_id)]` list assembled
+at import by `_build_plan_commands()`. It is declared in `_PLAN_COMMAND_SPEC` **by MAV_CMD
+constant name** and resolved through `getattr(mavutil.mavlink, ...)` — no MAV_CMD number is
+written out in this file. A constant the installed pymavlink lacks is dropped from the list
+rather than guessed at. Order matches Mission Planner's own Command list.
+
+Two derived sets drive the rest of the behaviour:
+
+| Set | Meaning | Used by |
+| --- | --- | --- |
+| `PLAN_POSITIONAL_CMDS` | the item carries a real lat/lon | `waypoint_has_position()` → the table's Lat/Lon columns, `_keep()` |
+| `PLAN_PATH_CMDS` ⊂ positional | the aircraft **flies to** it | `waypoint_on_path()` → markers and the flight-path line, on both maps |
+| `PLAN_DELAY_CMDS` | the item's **param1 is a time in seconds** | the Delay column |
+
+The positional/path split is the difference between *has* a coordinate and *goes* there.
+`DO_SET_ROI`, `DO_SET_ROI_LOCATION`, `DO_SET_HOME` and `DO_LAND_START` all carry a real
+coordinate — shown in the table, where it is true — but the vehicle never flies to it, so
+they get no marker and no leg: threading the path line through an ROI would draw a route
+that is never flown. (Mission Planner does draw an ROI marker off the path; this build
+shows the coordinate in the table only.)
+
+`plan_command_label(cmd)` names a command, falling back to `CMD <n>` — never a silent
+`WAYPOINT`. A command read off a vehicle that is not in the list is appended to that row's
+dropdown by number so it stays visible and selectable.
+
+**Delay = param1, and only where param1 really is a delay.** Verified against the dialect's
+own parameter text: WAYPOINT / SPLINE_WAYPOINT ("Hold time"), LOITER_TIME ("Loiter time"),
+DELAY and CONDITION_DELAY ("Delay"). For every other command the cell shows `-`, is not
+editable, and the stored param1 is left untouched — param1 on a TAKEOFF is the pitch angle
+and on a DO_JUMP the target sequence number, so a "delay" typed into either would fly a
+mission nobody planned.
+
+**Rows off the flight path draw nothing.** RTL and the `DO_*` / `CONDITION_*` families get
+no marker and no leg, on *both* maps. Because rows are skipped, `addWaypointMarker(index, ...)` is passed the
+**table row number**, and the marker records it as `m.wpIndex`; drag and right-click-delete
+report that, not the marker's slot in the array, which stops matching at the first skipped
+row.
+
+**Editing re-entrancy.** `_refresh_wp_table()` rebuilds every row and recreates the combo
+boxes, so `_on_wp_command_changed` must NOT call it — that would destroy the widget still
+emitting the signal. It updates only its own row's cells (and the markers, if the row gained
+or lost a position). `self._table_updating` guards `_on_wp_table_edited` against the writes
+both paths make.
 
 **Key invariant — what the Data map shows.** The Data map mirrors the mission the
 *vehicle* holds, never the plan being edited. It is updated only by `_sync_to_data_map()`,
@@ -628,7 +676,7 @@ theme colour. Gold darkens in Day mode for contrast on white.
 ```
 Bridge.snapshot()            → flat state dict          §4
 MavlinkThread.telemetry      → changed-keys-only dict   §5
-waypoint                     → {"lat","lon","alt"}      §6.9
+waypoint                     → {"lat","lon","alt","command","frame","param1".."param4"}  §6.9
 camera source spec           → {"kind","value","label"[,"width","height"]}  §6.4
 map events (JS→Py)           → JSON with monotonic seq  §6.2
 command results (Bridge)     → {"accepted": bool, "result": str}

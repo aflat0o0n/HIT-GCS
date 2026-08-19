@@ -254,6 +254,150 @@ MIN_BATTERY_FOR_ARM = 20  # percent
 MAV_FRAME_GLOBAL_RELATIVE_ALT = 3
 MAV_CMD_NAV_WAYPOINT = 16
 HEARTBEAT_TIMEOUT_SECONDS = 5
+
+# ---------------------------------------------------------------------------
+# Mission commands offered by the Plan screen's Command dropdown
+# ---------------------------------------------------------------------------
+# Listed in the same order Mission Planner shows them, so an operator who
+# plans in MP finds them where they expect. The numbers are NEVER written out
+# here: each entry names its MAV_CMD constant and the value is read from the
+# pymavlink dialect the rest of the GCS talks. A hand-typed enum that drifts
+# from the dialect would upload a command the aircraft does something ELSE
+# with, which is the one failure mode this screen cannot have.
+#
+# A constant missing from an older pymavlink is dropped from the list rather
+# than guessed at - the dropdown then simply does not offer it.
+_PLAN_COMMAND_SPEC = [
+    ("WAYPOINT", "MAV_CMD_NAV_WAYPOINT"),
+    ("TAKEOFF", "MAV_CMD_NAV_TAKEOFF"),
+    ("RETURN_TO_LAUNCH", "MAV_CMD_NAV_RETURN_TO_LAUNCH"),
+    ("ATTITUDE_TIME", "MAV_CMD_NAV_ATTITUDE_TIME"),
+    ("DELAY", "MAV_CMD_NAV_DELAY"),
+    ("GUIDED_ENABLE", "MAV_CMD_NAV_GUIDED_ENABLE"),
+    ("LAND", "MAV_CMD_NAV_LAND"),
+    ("LOITER_TIME", "MAV_CMD_NAV_LOITER_TIME"),
+    ("LOITER_TURNS", "MAV_CMD_NAV_LOITER_TURNS"),
+    ("LOITER_UNLIM", "MAV_CMD_NAV_LOITER_UNLIM"),
+    ("LOITER_TO_ALT", "MAV_CMD_NAV_LOITER_TO_ALT"),
+    ("PAYLOAD_PLACE", "MAV_CMD_NAV_PAYLOAD_PLACE"),
+    ("SCRIPT_TIME", "MAV_CMD_NAV_SCRIPT_TIME"),
+    ("DO_SEND_SCRIPT_MESSAGE", "MAV_CMD_DO_SEND_SCRIPT_MESSAGE"),
+    ("SPLINE_WAYPOINT", "MAV_CMD_NAV_SPLINE_WAYPOINT"),
+    ("VTOL_TAKEOFF", "MAV_CMD_NAV_VTOL_TAKEOFF"),
+    ("VTOL_LAND", "MAV_CMD_NAV_VTOL_LAND"),
+    ("IMAGE_START_CAPTURE", "MAV_CMD_IMAGE_START_CAPTURE"),
+    ("IMAGE_STOP_CAPTURE", "MAV_CMD_IMAGE_STOP_CAPTURE"),
+    ("SET_CAMERA_ZOOM", "MAV_CMD_SET_CAMERA_ZOOM"),
+    ("SET_CAMERA_FOCUS", "MAV_CMD_SET_CAMERA_FOCUS"),
+    ("SET_CAMERA_SOURCE", "MAV_CMD_SET_CAMERA_SOURCE"),
+    ("VIDEO_START_CAPTURE", "MAV_CMD_VIDEO_START_CAPTURE"),
+    ("VIDEO_STOP_CAPTURE", "MAV_CMD_VIDEO_STOP_CAPTURE"),
+    ("DO_AUX_FUNCTION", "MAV_CMD_DO_AUX_FUNCTION"),
+    ("DO_CHANGE_SPEED", "MAV_CMD_DO_CHANGE_SPEED"),
+    ("DO_DIGICAM_CONFIGURE", "MAV_CMD_DO_DIGICAM_CONFIGURE"),
+    ("DO_DIGICAM_CONTROL", "MAV_CMD_DO_DIGICAM_CONTROL"),
+    ("DO_ENGINE_CONTROL", "MAV_CMD_DO_ENGINE_CONTROL"),
+    ("DO_GIMBAL_MANAGER_PITCHYAW", "MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW"),
+    ("DO_GRIPPER", "MAV_CMD_DO_GRIPPER"),
+    ("DO_GUIDED_LIMITS", "MAV_CMD_DO_GUIDED_LIMITS"),
+    ("DO_JUMP", "MAV_CMD_DO_JUMP"),
+    ("JUMP_TAG", "MAV_CMD_JUMP_TAG"),
+    ("DO_JUMP_TAG", "MAV_CMD_DO_JUMP_TAG"),
+    ("DO_LAND_START", "MAV_CMD_DO_LAND_START"),
+    ("DO_MOUNT_CONTROL", "MAV_CMD_DO_MOUNT_CONTROL"),
+    ("DO_PARACHUTE", "MAV_CMD_DO_PARACHUTE"),
+    ("DO_REPEAT_RELAY", "MAV_CMD_DO_REPEAT_RELAY"),
+    ("DO_REPEAT_SERVO", "MAV_CMD_DO_REPEAT_SERVO"),
+    ("DO_SET_CAM_TRIGG_DIST", "MAV_CMD_DO_SET_CAM_TRIGG_DIST"),
+    ("DO_SET_HOME", "MAV_CMD_DO_SET_HOME"),
+    ("DO_SET_RELAY", "MAV_CMD_DO_SET_RELAY"),
+    ("DO_SET_RESUME_REPEAT_DIST", "MAV_CMD_DO_SET_RESUME_REPEAT_DIST"),
+    ("DO_SET_ROI", "MAV_CMD_DO_SET_ROI"),
+    ("DO_SET_ROI_LOCATION", "MAV_CMD_DO_SET_ROI_LOCATION"),
+    ("DO_SET_ROI_NONE", "MAV_CMD_DO_SET_ROI_NONE"),
+    ("DO_SET_SERVO", "MAV_CMD_DO_SET_SERVO"),
+    ("DO_SPRAYER", "MAV_CMD_DO_SPRAYER"),
+    ("DO_WINCH", "MAV_CMD_DO_WINCH"),
+    ("CONDITION_DELAY", "MAV_CMD_CONDITION_DELAY"),
+    ("CONDITION_DISTANCE", "MAV_CMD_CONDITION_DISTANCE"),
+    ("CONDITION_YAW", "MAV_CMD_CONDITION_YAW"),
+]
+
+
+def _build_plan_commands():
+    """(ordered [(label, cmd_id)], {cmd_id: label}) for the Command dropdown."""
+    ordered, by_id = [], {}
+    for label, const in _PLAN_COMMAND_SPEC:
+        cmd = getattr(mavutil.mavlink, const, None)
+        if cmd is None:
+            continue
+        ordered.append((label, int(cmd)))
+        by_id.setdefault(int(cmd), label)
+    return ordered, by_id
+
+
+PLAN_COMMANDS, PLAN_COMMAND_LABELS = _build_plan_commands()
+
+# Commands that carry a real latitude/longitude, so the table shows their
+# coordinates. Everything else (RTL, most of the DO_* and CONDITION_*
+# families) is an instruction that happens wherever the aircraft already is;
+# those rows show "-" instead of whatever stale or zero coordinate the item
+# happens to hold.
+PLAN_POSITIONAL_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS
+    if label in {"WAYPOINT", "TAKEOFF", "LAND", "LOITER_TIME", "LOITER_TURNS",
+                 "LOITER_UNLIM", "LOITER_TO_ALT", "SPLINE_WAYPOINT",
+                 "PAYLOAD_PLACE", "VTOL_TAKEOFF", "VTOL_LAND",
+                 "DO_SET_HOME", "DO_LAND_START", "DO_SET_ROI",
+                 "DO_SET_ROI_LOCATION"}
+}
+
+# Of those, the ones the aircraft actually FLIES TO. Only these get a marker
+# and a leg on the flight path. The difference matters: a DO_SET_ROI carries a
+# coordinate, but it is where the camera points, not somewhere the vehicle
+# goes - threading the path line through it would draw a route that is never
+# flown, and the same goes for a DO_SET_HOME or a DO_LAND_START. Their
+# coordinates are still shown in the table, which is where they are true.
+PLAN_PATH_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS
+    if label in {"WAYPOINT", "TAKEOFF", "LAND", "LOITER_TIME", "LOITER_TURNS",
+                 "LOITER_UNLIM", "LOITER_TO_ALT", "SPLINE_WAYPOINT",
+                 "PAYLOAD_PLACE", "VTOL_TAKEOFF", "VTOL_LAND"}
+}
+
+# Commands whose param1 really is a time in seconds. The Plan table's "Delay"
+# column edits param1, so it is live only for these - param1 on a TAKEOFF is
+# the pitch angle and on a DO_JUMP the target sequence number, and typing a
+# hold time into either is how a mission ends up flying something nobody
+# planned. Their param1 is left exactly as loaded, just not shown as a delay.
+# Verified against the dialect's own parameter descriptions - param1 reads
+# "Hold time" / "Loiter time" / "Delay" for exactly these, and "Minimum pitch"
+# (TAKEOFF), "Number of turns" (LOITER_TURNS) or "Maximum distance to descend"
+# (PAYLOAD_PLACE) for the near misses.
+PLAN_DELAY_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS
+    if label in {"WAYPOINT", "SPLINE_WAYPOINT", "LOITER_TIME", "DELAY",
+                 "CONDITION_DELAY"}
+}
+
+
+def plan_command_label(cmd):
+    """Human name for a MAV_CMD, falling back to the raw number for a command
+    this build does not know - never a silent 'WAYPOINT'."""
+    return PLAN_COMMAND_LABELS.get(int(cmd), f"CMD {int(cmd)}")
+
+
+def waypoint_has_position(wp):
+    """The item carries a lat/lon worth showing in the table."""
+    return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_POSITIONAL_CMDS
+
+
+def waypoint_on_path(wp):
+    """The aircraft flies to this item, so it belongs on the map and on the
+    flight-path line."""
+    return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
+
+
 GPS_FIX_TYPES = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
 
 
@@ -891,7 +1035,11 @@ PLAN_MAP_HTML_TEMPLATE = """
         lastClickLon = e.latlng.lng;
     });
 
-    function markerIndex(m) { return waypointMarkers.indexOf(m); }
+    // Which row of the Plan table a marker belongs to. NOT the marker's slot
+    // in waypointMarkers: rows whose command has no position (RTL, DO_*) are
+    // never drawn, so from the first one onwards the two stop matching and a
+    // drag or a delete would land on the wrong waypoint.
+    function markerIndex(m) { return m.wpIndex; }
 
     function makeIcon(index) {
         return L.divIcon({
@@ -903,8 +1051,11 @@ PLAN_MAP_HTML_TEMPLATE = """
     }
 
     function addWaypointMarker(index, lat, lon) {
+        // index is the 1-based row number shown in the Plan table, so the
+        // label on the map and the row an operator reads always agree.
         // draggable so waypoints can be repositioned by hand
         var m = L.marker([lat, lon], {icon: makeIcon(index), draggable: true}).addTo(map);
+        m.wpIndex = index - 1;
         m.on('drag', function() { redrawLine(); });
         m.on('dragend', function() {
             var i = markerIndex(m);
@@ -3367,6 +3518,12 @@ class MissionPlannerWindow(QMainWindow):
     edit them, and Read/Write missions to the vehicle or Load/Save them
     to a file - matching real Mission Planner's Plan screen workflow."""
 
+    # (header, fixed pixel width or None to stretch). Command stretches
+    # because its names are the long ones (DO_GIMBAL_MANAGER_PITCHYAW).
+    WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
+                  ("Latitude", 74), ("Longitude", 74), ("Alt (m)", 50)]
+    COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT = range(6)
+
     def __init__(self, main_app):
         # Independent top-level window, same as ToolWindow above: own taskbar
         # button, own thumbnail, no Qt parent (the main window holds the
@@ -3405,14 +3562,29 @@ class MissionPlannerWindow(QMainWindow):
         heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         right.addWidget(heading)
 
-        hint = QLabel("Click on the map to add a waypoint.")
+        hint = QLabel("Click on the map to add a waypoint, then set its "
+                      "command in the Command column.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         right.addWidget(hint)
 
-        self.wp_table = QTableWidget(0, 4)
-        self.wp_table.setHorizontalHeaderLabels(["#", "Latitude", "Longitude", "Altitude (m)"])
-        self.wp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        # Guards _on_wp_table_edited against the writes _refresh_wp_table
+        # makes while rebuilding, and against a Delay cell being rewritten
+        # from inside a Command change.
+        self._table_updating = False
+
+        self.wp_table = QTableWidget(0, len(self.WP_COLUMNS))
+        self.wp_table.setHorizontalHeaderLabels(
+            [c[0] for c in self.WP_COLUMNS])
+        header = self.wp_table.horizontalHeader()
+        for col, (_, width) in enumerate(self.WP_COLUMNS):
+            if width is None:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            else:
+                header.setSectionResizeMode(
+                    col, QHeaderView.ResizeMode.Fixed)
+                self.wp_table.setColumnWidth(col, width)
+        self.wp_table.verticalHeader().setVisible(False)
         self.wp_table.setStyleSheet(self._table_style())
         self.wp_table.itemChanged.connect(self._on_wp_table_edited)
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
@@ -3533,7 +3705,10 @@ class MissionPlannerWindow(QMainWindow):
 
         right_widget = QWidget()
         right_widget.setLayout(right)
-        right_widget.setFixedWidth(320)
+        # 320 px fitted the old four-column table. The Command dropdown and
+        # its Delay column need the extra width or the command names - the
+        # whole point of the column - are elided to "DO_GIMBAL_MAN...".
+        right_widget.setFixedWidth(480)
         layout.addWidget(right_widget)
 
         self.click_poll_timer = QTimer(self)
@@ -3588,6 +3763,19 @@ class MissionPlannerWindow(QMainWindow):
             f" border-radius: 4px; padding: 4px 6px; font-size: 12px; }}"
         )
 
+    def _combo_style(self):
+        """Sits inside a table row, so it is tighter than the main window's
+        copy - the larger font and padding there would push the row height
+        past the plain cells beside it."""
+        return (
+            f"QComboBox {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 3px;"
+            f" padding: 1px 4px; font-size: 11px; }}"
+            f"QComboBox QAbstractItemView {{ background-color: {PANEL}; color: {TEXT};"
+            f" selection-background-color: {HIT_RED}; selection-color: white;"
+            f" border: 1px solid {PANEL_EDGE}; outline: none; }}"
+        )
+
     def _table_style(self):
         return (
             f"QTableWidget {{ background-color: {PANEL}; color: {TEXT}; border: 1px solid {PANEL_EDGE};"
@@ -3613,8 +3801,7 @@ class MissionPlannerWindow(QMainWindow):
     def _on_map_loaded(self, ok):
         self.map_ready = ok
         if ok and self.waypoints:
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+            self._redraw_markers()
         # if the drone position was known before the map loaded, draw and
         # center on it now (once), matching the Data map
         if ok:
@@ -3833,17 +4020,32 @@ class MissionPlannerWindow(QMainWindow):
 
     def _redraw_markers(self):
         """Rebuild all markers from self.waypoints so numbering stays correct
-        after a delete/reorder."""
+        after a delete/reorder or a command change.
+
+        The marker's number is the TABLE ROW, not a running count of the
+        markers drawn: rows whose command carries no position are skipped, and
+        a renumbering that closed the gaps would label marker 4 as 3 while the
+        operator's table says 4."""
         if not self.map_ready:
             return
         self.map_view.page().runJavaScript("clearWaypointMarkers();")
         for idx, wp in enumerate(self.waypoints, start=1):
+            if not waypoint_on_path(wp):
+                continue
             self.map_view.page().runJavaScript(
                 f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
 
     # ----- waypoint list management ------------------------------------------
     def add_waypoint(self, lat, lon, alt=20.0):
-        self.waypoints.append({"lat": lat, "lon": lon, "alt": alt})
+        """A click on the map adds a plain nav waypoint - the operator then
+        picks any other command from the row's Command dropdown. The command,
+        frame and params are stored explicitly rather than left to defaults
+        further down, so what Write uploads is what the table shows."""
+        self.waypoints.append({
+            "lat": lat, "lon": lon, "alt": alt,
+            "command": MAV_CMD_NAV_WAYPOINT,
+            "frame": MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            "param1": 0.0, "param2": 0.0, "param3": 0.0, "param4": 0.0})
         self._refresh_wp_table()
         if self.map_ready:
             idx = len(self.waypoints)
@@ -3851,28 +4053,136 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setText(f"{len(self.waypoints)} waypoint(s)")
 
     def _refresh_wp_table(self):
+        self._table_updating = True
         self.wp_table.blockSignals(True)
-        self.wp_table.setRowCount(len(self.waypoints))
-        for i, wp in enumerate(self.waypoints):
-            idx_item = QTableWidgetItem(str(i + 1))
-            idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 0, idx_item)
-            lat_item = QTableWidgetItem(f"{wp['lat']:.6f}")
-            lat_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 1, lat_item)
-            lon_item = QTableWidgetItem(f"{wp['lon']:.6f}")
-            lon_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 2, lon_item)
-            self.wp_table.setItem(i, 3, QTableWidgetItem(str(wp["alt"])))
-        self.wp_table.blockSignals(False)
+        try:
+            self.wp_table.setRowCount(len(self.waypoints))
+            for i, wp in enumerate(self.waypoints):
+                idx_item = QTableWidgetItem(str(i + 1))
+                idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.wp_table.setItem(i, self.COL_INDEX, idx_item)
+
+                self.wp_table.setCellWidget(
+                    i, self.COL_COMMAND, self._make_command_combo(i, wp))
+                self._set_delay_cell(i, wp)
+                self._set_position_cells(i, wp)
+                self.wp_table.setItem(i, self.COL_ALT,
+                                      QTableWidgetItem(str(wp["alt"])))
+        finally:
+            self.wp_table.blockSignals(False)
+            self._table_updating = False
+
+    def _make_command_combo(self, row, wp):
+        """The Command dropdown for one row. The current command is selected
+        BEFORE the signal is connected, so building the table never looks like
+        the operator changed a command."""
+        combo = QComboBox()
+        combo.setStyleSheet(self._combo_style())
+        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
+        for label, value in PLAN_COMMANDS:
+            combo.addItem(label, value)
+        pos = combo.findData(cmd)
+        if pos < 0:
+            # A mission read from the vehicle can hold a command this build
+            # does not list. Show it by number rather than silently
+            # re-labelling it as the first entry in the dropdown - picking
+            # anything else then genuinely replaces it, which is the
+            # operator's call to make knowingly.
+            combo.addItem(plan_command_label(cmd), cmd)
+            pos = combo.count() - 1
+        combo.setCurrentIndex(pos)
+        combo.currentIndexChanged.connect(
+            functools.partial(self._on_wp_command_changed, row))
+        return combo
+
+    def _set_delay_cell(self, row, wp):
+        """param1, shown only where param1 is genuinely a time in seconds."""
+        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
+        if cmd in PLAN_DELAY_CMDS:
+            item = QTableWidgetItem(
+                f"{float(wp.get('param1', 0) or 0):g}")
+            item.setToolTip("Hold time in seconds (param1)")
+        else:
+            item = QTableWidgetItem("-")
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setToolTip(
+                f"{plan_command_label(cmd)} has no delay - its param1 means "
+                "something else and is left as loaded")
+            item.setForeground(QColor(TEXT_MUTED))
+        self.wp_table.setItem(row, self.COL_DELAY, item)
+
+    def _set_position_cells(self, row, wp):
+        """Lat/lon, blanked for commands that carry no position."""
+        if waypoint_has_position(wp):
+            lat_text, lon_text = f"{wp['lat']:.6f}", f"{wp['lon']:.6f}"
+            tip = ""
+        else:
+            lat_text = lon_text = "-"
+            tip = (f"{plan_command_label(int(wp.get('command', 0)))} runs "
+                   "wherever the aircraft is - it has no position")
+        for col, text in ((self.COL_LAT, lat_text), (self.COL_LON, lon_text)):
+            item = QTableWidgetItem(text)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            if tip:
+                item.setToolTip(tip)
+                item.setForeground(QColor(TEXT_MUTED))
+            self.wp_table.setItem(row, col, item)
+
+    def _on_wp_command_changed(self, row, combo_index):
+        """Operator picked a command. Only this row's cells and the map are
+        touched - rebuilding the whole table here would destroy the combo box
+        that is still emitting this signal."""
+        if self._table_updating or not (0 <= row < len(self.waypoints)):
+            return
+        combo = self.wp_table.cellWidget(row, self.COL_COMMAND)
+        if combo is None:
+            return
+        cmd = combo.itemData(combo_index)
+        if cmd is None:
+            return
+        wp = self.waypoints[row]
+        was_drawn = waypoint_on_path(wp)
+        wp["command"] = int(cmd)
+
+        self._table_updating = True
+        self.wp_table.blockSignals(True)
+        try:
+            self._set_delay_cell(row, wp)
+            self._set_position_cells(row, wp)
+        finally:
+            self.wp_table.blockSignals(False)
+            self._table_updating = False
+
+        # A command that joined or left the flight path changes what belongs
+        # on the map, so the markers and the path line are rebuilt.
+        if was_drawn != waypoint_on_path(wp):
+            self._redraw_markers()
+        self.status_label.setText(
+            f"Waypoint {row + 1} set to {plan_command_label(cmd)} "
+            "(Write to apply)")
 
     def _on_wp_table_edited(self, item):
-        if item.column() == 3:
-            row = item.row()
+        if self._table_updating:
+            return
+        row, col = item.row(), item.column()
+        if not (0 <= row < len(self.waypoints)):
+            return
+        if col == self.COL_ALT:
             try:
                 self.waypoints[row]["alt"] = float(item.text())
-            except (ValueError, IndexError):
+            except ValueError:
                 pass
+        elif col == self.COL_DELAY:
+            try:
+                self.waypoints[row]["param1"] = float(item.text())
+            except ValueError:
+                # Put the stored value back rather than leave the cell
+                # showing a delay the mission does not actually carry.
+                self._table_updating = True
+                try:
+                    self._set_delay_cell(row, self.waypoints[row])
+                finally:
+                    self._table_updating = False
 
     def _on_wp_selected(self):
         rows = self.wp_table.selectionModel().selectedRows()
@@ -3969,10 +4279,7 @@ class MissionPlannerWindow(QMainWindow):
     def on_mission_downloaded(self, waypoints):
         self.waypoints = waypoints
         self._refresh_wp_table()
-        if self.map_ready:
-            self.map_view.page().runJavaScript("clearWaypointMarkers();")
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+        self._redraw_markers()
         self._sync_to_data_map()
         self.status_label.setText(f"{len(waypoints)} waypoint(s) read from vehicle")
 
@@ -4035,11 +4342,8 @@ class MissionPlannerWindow(QMainWindow):
 
         self.waypoints = waypoints
         self._refresh_wp_table()
+        self._redraw_markers()
         if self.map_ready:
-            self.map_view.page().runJavaScript("clearWaypointMarkers();")
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(
-                    f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
             self._fit_map_to_waypoints()
         msg = f"Loaded {len(self.waypoints)} waypoint(s) from {fmt} file"
         if skipped:
@@ -4052,10 +4356,13 @@ class MissionPlannerWindow(QMainWindow):
     def _fit_map_to_waypoints(self):
         """Zoom the plan map to the mission just loaded - a file from another
         site otherwise lands off-screen and looks like it failed to load."""
-        if not (self.map_ready and self.waypoints):
+        if not self.map_ready:
             return
-        lats = [w["lat"] for w in self.waypoints]
-        lons = [w["lon"] for w in self.waypoints]
+        drawn = [w for w in self.waypoints if waypoint_on_path(w)]
+        if not drawn:
+            return
+        lats = [w["lat"] for w in drawn]
+        lons = [w["lon"] for w in drawn]
         self.map_view.page().runJavaScript(
             f"if (window.map) map.fitBounds(["
             f"[{min(lats)},{min(lons)}],[{max(lats)},{max(lons)}]],"
@@ -4082,27 +4389,26 @@ class MissionPlannerWindow(QMainWindow):
             raise ValueError("JSON must be a list of waypoints or a .plan object")
         raise ValueError("unrecognised format - expected JSON or 'QGC WPL 110'")
 
-    # MAV_CMD values that carry a real lat/lon the map can draw.
-    _NAV_CMDS = {16, 17, 18, 19, 21, 22, 31, 82, 85}   # WAYPOINT/LOITER*/LAND/TAKEOFF/SPLINE
-    _CMD_NAMES = {16: "WAYPOINT", 17: "LOITER_UNLIM", 18: "LOITER_TURNS",
-                  19: "LOITER_TIME", 20: "RTL", 21: "LAND", 22: "TAKEOFF",
-                  82: "SPLINE_WAYPOINT", 85: "PAYLOAD_PLACE",
-                  31: "LOITER_TO_ALT", 189: "DO_LAND_START",
-                  177: "DO_JUMP", 178: "DO_CHANGE_SPEED"}
-
     @classmethod
     def _keep(cls, item, skipped, index_label):
-        """A mission item is keepable if it has a position to fly to. Items
-        without one (RTL, DO_JUMP, DO_CHANGE_SPEED) are dropped rather than
-        uploaded at 0,0 - which is a real place in the Gulf of Guinea, and
-        exactly the sort of waypoint that should never reach an aircraft."""
-        cmd = int(item.get("command", 16))
+        """Decide whether a loaded mission item can be represented here.
+
+        This used to drop every item without a position, because the table had
+        no way to show what an RTL or a DO_CHANGE_SPEED was and the map would
+        have drawn it at 0,0 - a real place in the Gulf of Guinea, and exactly
+        the sort of waypoint that must never reach an aircraft. The Command
+        column now names them and the map skips them, so they are kept: a
+        plan whose RTL was silently deleted on load is the more dangerous of
+        the two failures, and it is the operator's own command coming back.
+
+        A POSITIONAL command still has to have a usable position - one at 0,0
+        or out of range is a broken item whatever the file claims."""
+        cmd = int(item.get("command", MAV_CMD_NAV_WAYPOINT))
         lat, lon = float(item["lat"]), float(item["lon"])
-        if cmd not in cls._NAV_CMDS:
-            skipped.append(f"#{index_label} {cls._CMD_NAMES.get(cmd, f'cmd {cmd}')}")
-            return False
+        if cmd not in PLAN_POSITIONAL_CMDS:
+            return True
         if lat == 0 and lon == 0:
-            skipped.append(f"#{index_label} at 0,0")
+            skipped.append(f"#{index_label} {plan_command_label(cmd)} at 0,0")
             return False
         if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
             skipped.append(f"#{index_label} out of range ({lat},{lon})")
@@ -5587,6 +5893,11 @@ class GroundControlStation(QMainWindow):
             return
         self.map_view.page().runJavaScript("clearMissionWaypoints();")
         for idx, wp in enumerate(wps, start=1):
+            # Same rule as the Plan map: only commands the aircraft flies to
+            # are drawn. RTL and the DO_* family either carry no position at
+            # all or carry one the vehicle never goes to.
+            if not waypoint_on_path(wp):
+                continue
             self.map_view.page().runJavaScript(
                 f"addMissionWaypoint({idx}, {wp['lat']}, {wp['lon']});")
 
