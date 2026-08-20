@@ -510,10 +510,10 @@ Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .t
 
 ### 6.9 Mission planning (`MissionPlannerWindow`)
 
-Left: the Plan map. Right (480 px fixed): waypoint table (`#`, **Command**, **Delay**,
-Latitude, Longitude, Alt — Command, Delay and Alt are editable; lat/lon are set on the
-map), a compact HOME frame (Lat/Lon/Alt + Pick / Drone Pos / Set on Vehicle), then the
-button rows:
+Left: the Plan map. Right (540 px fixed): waypoint table (`#`, **Command**, **Delay**,
+Latitude, Longitude, Alt, **Add**, **Del** — Command, Delay and Alt are editable; lat/lon
+are set on the map), a compact HOME frame (Lat/Lon/Alt + Pick / Drone Pos / Set on
+Vehicle), then the button rows:
 
 | Row | Buttons |
 | --- | --- |
@@ -571,6 +571,35 @@ boxes, so `_on_wp_command_changed` must NOT call it — that would destroy the w
 emitting the signal. It updates only its own row's cells (and the markers, if the row gained
 or lost a position). `self._table_updating` guards `_on_wp_table_edited` against the writes
 both paths make.
+
+#### Per-row tools: Del, Add, and drag-to-reorder
+
+| Control | Method | Behaviour |
+| --- | --- | --- |
+| **Del** (drawn dustbin) | `delete_waypoint(row)` | Discards that row. No confirm — the vehicle's mission is untouched until Write, same as the map's right-click delete. The status line **names the command removed**, so a mis-click on a long plan is visible rather than just a row count ticking down. |
+| **Add** (`+`) | `insert_waypoint_below(row)` | Inserts a plain `WAYPOINT` directly below, at the **midpoint of the leg it splits** (altitude averaged), so it lands on the path rather than somewhere to hunt for. With no following waypoint it offsets ~55 m north of the nearest positioned one. With no positioned waypoint anywhere it falls back to home, then the drone fix, then **refuses with a message** — never 0,0. |
+| drag a row | `WaypointTable.rowMoved` → `_move_waypoint(src, dest)` | Reorders the mission. |
+
+Both buttons come from `_row_button()`, which binds the row at build time — safe only
+because every change rebuilds the whole table, so a button never outlives its index. The
+dustbin is painted in `_trash_icon()` with a `QPainter` rather than set as the emoji, whose
+glyph depends on whichever emoji font the machine carries.
+
+**Why the drag is intercepted.** `WaypointTable.dropEvent` does **not** let Qt perform the
+move. `InternalMove` copies item *data* between rows, and every row owns a `QComboBox` in
+its Command column — a widget, which would be left behind on the row it started on. Instead
+`drop_row(pos)` resolves the drop point (lower half of a row = after it, past the last row =
+the end) and `rowMoved` is emitted; the window reorders `self.waypoints` and rebuilds, which
+is also what keeps markers and row numbers in step. `dest` is measured against the list
+*before* the dragged row is removed, so `_move_waypoint` decrements it when moving downward,
+and treats `dest in (src, src+1)` as "dropped back where it started".
+
+Because a row is now the drag unit, **read-only cells still carry `ItemIsSelectable` and
+`ItemIsDragEnabled`** (`CELL_FLAGS`) — a row that cannot be selected cannot be picked up, and
+the coordinate columns are the easiest place to grab one. `ItemIsDropEnabled` is left off
+throughout so the indicator lands between rows. Selection fills the whole row, so
+`_table_style()` washes it in a dark `#4A1C1A` instead of full-strength `HIT_RED`, which
+drowned the muted cells and the drawn icon.
 
 **Key invariant — what the Data map shows.** The Data map mirrors the mission the
 *vehicle* holds, never the plan being edited. It is updated only by `_sync_to_data_map()`,

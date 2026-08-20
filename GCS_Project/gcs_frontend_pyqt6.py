@@ -45,9 +45,10 @@ from PyQt6.QtWidgets import (
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
+    QAbstractItemView,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
-                          QPointF, QRect, QRectF)
+                          QPointF, QRect, QRectF, QSize)
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
@@ -3513,6 +3514,41 @@ class ToolWindow(QMainWindow):
         _refresh_main_tabs(self.main_app)
 
 
+class WaypointTable(QTableWidget):
+    """The Plan screen's waypoint table, with rows that reorder by dragging.
+
+    The move is deliberately NOT left to Qt. Its own InternalMove copies item
+    data between rows, and every row here owns a QComboBox in the Command
+    column - a widget, not item data, which would be left behind on the row it
+    started on. So the drop is intercepted and turned into one signal; the
+    window reorders the waypoint list and rebuilds the table from it, which is
+    also what keeps the map markers and the row numbers in step."""
+
+    rowMoved = pyqtSignal(int, int)     # source row, insertion point
+
+    def drop_row(self, pos):
+        """Which slot in the list a drop at `pos` means.
+
+        Dropping on the lower half of a row means "after it", the upper half
+        "before it", and past the last row means "at the end" - the same
+        reading as the drop indicator Qt draws while dragging."""
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return self.rowCount()
+        rect = self.visualRect(index)
+        return index.row() + (1 if pos.y() >= rect.center().y() else 0)
+
+    def dropEvent(self, event):
+        if event.source() is not self:
+            # A drop from somewhere else in the app is not a reorder.
+            super().dropEvent(event)
+            return
+        dest = self.drop_row(event.position().toPoint())
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+        self.rowMoved.emit(self.currentRow(), dest)
+
+
 class MissionPlannerWindow(QMainWindow):
     """Standalone mission planning window: click-to-add waypoints on a map,
     edit them, and Read/Write missions to the vehicle or Load/Save them
@@ -3521,8 +3557,17 @@ class MissionPlannerWindow(QMainWindow):
     # (header, fixed pixel width or None to stretch). Command stretches
     # because its names are the long ones (DO_GIMBAL_MANAGER_PITCHYAW).
     WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
-                  ("Latitude", 74), ("Longitude", 74), ("Alt (m)", 50)]
-    COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT = range(6)
+                  ("Latitude", 72), ("Longitude", 72), ("Alt (m)", 48),
+                  ("Add", 34), ("Del", 34)]
+    (COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT,
+     COL_INSERT, COL_DELETE) = range(8)
+
+    # Read-only cells still take part in selection and dragging - a row that
+    # cannot be selected cannot be picked up, and the coordinate columns are
+    # the easiest place to grab a row by. Drop-enabled is cleared throughout
+    # so the drop indicator lands BETWEEN rows rather than on one.
+    CELL_FLAGS = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                  | Qt.ItemFlag.ItemIsDragEnabled)
 
     def __init__(self, main_app):
         # Independent top-level window, same as ToolWindow above: own taskbar
@@ -3562,8 +3607,9 @@ class MissionPlannerWindow(QMainWindow):
         heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         right.addWidget(heading)
 
-        hint = QLabel("Click on the map to add a waypoint, then set its "
-                      "command in the Command column.")
+        hint = QLabel("Click the map to add a waypoint. Set its command in "
+                      "the Command column, + inserts one below, Del removes "
+                      "it, and rows can be dragged to reorder the mission.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         right.addWidget(hint)
@@ -3573,7 +3619,7 @@ class MissionPlannerWindow(QMainWindow):
         # from inside a Command change.
         self._table_updating = False
 
-        self.wp_table = QTableWidget(0, len(self.WP_COLUMNS))
+        self.wp_table = WaypointTable(0, len(self.WP_COLUMNS))
         self.wp_table.setHorizontalHeaderLabels(
             [c[0] for c in self.WP_COLUMNS])
         header = self.wp_table.horizontalHeader()
@@ -3586,8 +3632,22 @@ class MissionPlannerWindow(QMainWindow):
                 self.wp_table.setColumnWidth(col, width)
         self.wp_table.verticalHeader().setVisible(False)
         self.wp_table.setStyleSheet(self._table_style())
+        # Drag a row to reorder the mission. Whole rows, one at a time: a
+        # waypoint is the unit an operator thinks in, and a multi-row move
+        # would have to define what happens to the legs between them.
+        self.wp_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.wp_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.wp_table.setDragEnabled(True)
+        self.wp_table.setAcceptDrops(True)
+        self.wp_table.setDropIndicatorShown(True)
+        self.wp_table.setDragDropOverwriteMode(False)
+        self.wp_table.setDragDropMode(
+            QAbstractItemView.DragDropMode.InternalMove)
         self.wp_table.itemChanged.connect(self._on_wp_table_edited)
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
+        self.wp_table.rowMoved.connect(self._move_waypoint)
         right.addWidget(self.wp_table, stretch=1)
 
         # ---- Home position (compact) --------------------------------------
@@ -3705,10 +3765,11 @@ class MissionPlannerWindow(QMainWindow):
 
         right_widget = QWidget()
         right_widget.setLayout(right)
-        # 320 px fitted the old four-column table. The Command dropdown and
-        # its Delay column need the extra width or the command names - the
-        # whole point of the column - are elided to "DO_GIMBAL_MAN...".
-        right_widget.setFixedWidth(480)
+        # 320 px fitted the original four-column table. The Command dropdown,
+        # the Delay column and the two row buttons need the extra width, or
+        # the command names - the whole point of that column - are elided to
+        # "DO_GIMBAL_MAN...".
+        right_widget.setFixedWidth(540)
         layout.addWidget(right_widget)
 
         self.click_poll_timer = QTimer(self)
@@ -3781,8 +3842,15 @@ class MissionPlannerWindow(QMainWindow):
             f"QTableWidget {{ background-color: {PANEL}; color: {TEXT}; border: 1px solid {PANEL_EDGE};"
             f" gridline-color: {PANEL_EDGE}; font-size: 11px; }}"
             f"QHeaderView::section {{ background-color: #17140F; color: {HIT_GOLD}; border: none;"
-            f" padding: 5px; font-size: 10px; font-weight: bold; }}"
-            f"QTableWidget::item:selected {{ background-color: {HIT_RED}; }}"
+            f" padding: 4px 3px; font-size: 10px; font-weight: bold; }}"
+            # Selecting used to tint one cell; it now fills the whole row,
+            # because a row is what gets dragged. Full-strength HIT_RED across
+            # six columns drowns the muted "-" cells and the drawn trash icon,
+            # so the selected row gets a dark wash of the same hue and keeps
+            # its own text colours.
+            f"QTableWidget::item:selected {{ background-color: #4A1C1A;"
+            f" color: {TEXT}; }}"
+            f"QTableWidget {{ selection-background-color: #4A1C1A; }}"
         )
 
     def _make_button(self, text, handler):
@@ -4011,12 +4079,88 @@ class MissionPlannerWindow(QMainWindow):
             self.status_label.setText(f"Waypoint {index + 1} moved (Write to apply)")
 
     def delete_waypoint(self, index):
-        if 0 <= index < len(self.waypoints):
-            del self.waypoints[index]
-            self._refresh_wp_table()
-            self._redraw_markers()
-            self.status_label.setText(
-                f"Waypoint deleted - {len(self.waypoints)} left (Write to apply)")
+        """Discard one waypoint from the plan. The vehicle's own mission is
+        untouched until Write, which is why this does not confirm - the same
+        as the map's right-click delete, and as Mission Planner."""
+        if not (0 <= index < len(self.waypoints)):
+            return
+        gone = self.waypoints.pop(index)
+        self._refresh_wp_table()
+        self._redraw_markers()
+        # Name what went, so a mis-click on a 30-row plan is visible rather
+        # than just a row count that ticked down.
+        self.status_label.setText(
+            f"Deleted {index + 1} {plan_command_label(gone['command'])} - "
+            f"{len(self.waypoints)} left (Write to apply)")
+
+    def insert_waypoint_below(self, row):
+        """Add a waypoint between this row and the next.
+
+        It lands at the midpoint of the leg it splits, so an inserted point
+        sits on the path it was inserted into instead of somewhere the
+        operator has to hunt for. With no leg to halve it goes a short way on
+        from the nearest waypoint that has a position, and if the plan holds
+        no position at all there is nowhere honest to put it - saying so beats
+        inventing a coordinate."""
+        n = len(self.waypoints)
+        if not (0 <= row < n):
+            return
+        prev = next((self.waypoints[i] for i in range(row, -1, -1)
+                     if waypoint_has_position(self.waypoints[i])), None)
+        nxt = next((self.waypoints[i] for i in range(row + 1, n)
+                    if waypoint_has_position(self.waypoints[i])), None)
+        if prev is not None and nxt is not None:
+            lat = (prev["lat"] + nxt["lat"]) / 2.0
+            lon = (prev["lon"] + nxt["lon"]) / 2.0
+            alt = (float(prev["alt"]) + float(nxt["alt"])) / 2.0
+        elif prev is not None or nxt is not None:
+            near = prev if prev is not None else nxt
+            # ~55 m north: far enough to grab and drag, close enough to see.
+            lat, lon = near["lat"] + 0.0005, near["lon"]
+            alt = float(near["alt"])
+        elif self.home is not None:
+            lat, lon, alt = self.home["lat"], self.home["lon"], 20.0
+        else:
+            main = getattr(self, "main_app", None)
+            if main is not None and getattr(main, "drone_lat", None) is not None:
+                lat, lon, alt = main.drone_lat, main.drone_lon, 20.0
+            else:
+                self.status_label.setText(
+                    "Nothing to place a waypoint near - click the map to add "
+                    "the first one")
+                return
+
+        self.waypoints.insert(row + 1, {
+            "lat": round(lat, 6), "lon": round(lon, 6), "alt": round(alt, 1),
+            "command": MAV_CMD_NAV_WAYPOINT,
+            "frame": MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            "param1": 0.0, "param2": 0.0, "param3": 0.0, "param4": 0.0})
+        self._refresh_wp_table()
+        self._redraw_markers()
+        self.wp_table.selectRow(row + 1)
+        self.status_label.setText(
+            f"Waypoint inserted at {row + 2} - drag its marker to place it "
+            f"({len(self.waypoints)} total, Write to apply)")
+
+    def _move_waypoint(self, src, dest):
+        """A row was dragged. `dest` is the insertion point measured against
+        the list as it stands, BEFORE the dragged row is taken out of it."""
+        n = len(self.waypoints)
+        if not (0 <= src < n):
+            return
+        dest = max(0, min(int(dest), n))
+        if dest in (src, src + 1):
+            return                      # dropped back where it started
+        wp = self.waypoints.pop(src)
+        if dest > src:
+            dest -= 1                   # the pop shifted everything after src
+        self.waypoints.insert(dest, wp)
+        self._refresh_wp_table()
+        self._redraw_markers()
+        self.wp_table.selectRow(dest)
+        self.status_label.setText(
+            f"{plan_command_label(wp['command'])} moved from {src + 1} to "
+            f"{dest + 1} - the mission flies in this order (Write to apply)")
 
     def _redraw_markers(self):
         """Rebuild all markers from self.waypoints so numbering stays correct
@@ -4059,15 +4203,28 @@ class MissionPlannerWindow(QMainWindow):
             self.wp_table.setRowCount(len(self.waypoints))
             for i, wp in enumerate(self.waypoints):
                 idx_item = QTableWidgetItem(str(i + 1))
-                idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                idx_item.setFlags(self.CELL_FLAGS)
+                idx_item.setToolTip("Drag this row to reorder the mission")
                 self.wp_table.setItem(i, self.COL_INDEX, idx_item)
 
                 self.wp_table.setCellWidget(
                     i, self.COL_COMMAND, self._make_command_combo(i, wp))
                 self._set_delay_cell(i, wp)
                 self._set_position_cells(i, wp)
-                self.wp_table.setItem(i, self.COL_ALT,
-                                      QTableWidgetItem(str(wp["alt"])))
+                alt_item = QTableWidgetItem(str(wp["alt"]))
+                alt_item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+                self.wp_table.setItem(i, self.COL_ALT, alt_item)
+
+                self.wp_table.setCellWidget(
+                    i, self.COL_INSERT,
+                    self._row_button("Insert a waypoint below this one",
+                                     HIT_GOLD, self.insert_waypoint_below, i,
+                                     glyph="+"))
+                self.wp_table.setCellWidget(
+                    i, self.COL_DELETE,
+                    self._row_button("Delete this waypoint",
+                                     HIT_RED, self.delete_waypoint, i,
+                                     icon=self._trash_icon(HIT_RED)))
         finally:
             self.wp_table.blockSignals(False)
             self._table_updating = False
@@ -4095,16 +4252,80 @@ class MissionPlannerWindow(QMainWindow):
             functools.partial(self._on_wp_command_changed, row))
         return combo
 
+    @staticmethod
+    def _trash_icon(colour, size=13):
+        """A dustbin drawn with a pen rather than set as a character.
+
+        The obvious alternative is the emoji, but that renders in whichever
+        emoji font the machine happens to carry - and as an empty box on one
+        that carries none. Drawn here it looks the same everywhere, and it
+        takes the colour it is asked for."""
+        scale = 2                      # drawn at 2x so it stays crisp
+        px = QPixmap(size * scale, size * scale)
+        px.fill(Qt.GlobalColor.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(colour))
+        pen.setWidthF(1.3 * scale)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        w = h = size * scale
+
+        def line(x1, y1, x2, y2):
+            p.drawLine(int(w * x1), int(h * y1), int(w * x2), int(h * y2))
+
+        line(0.14, 0.30, 0.86, 0.30)          # lid
+        line(0.38, 0.30, 0.38, 0.15)          # handle
+        line(0.38, 0.15, 0.62, 0.15)
+        line(0.62, 0.15, 0.62, 0.30)
+        line(0.24, 0.34, 0.30, 0.88)          # body, tapering
+        line(0.76, 0.34, 0.70, 0.88)
+        line(0.30, 0.88, 0.70, 0.88)
+        line(0.44, 0.45, 0.45, 0.76)          # ribs
+        line(0.57, 0.45, 0.56, 0.76)
+        p.end()
+        px.setDevicePixelRatio(scale)
+        return QIcon(px)
+
+    def _row_button(self, tip, colour, handler, row, glyph="", icon=None):
+        """One of the small per-row buttons. The row is bound at build time,
+        which is safe because every change to the list rebuilds the table, so
+        a button never outlives the row index it was made for."""
+        btn = QPushButton(glyph)
+        if icon is not None:
+            btn.setIcon(icon)
+            btn.setIconSize(QSize(13, 13))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tip)
+        btn.setFixedSize(22, 20)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Hover tints rather than fills: a solid fill in the button's own
+        # colour would swallow the glyph drawn in that same colour.
+        rgb = ", ".join(str(int(colour.lstrip("#")[i:i + 2], 16))
+                        for i in (0, 2, 4))
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: transparent; color: {colour};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 3px;"
+            f" font-size: 13px; font-weight: bold; padding: 0px; }}"
+            f"QPushButton:hover {{ background-color: rgba({rgb}, 0.22);"
+            f" border-color: {colour}; }}"
+            f"QPushButton:pressed {{ background-color: rgba({rgb}, 0.40); }}"
+        )
+        # clicked() carries a checked flag; swallow it and keep the bound row.
+        btn.clicked.connect(lambda _checked=False, r=row: handler(r))
+        return btn
+
     def _set_delay_cell(self, row, wp):
         """param1, shown only where param1 is genuinely a time in seconds."""
         cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
         if cmd in PLAN_DELAY_CMDS:
             item = QTableWidgetItem(
                 f"{float(wp.get('param1', 0) or 0):g}")
+            item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
             item.setToolTip("Hold time in seconds (param1)")
         else:
             item = QTableWidgetItem("-")
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setFlags(self.CELL_FLAGS)
             item.setToolTip(
                 f"{plan_command_label(cmd)} has no delay - its param1 means "
                 "something else and is left as loaded")
@@ -4122,7 +4343,7 @@ class MissionPlannerWindow(QMainWindow):
                    "wherever the aircraft is - it has no position")
         for col, text in ((self.COL_LAT, lat_text), (self.COL_LON, lon_text)):
             item = QTableWidgetItem(text)
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setFlags(self.CELL_FLAGS)
             if tip:
                 item.setToolTip(tip)
                 item.setForeground(QColor(TEXT_MUTED))
