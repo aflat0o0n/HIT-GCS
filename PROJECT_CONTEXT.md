@@ -624,6 +624,47 @@ that cannot happen.
 
 ### 6.10 Parameters
 
+**Table columns:** `Parameter` · `Value` (editable) · `On Vehicle` (never editable) ·
+`Options`. Indices are `PCOL_NAME/VALUE/ONVEH/OPTIONS` on `GroundControlStation`.
+
+#### The Options column
+
+Shows what each parameter accepts, the way Mission Planner does:
+
+| Metadata | Cell |
+| --- | --- |
+| `Values` (named settings) | a **QComboBox** of `0: Disabled`, `1: Enabled`, … |
+| `Range` | read-only text `low  high  units` |
+| `Bitmask` | read-only text of the bit labels, full list in the tooltip |
+| nothing | empty |
+
+A dropdown appears **only where there is something to choose** — an empty combo box would
+be furniture, not a control.
+
+**Where the data comes from.** ArduPilot publishes `apm.pdef.json` (~2 MB per vehicle).
+`tools/build_param_meta.py` fetches Copter/Plane/Rover/Sub, keeps only values, range,
+bitmask and units, and writes `GCS_Project/param_meta.json` (~700 KB, 5 788 parameters).
+It is read **from disk**: an operator on a runway has no internet, and a parameter screen
+that only explains itself when online is no use where it is needed. Re-run the tool to
+refresh it against a newer firmware release.
+
+`param_metadata()` loads it **lazily and never fatally** — a missing or damaged file costs
+the Options column and nothing else; the GCS still connects, reads, writes and flies.
+`param_options(name)` returns `{}` for anything the table has never heard of.
+
+**One route to the vehicle.** `_on_param_option_picked` does not write anything itself: it
+puts the chosen number into the Value cell and lets `itemChanged` → `_on_param_table_edited`
+stage it. So a dropdown pick and a typed number reach the aircraft by exactly one path, with
+one set of rules — staged, painted gold, and sent only on **Write Changes to Vehicle**.
+
+`_build_options_cell` runs **once, when the row is created** (a parameter's options never
+change, and rebuilding the widget for each of 800 arriving values would throw it away 800
+times). `_sync_options_cell` then points the dropdown at the current value on every update,
+guarded by `self._param_options_updating` so that programmatic selection never looks like an
+operator edit. A value the metadata does not list gets its **own entry** rather than snapping
+to a neighbour — showing `Enabled` for a parameter the aircraft reports as 7 would be a lie
+about the vehicle.
+
 `Refresh Parameters` → `queue_param_refresh()`. Values stream in via `param_received` and
 land in `last_known_params` **even when the Parameter window has never been opened**;
 opening it replays the cache. A vehicle reports 800+ parameters, so a name filter is

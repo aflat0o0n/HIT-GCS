@@ -399,6 +399,55 @@ def waypoint_on_path(wp):
     return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
 
 
+# ---------------------------------------------------------------------------
+# Parameter metadata (the Parameter screen's Options column)
+# ---------------------------------------------------------------------------
+# ArduPilot publishes what each parameter accepts - the enumerated choices, the
+# numeric range, the bitmask labels - as apm.pdef.json, about 2 MB per vehicle.
+# tools/build_param_meta.py distils the four vehicle types down to just those
+# three things and writes param_meta.json next to this file, which is read from
+# DISK: an operator on a runway has no internet, and a parameter screen that
+# only explains itself when online is no use where it is actually needed.
+#
+# Shape, per parameter name:
+#   {"v": [[value, label], ...],   # enumerated choices -> a dropdown
+#    "r": [low, high],             # numeric range      -> shown as "low high"
+#    "b": [[bit, label], ...],     # bitmask labels
+#    "u": "deg/s"}                 # units
+PARAM_META_FILE = "param_meta.json"
+_PARAM_META = None
+
+
+def param_metadata():
+    """The whole table, loaded once on first use.
+
+    Lazily, and never fatally: a missing or damaged file costs the Options
+    column and nothing else. The GCS still connects, still reads and writes
+    parameters, and still flies."""
+    global _PARAM_META
+    if _PARAM_META is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            PARAM_META_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                _PARAM_META = json.load(f)
+        except (OSError, ValueError):
+            _PARAM_META = {}
+    return _PARAM_META
+
+
+def param_options(name):
+    """What this parameter accepts, or {} if the table has never heard of it."""
+    entry = param_metadata().get(name)
+    return entry if isinstance(entry, dict) else {}
+
+
+def param_option_label(choice, label):
+    """'0: Disabled' - the value first, because that is what gets written to
+    the aircraft and what every ArduPilot document refers to."""
+    return f"{choice}: {label}"
+
+
 GPS_FIX_TYPES = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
 
 
@@ -5048,6 +5097,10 @@ class AreaDownloadDialog(QDialog):
 
 
 class GroundControlStation(QMainWindow):
+    # Parameter tab columns. Options is last, and is the only one that can
+    # hold a widget rather than text.
+    PCOL_NAME, PCOL_VALUE, PCOL_ONVEH, PCOL_OPTIONS = range(4)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("HIT - Ground Control Station")
@@ -5082,6 +5135,9 @@ class GroundControlStation(QMainWindow):
         self.last_gps_fix = None      # fix type text, for the pre-arm check
         self.last_ekf_ok = None       # None = not reported yet, not "fine"
         self.last_known_params = {}     # what the VEHICLE last confirmed
+        # Guards the Options dropdowns against the programmatic selection
+        # _sync_options_cell makes when a value arrives from the vehicle.
+        self._param_options_updating = False
         # Edits staged in the table but not yet written to the flight
         # controller, {name: new_value}. Kept on the window rather than the
         # tab so a pending edit survives the Parameter tool window being
@@ -6790,9 +6846,11 @@ class GroundControlStation(QMainWindow):
         layout.addWidget(self.param_filter_edit)
 
         hint = QLabel(
-            "Double-click a value to edit it. Edits are staged (shown in gold) "
-            "and only reach the aircraft when you press Write Changes to Vehicle. "
-            "'On Vehicle' is the value the flight controller confirmed it holds.")
+            "Double-click a value to edit it, or pick from the Options "
+            "dropdown where the parameter has named settings. Edits are "
+            "staged (shown in gold) and only reach the aircraft when you "
+            "press Write Changes to Vehicle. 'On Vehicle' is the value the "
+            "flight controller confirmed it holds.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -6801,12 +6859,22 @@ class GroundControlStation(QMainWindow):
         # value the aircraft holds: "Value" is what will be written, "On
         # Vehicle" is what the FC last confirmed. They differ exactly while
         # an edit is pending.
-        self.param_table = QTableWidget(0, 3)
+        self.param_table = QTableWidget(0, 4)
         self.param_table.setHorizontalHeaderLabels(
-            ["Parameter", "Value", "On Vehicle"])
-        self.param_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.param_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.param_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            ["Parameter", "Value", "On Vehicle", "Options"])
+        head = self.param_table.horizontalHeader()
+        head.setSectionResizeMode(self.PCOL_NAME,
+                                  QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(self.PCOL_VALUE,
+                                  QHeaderView.ResizeMode.Fixed)
+        self.param_table.setColumnWidth(self.PCOL_VALUE, 90)
+        head.setSectionResizeMode(self.PCOL_ONVEH,
+                                  QHeaderView.ResizeMode.Fixed)
+        self.param_table.setColumnWidth(self.PCOL_ONVEH, 90)
+        # Options stretches: enum labels are the long text here
+        # ("3: Enable EKF3", "4: Sagetech MX Series").
+        head.setSectionResizeMode(self.PCOL_OPTIONS,
+                                  QHeaderView.ResizeMode.Stretch)
         self.param_table.setStyleSheet(self._table_style())
         self.param_table.itemChanged.connect(self._on_param_table_edited)
         layout.addWidget(self.param_table, stretch=1)
@@ -6866,20 +6934,28 @@ class GroundControlStation(QMainWindow):
         if not hasattr(self, "param_table"):
             return
         self.param_table.blockSignals(True)
-        if name in self.param_rows:
+        fresh = name not in self.param_rows
+        if not fresh:
             row = self.param_rows[name]
         else:
             row = self.param_table.rowCount()
             self.param_table.insertRow(row)
             name_item = QTableWidgetItem(name)
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.param_table.setItem(row, 0, name_item)
+            self.param_table.setItem(row, self.PCOL_NAME, name_item)
             self.param_rows[name] = row
-        self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(value)))
+        self.param_table.setItem(row, self.PCOL_VALUE,
+                                 QTableWidgetItem(self._fmt_param(value)))
         on_veh = QTableWidgetItem(self._fmt_param(value))
         on_veh.setFlags(Qt.ItemFlag.ItemIsEnabled)   # never hand-editable
-        self.param_table.setItem(row, 2, on_veh)
+        self.param_table.setItem(row, self.PCOL_ONVEH, on_veh)
         self.param_table.blockSignals(False)
+        if fresh:
+            # Built once, when the row appears. A parameter's options never
+            # change, and rebuilding the dropdown on every value that arrives
+            # would throw away the widget mid-refresh 800 times over.
+            self._build_options_cell(row, name)
+        self._sync_options_cell(name, value)
         self._paint_param_row(name)
         self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
         self._update_pending_label()
@@ -6896,6 +6972,110 @@ class GroundControlStation(QMainWindow):
         except (TypeError, ValueError):
             return str(value)
 
+    def _build_options_cell(self, row, name):
+        """Fill one row's Options cell from the parameter metadata.
+
+        Matches what Mission Planner shows: a dropdown where ArduPilot names
+        the settings, the plain numeric range where it only bounds them, the
+        bit labels for a bitmask, and nothing at all for a parameter the table
+        has never heard of. A dropdown offering no choices would be furniture,
+        not a control."""
+        meta = param_options(name)
+        choices = meta.get("v")
+        if choices:
+            combo = QComboBox()
+            combo.setStyleSheet(self._combo_style())
+            for choice, label in choices:
+                combo.addItem(param_option_label(choice, label), choice)
+            combo.setToolTip(
+                f"{name}: pick a setting to stage it, then Write Changes to "
+                "Vehicle")
+            combo.currentIndexChanged.connect(
+                functools.partial(self._on_param_option_picked, name))
+            self.param_table.setCellWidget(row, self.PCOL_OPTIONS, combo)
+            return
+
+        rng, bits = meta.get("r"), meta.get("b")
+        if rng:
+            text = f"{rng[0]}  {rng[1]}"
+            tip = f"{name} accepts {rng[0]} to {rng[1]}"
+            units = meta.get("u")
+            if units:
+                text += f"  {units}"
+                tip += f" {units}"
+        elif bits:
+            text = "  ".join(param_option_label(b, l) for b, l in bits)
+            tip = f"{name} is a bitmask - add the values of the bits you want"
+        else:
+            text, tip = "", ""
+        item = QTableWidgetItem(text)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)     # informational, not typed
+        item.setForeground(QColor(TEXT_MUTED))
+        if tip:
+            item.setToolTip(tip)
+        self.param_table.blockSignals(True)
+        self.param_table.setItem(row, self.PCOL_OPTIONS, item)
+        self.param_table.blockSignals(False)
+
+    def _sync_options_cell(self, name, value):
+        """Point the dropdown at the value the row is actually showing.
+
+        A value the metadata does not list gets its own entry rather than
+        snapping the dropdown to a neighbouring setting: showing 'Enabled'
+        for a parameter the aircraft reports as 7 would be a plain lie about
+        the vehicle."""
+        row = self.param_rows.get(name)
+        if row is None:
+            return
+        combo = self.param_table.cellWidget(row, self.PCOL_OPTIONS)
+        if not isinstance(combo, QComboBox):
+            return
+        try:
+            fvalue = float(value)
+        except (TypeError, ValueError):
+            return
+        index = -1
+        for i in range(combo.count()):
+            try:
+                if abs(float(combo.itemData(i)) - fvalue) < 1e-9:
+                    index = i
+                    break
+            except (TypeError, ValueError):
+                continue
+        self._param_options_updating = True
+        try:
+            if index < 0:
+                shown = self._fmt_param(fvalue)
+                combo.addItem(f"{shown}: not a listed setting", shown)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
+        finally:
+            self._param_options_updating = False
+
+    def _on_param_option_picked(self, name, index):
+        """Operator chose a setting. Write it into the Value cell and let the
+        existing edit path stage it - so a dropdown pick and a typed number
+        reach the vehicle by exactly one route, with one set of rules."""
+        if self._param_options_updating:
+            return
+        row = self.param_rows.get(name)
+        if row is None:
+            return
+        combo = self.param_table.cellWidget(row, self.PCOL_OPTIONS)
+        if not isinstance(combo, QComboBox):
+            return
+        choice = combo.itemData(index)
+        if choice is None:
+            return
+        try:
+            value = float(choice)
+        except (TypeError, ValueError):
+            return
+        # Deliberately NOT inside blockSignals: itemChanged is what stages the
+        # edit, paints the row gold and enables Write Changes to Vehicle.
+        self.param_table.setItem(row, self.PCOL_VALUE,
+                                 QTableWidgetItem(self._fmt_param(value)))
+
     def _paint_param_row(self, name):
         """Gold + bold marks a row whose Value differs from the vehicle's.
         The colour is the only thing separating 'I typed this' from 'the
@@ -6909,8 +7089,9 @@ class GroundControlStation(QMainWindow):
         self.param_table.blockSignals(True)
         if pending:
             self.param_table.setItem(
-                row, 1, QTableWidgetItem(self._fmt_param(self.pending_params[name])))
-        for col in (0, 1, 2):
+                row, self.PCOL_VALUE,
+                QTableWidgetItem(self._fmt_param(self.pending_params[name])))
+        for col in (self.PCOL_NAME, self.PCOL_VALUE, self.PCOL_ONVEH):
             item = self.param_table.item(row, col)
             if item is None:
                 continue
@@ -6937,7 +7118,7 @@ class GroundControlStation(QMainWindow):
         rows = ([only_row] if only_row is not None
                 else range(self.param_table.rowCount()))
         for row in rows:
-            item = self.param_table.item(row, 0)
+            item = self.param_table.item(row, self.PCOL_NAME)
             if item is None:
                 continue
             self.param_table.setRowHidden(
@@ -6948,10 +7129,10 @@ class GroundControlStation(QMainWindow):
         explicit act (Write Changes to Vehicle), so a mistyped digit or a
         stray keystroke in a table of 800 rows cannot silently re-tune the
         flight controller."""
-        if item.column() != 1:
+        if item.column() != self.PCOL_VALUE:
             return
         row = item.row()
-        name_item = self.param_table.item(row, 0)
+        name_item = self.param_table.item(row, self.PCOL_NAME)
         if name_item is None:
             return
         name = name_item.text()
@@ -6963,8 +7144,9 @@ class GroundControlStation(QMainWindow):
             # Put the last good value back, or the table would keep showing
             # text that will never be written anywhere.
             self.param_table.blockSignals(True)
-            self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(
-                self.pending_params.get(name, self.last_known_params.get(name, 0)))))
+            self.param_table.setItem(row, self.PCOL_VALUE, QTableWidgetItem(
+                self._fmt_param(self.pending_params.get(
+                    name, self.last_known_params.get(name, 0)))))
             self.param_table.blockSignals(False)
             return
         on_vehicle = self.last_known_params.get(name)
