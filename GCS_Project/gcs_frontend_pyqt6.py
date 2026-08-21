@@ -48,7 +48,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
-                          QPointF, QRect, QRectF, QSize)
+                          QPointF, QRect, QRectF)
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
@@ -3558,9 +3558,9 @@ class MissionPlannerWindow(QMainWindow):
     # because its names are the long ones (DO_GIMBAL_MANAGER_PITCHYAW).
     WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
                   ("Latitude", 72), ("Longitude", 72), ("Alt (m)", 48),
-                  ("Add", 34), ("Del", 34)]
+                  ("Del", 34)]
     (COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT,
-     COL_INSERT, COL_DELETE) = range(8)
+     COL_DELETE) = range(7)
 
     # Read-only cells still take part in selection and dragging - a row that
     # cannot be selected cannot be picked up, and the coordinate columns are
@@ -3607,8 +3607,8 @@ class MissionPlannerWindow(QMainWindow):
         heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         right.addWidget(heading)
 
-        hint = QLabel("Click the map to add a waypoint. Set its command in "
-                      "the Command column, + inserts one below, Del removes "
+        hint = QLabel("Click the map to add a waypoint, or use Add Waypoint "
+                      "below. Set its command in the Command column, - removes "
                       "it, and rows can be dragged to reorder the mission.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
@@ -3649,6 +3649,16 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
         self.wp_table.rowMoved.connect(self._move_waypoint)
         right.addWidget(self.wp_table, stretch=1)
+
+        # Sits directly under the command list: one click, one more waypoint
+        # on the end of the mission. The map is still the natural way to
+        # place a point, but a plan can now be grown without leaving the
+        # table - and the map cannot be clicked at all before it has loaded.
+        self.add_wp_btn = self._make_button("+   Add Waypoint",
+                                            self.append_waypoint)
+        self.add_wp_btn.setToolTip(
+            "Add a waypoint to the end of the mission")
+        right.addWidget(self.add_wp_btn)
 
         # ---- Home position (compact) --------------------------------------
         home_frame = QFrame()
@@ -3766,10 +3776,10 @@ class MissionPlannerWindow(QMainWindow):
         right_widget = QWidget()
         right_widget.setLayout(right)
         # 320 px fitted the original four-column table. The Command dropdown,
-        # the Delay column and the two row buttons need the extra width, or
-        # the command names - the whole point of that column - are elided to
-        # "DO_GIMBAL_MAN...".
-        right_widget.setFixedWidth(540)
+        # the Delay column and the row's remove button need the extra width,
+        # or the command names - the whole point of that column - are elided
+        # to "DO_GIMBAL_MAN...".
+        right_widget.setFixedWidth(510)
         layout.addWidget(right_widget)
 
         self.click_poll_timer = QTimer(self)
@@ -4093,6 +4103,40 @@ class MissionPlannerWindow(QMainWindow):
             f"Deleted {index + 1} {plan_command_label(gone['command'])} - "
             f"{len(self.waypoints)} left (Write to apply)")
 
+    def append_waypoint(self):
+        """The + button under the command list: one more waypoint on the end.
+
+        It reuses the insert placement, so a plan grown from the button walks
+        outward from the last point instead of stacking every new waypoint on
+        the same spot. An empty plan has nothing to walk from, so it starts at
+        home or the vehicle's fix - and says so rather than guessing if it has
+        neither."""
+        if self.waypoints:
+            before = len(self.waypoints)
+            self.insert_waypoint_below(before - 1)
+            if len(self.waypoints) > before:
+                # insert_waypoint_below reports an insertion; from this button
+                # it is an append, and the operator should read it as one.
+                self.status_label.setText(
+                    f"Added waypoint {len(self.waypoints)} - drag its marker "
+                    f"to place it (Write to apply)")
+            return
+        main = getattr(self, "main_app", None)
+        if self.home is not None:
+            lat, lon = self.home["lat"], self.home["lon"]
+        elif main is not None and getattr(main, "drone_lat", None) is not None:
+            lat, lon = main.drone_lat, main.drone_lon
+        else:
+            self.status_label.setText(
+                "No home or GPS fix yet - click the map to place the first "
+                "waypoint")
+            return
+        self.add_waypoint(lat, lon)
+        self.wp_table.selectRow(0)
+        self.status_label.setText(
+            "First waypoint added - drag its marker to place it "
+            "(Write to apply)")
+
     def insert_waypoint_below(self, row):
         """Add a waypoint between this row and the next.
 
@@ -4216,15 +4260,10 @@ class MissionPlannerWindow(QMainWindow):
                 self.wp_table.setItem(i, self.COL_ALT, alt_item)
 
                 self.wp_table.setCellWidget(
-                    i, self.COL_INSERT,
-                    self._row_button("Insert a waypoint below this one",
-                                     HIT_GOLD, self.insert_waypoint_below, i,
-                                     glyph="+"))
-                self.wp_table.setCellWidget(
                     i, self.COL_DELETE,
-                    self._row_button("Delete this waypoint",
+                    self._row_button("Remove this waypoint",
                                      HIT_RED, self.delete_waypoint, i,
-                                     icon=self._trash_icon(HIT_RED)))
+                                     glyph="\u2212"))
         finally:
             self.wp_table.blockSignals(False)
             self._table_updating = False
@@ -4252,49 +4291,15 @@ class MissionPlannerWindow(QMainWindow):
             functools.partial(self._on_wp_command_changed, row))
         return combo
 
-    @staticmethod
-    def _trash_icon(colour, size=13):
-        """A dustbin drawn with a pen rather than set as a character.
+    def _row_button(self, tip, colour, handler, row, glyph=""):
+        """The small per-row button. The row is bound at build time, which is
+        safe because every change to the list rebuilds the table, so a button
+        never outlives the row index it was made for.
 
-        The obvious alternative is the emoji, but that renders in whichever
-        emoji font the machine happens to carry - and as an empty box on one
-        that carries none. Drawn here it looks the same everywhere, and it
-        takes the colour it is asked for."""
-        scale = 2                      # drawn at 2x so it stays crisp
-        px = QPixmap(size * scale, size * scale)
-        px.fill(Qt.GlobalColor.transparent)
-        p = QPainter(px)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(colour))
-        pen.setWidthF(1.3 * scale)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-        w = h = size * scale
-
-        def line(x1, y1, x2, y2):
-            p.drawLine(int(w * x1), int(h * y1), int(w * x2), int(h * y2))
-
-        line(0.14, 0.30, 0.86, 0.30)          # lid
-        line(0.38, 0.30, 0.38, 0.15)          # handle
-        line(0.38, 0.15, 0.62, 0.15)
-        line(0.62, 0.15, 0.62, 0.30)
-        line(0.24, 0.34, 0.30, 0.88)          # body, tapering
-        line(0.76, 0.34, 0.70, 0.88)
-        line(0.30, 0.88, 0.70, 0.88)
-        line(0.44, 0.45, 0.45, 0.76)          # ribs
-        line(0.57, 0.45, 0.56, 0.76)
-        p.end()
-        px.setDevicePixelRatio(scale)
-        return QIcon(px)
-
-    def _row_button(self, tip, colour, handler, row, glyph="", icon=None):
-        """One of the small per-row buttons. The row is bound at build time,
-        which is safe because every change to the list rebuilds the table, so
-        a button never outlives the row index it was made for."""
+        The glyph is U+2212 MINUS SIGN, not a hyphen and not an emoji: it is
+        drawn full-width and centred by every standard font, so the control
+        looks the same on every machine."""
         btn = QPushButton(glyph)
-        if icon is not None:
-            btn.setIcon(icon)
-            btn.setIconSize(QSize(13, 13))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tip)
         btn.setFixedSize(22, 20)

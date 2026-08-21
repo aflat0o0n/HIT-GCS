@@ -510,10 +510,10 @@ Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .t
 
 ### 6.9 Mission planning (`MissionPlannerWindow`)
 
-Left: the Plan map. Right (540 px fixed): waypoint table (`#`, **Command**, **Delay**,
-Latitude, Longitude, Alt, **Add**, **Del** — Command, Delay and Alt are editable; lat/lon
-are set on the map), a compact HOME frame (Lat/Lon/Alt + Pick / Drone Pos / Set on
-Vehicle), then the button rows:
+Left: the Plan map. Right (510 px fixed): waypoint table (`#`, **Command**, **Delay**,
+Latitude, Longitude, Alt, **Del** — Command, Delay and Alt are editable; lat/lon are set on
+the map), an **+ Add Waypoint** button directly under it, a compact HOME frame (Lat/Lon/Alt
++ Pick / Drone Pos / Set on Vehicle), then the button rows:
 
 | Row | Buttons |
 | --- | --- |
@@ -572,18 +572,29 @@ emitting the signal. It updates only its own row's cells (and the markers, if th
 or lost a position). `self._table_updating` guards `_on_wp_table_edited` against the writes
 both paths make.
 
-#### Per-row tools: Del, Add, and drag-to-reorder
+#### Adding and removing waypoints, and drag-to-reorder
 
 | Control | Method | Behaviour |
 | --- | --- | --- |
-| **Del** (drawn dustbin) | `delete_waypoint(row)` | Discards that row. No confirm — the vehicle's mission is untouched until Write, same as the map's right-click delete. The status line **names the command removed**, so a mis-click on a long plan is visible rather than just a row count ticking down. |
-| **Add** (`+`) | `insert_waypoint_below(row)` | Inserts a plain `WAYPOINT` directly below, at the **midpoint of the leg it splits** (altitude averaged), so it lands on the path rather than somewhere to hunt for. With no following waypoint it offsets ~55 m north of the nearest positioned one. With no positioned waypoint anywhere it falls back to home, then the drone fix, then **refuses with a message** — never 0,0. |
+| **−** at the end of each row | `delete_waypoint(row)` | Removes that row. No confirm — the vehicle's mission is untouched until Write, same as the map's right-click delete. The status line **names the command removed**, so a mis-click on a long plan is visible rather than just a row count ticking down. |
+| **+ Add Waypoint** under the table | `append_waypoint()` | Adds one waypoint to the **end** of the mission per click. |
 | drag a row | `WaypointTable.rowMoved` → `_move_waypoint(src, dest)` | Reorders the mission. |
 
-Both buttons come from `_row_button()`, which binds the row at build time — safe only
-because every change rebuilds the whole table, so a button never outlives its index. The
-dustbin is painted in `_trash_icon()` with a `QPainter` rather than set as the emoji, whose
-glyph depends on whichever emoji font the machine carries.
+`insert_waypoint_below(row)` still exists and does the placement work: a plain `WAYPOINT`
+at the **midpoint of the leg it splits** (altitude averaged) so it lands on the path rather
+than somewhere to hunt for; with no following waypoint, ~55 m north of the nearest
+positioned one. `append_waypoint()` delegates to it with the last row, which is why
+repeated clicks walk outward instead of stacking every new point on one spot, then rewrites
+the status line — from that button it is an append, not an insert.
+
+**Nothing ever lands at 0,0.** Both paths fall back to home, then the drone's fix, and
+failing both they **say so and add nothing**. 0,0 is a real place in the Gulf of Guinea and
+exactly the waypoint that must never reach an aircraft.
+
+The row button comes from `_row_button()`, which binds the row at build time — safe only
+because every change rebuilds the whole table, so a button never outlives its index. Its
+glyph is `U+2212 MINUS SIGN`, not a hyphen and not an emoji: every standard font draws it
+full-width and centred, so the control looks the same on every machine.
 
 **Why the drag is intercepted.** `WaypointTable.dropEvent` does **not** let Qt perform the
 move. `InternalMove` copies item *data* between rows, and every row owns a `QComboBox` in
