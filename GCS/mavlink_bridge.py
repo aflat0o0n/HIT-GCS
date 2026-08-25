@@ -120,6 +120,114 @@ LOG_DIR = Path(os.environ.get("GCS_LOG_DIR",
 
 
 # ---------------------------------------------------------------------------
+# Takeoff items and the leg an operator draws underneath one
+# ---------------------------------------------------------------------------
+# ArduPilot's NAV_TAKEOFF and NAV_VTOL_TAKEOFF use only the ALTITUDE field of
+# their mission item. The lat/lon are ignored by the firmware: a QuadPlane
+# climbs vertically over wherever it lifted off, and a fixed-wing climbs on
+# its launch heading. The item is finished the moment the target altitude is
+# reached, and the vehicle then navigates to the NEXT item.
+#
+# So an operator who drops waypoint 1 on the map, sets it to TAKEOFF, and
+# drops waypoint 2 further out gets a mission that climbs at HOME and flies
+# straight to waypoint 2. The position placed for waypoint 1 is never flown,
+# even though the Plan map draws a marker and a leg there.
+#
+# The fix is the one a Mission Planner operator makes by hand: keep the
+# takeoff (it is what climbs) and follow it with a real navigation waypoint at
+# the position the takeoff was drawn on. The aircraft then climbs, flies to
+# waypoint 1, and carries on to waypoint 2 - the route that is on the screen.
+#
+# A takeoff with NO position (lat/lon 0, which is how Mission Planner writes
+# one) is left alone: there is nowhere to fly to, and inventing a leg at the
+# null island would be far worse than the bug this fixes.
+
+
+def _cmd_set(*names) -> set:
+    """MAV_CMD ids for these names, skipping any an older pymavlink lacks."""
+    out = set()
+    for name in names:
+        cmd = getattr(mavutil.mavlink, name, None)
+        if cmd is not None:
+            out.add(int(cmd))
+    return out
+
+
+TAKEOFF_CMDS = _cmd_set("MAV_CMD_NAV_TAKEOFF", "MAV_CMD_NAV_VTOL_TAKEOFF")
+
+# Items the vehicle actually flies TO. Used only to recognise a leg that is
+# already there, so expanding a plan twice cannot stack duplicate waypoints.
+_NAV_LEG_CMDS = _cmd_set(
+    "MAV_CMD_NAV_WAYPOINT", "MAV_CMD_NAV_SPLINE_WAYPOINT",
+    "MAV_CMD_NAV_LOITER_TIME", "MAV_CMD_NAV_LOITER_TURNS",
+    "MAV_CMD_NAV_LOITER_UNLIM", "MAV_CMD_NAV_LOITER_TO_ALT",
+    "MAV_CMD_NAV_LAND", "MAV_CMD_NAV_VTOL_LAND",
+    "MAV_CMD_NAV_PAYLOAD_PLACE")
+
+# 1e-6 deg is ~0.11 m: below this two items are the same spot on the ground,
+# and well above the rounding a plan picks up going through the map or a
+# mission file.
+_SAME_POSITION_DEG = 1e-6
+
+
+def _wp_cmd(wp) -> int:
+    return int(wp.get("command", mavutil.mavlink.MAV_CMD_NAV_WAYPOINT))
+
+
+def _wp_has_position(wp) -> bool:
+    """True unless the item's lat/lon are the 0/0 'no position' placeholder."""
+    try:
+        lat, lon = float(wp.get("lat", 0) or 0), float(wp.get("lon", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return abs(lat) > _SAME_POSITION_DEG or abs(lon) > _SAME_POSITION_DEG
+
+
+def _same_position(a, b) -> bool:
+    try:
+        return (abs(float(a.get("lat", 0) or 0) - float(b.get("lat", 0) or 0))
+                <= _SAME_POSITION_DEG
+                and abs(float(a.get("lon", 0) or 0)
+                        - float(b.get("lon", 0) or 0)) <= _SAME_POSITION_DEG)
+    except (TypeError, ValueError):
+        return False
+
+
+def expand_takeoff_legs(waypoints: list) -> list:
+    """Give every positioned takeoff the waypoint the operator drew for it.
+
+    Returns a new list of shallow copies. A takeoff that carries a real
+    lat/lon gains a NAV_WAYPOINT at that same position, altitude and frame
+    immediately after it, so the aircraft flies there instead of skipping to
+    the next item. Idempotent: a takeoff already followed by a leg to its own
+    position is left untouched, so re-uploading a plan (or a plan read back
+    off the vehicle) never stacks duplicates.
+
+    The added item's params are ZEROED rather than copied: param1 of a takeoff
+    is the minimum pitch angle, and on a waypoint the same field is a hold
+    time - carrying it across would park the aircraft there for that many
+    seconds.
+    """
+    out = []
+    for i, wp in enumerate(waypoints):
+        out.append(dict(wp))
+        if _wp_cmd(wp) not in TAKEOFF_CMDS or not _wp_has_position(wp):
+            continue
+        nxt = waypoints[i + 1] if i + 1 < len(waypoints) else None
+        if (nxt is not None and _wp_cmd(nxt) in _NAV_LEG_CMDS
+                and _same_position(nxt, wp)):
+            continue        # the leg is already in the plan
+        out.append({
+            "lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"],
+            "command": mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+            "frame": wp.get("frame",
+                            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT),
+            "param1": 0, "param2": 0, "param3": 0, "param4": 0,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
 # MAVLink bridge core (thread-based; FastAPI talks to it via asyncio bridges)
 # ---------------------------------------------------------------------------
 class Bridge:
@@ -710,10 +818,20 @@ class Bridge:
         ArduPilot manages it, so we prepend a dummy home item. Fence and
         rally lists have no home item — items upload as given (fence
         vertices use command NAV_FENCE_* with param1 = vertex count;
-        rally points use NAV_RALLY_POINT — supplied by the caller)."""
+        rally points use NAV_RALLY_POINT — supplied by the caller).
+
+        For kind="mission" every positioned TAKEOFF is given the navigation
+        leg the operator drew for it (see expand_takeoff_legs above), so the
+        aircraft flies to the takeoff marker instead of climbing at home and
+        skipping straight to the next waypoint."""
         if not self.connected:
             raise ConnectionError("Not connected")
         mt = self._MISSION_TYPES[kind]
+        planned = list(waypoints)
+        # A positioned TAKEOFF gets the leg the operator drew under it. Fence
+        # and rally lists carry no takeoff and are uploaded exactly as given.
+        waypoints = (expand_takeoff_legs(planned) if kind == "mission"
+                     else planned)
         items = []
         if kind == "mission":
             # seq 0 = home placeholder, then user waypoints
@@ -778,7 +896,8 @@ class Bridge:
                     ok = msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED
                     return {"result": name, "accepted": ok,
                             "items_uploaded": sent,
-                            "waypoints": len(waypoints)}
+                            "waypoints": len(waypoints),
+                            "takeoff_legs_added": len(waypoints) - len(planned)}
             raise TimeoutError("Mission upload handshake timed out")
         finally:
             self._unsubscribe(q)

@@ -1258,7 +1258,8 @@ def build_plan_map_html():
 # (GCS/mavlink_bridge.Bridge), but exposes the SAME signals and queue_*
 # methods this GUI has always used - so the GUI code below is unchanged.
 # ---------------------------------------------------------------------------
-from mavlink_thread import MavlinkThread
+from mavlink_thread import (MavlinkThread, TAKEOFF_CMDS,
+                            expand_takeoff_legs)
 
 
 
@@ -4432,8 +4433,15 @@ class MissionPlannerWindow(QMainWindow):
         # on the map, so the markers and the path line are rebuilt.
         if was_drawn != waypoint_on_path(wp):
             self._redraw_markers()
+        # Say what a takeoff will really do here. The aircraft climbs where it
+        # stands - Write adds a waypoint at this marker so the position is
+        # still flown, instead of being skipped for the next one.
+        extra = ""
+        if int(cmd) in TAKEOFF_CMDS and waypoint_has_position(wp):
+            extra = (" - climbs on the spot, so Write adds a waypoint here "
+                     "to keep this leg")
         self.status_label.setText(
-            f"Waypoint {row + 1} set to {plan_command_label(cmd)} "
+            f"Waypoint {row + 1} set to {plan_command_label(cmd)}{extra} "
             "(Write to apply)")
 
     def _on_wp_table_edited(self, item):
@@ -4526,9 +4534,24 @@ class MissionPlannerWindow(QMainWindow):
         if not self.waypoints:
             self.status_label.setText("Add at least one waypoint first")
             return
+        # A TAKEOFF item only climbs: ArduPilot ignores its lat/lon, so a
+        # takeoff placed on waypoint 1 would fly the aircraft from home
+        # straight to waypoint 2. The engine adds the missing leg on upload;
+        # run the SAME expansion here just to count it, so the confirmation
+        # names the list that actually goes up rather than the plan before it.
+        to_upload = expand_takeoff_legs(self.waypoints)
+        added = len(to_upload) - len(self.waypoints)
+        note = ""
+        if added:
+            note = (
+                f"\n\n{added} waypoint(s) will be added automatically, one "
+                "under each TAKEOFF: a takeoff climbs where the aircraft "
+                "stands and the flight controller ignores its position, so "
+                "without them the aircraft would climb at home and fly "
+                "straight to the waypoint AFTER the takeoff.")
         reply = QMessageBox.question(
             self, "Confirm Write",
-            f"Write {len(self.waypoints)} waypoint(s) to the vehicle?\n\n"
+            f"Write {len(to_upload)} waypoint(s) to the vehicle?{note}\n\n"
             f"This replaces any mission currently on the vehicle.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )

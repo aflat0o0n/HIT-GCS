@@ -26,6 +26,22 @@ own map, so you can keep the Data tab's live view open behind it.
 - **Delete** a waypoint (`delete_waypoint`) or **Clear** the whole plan
   (`clear_waypoints`).
 
+### Takeoff waypoints
+
+Set a row's **Command** to `TAKEOFF` (or `VTOL_TAKEOFF`) and the aircraft climbs to that
+row's altitude — but it climbs **where it stands**: ArduPilot ignores a takeoff item's
+latitude and longitude. On its own that means a plan whose waypoint 1 is a takeoff lifts
+off at home and then flies straight to waypoint 2, skipping the spot waypoint 1 was
+placed on.
+
+**Write** handles this for you. Each takeoff that has a position on the map is uploaded
+followed by an ordinary waypoint at that same position and altitude, so the aircraft
+climbs, flies to waypoint 1, and carries on to waypoint 2 — the route drawn on the map.
+The confirmation dialog counts these added waypoints before you commit, and the status
+line reports them after the upload; **Read** shows them, because they are genuinely on
+the vehicle. Nothing is added to a takeoff that has no position, and a plan that already
+has a waypoint under its takeoff is uploaded unchanged.
+
 ---
 
 ## Home position
