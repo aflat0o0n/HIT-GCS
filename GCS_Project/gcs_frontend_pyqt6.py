@@ -4593,14 +4593,13 @@ class MissionPlannerWindow(QMainWindow):
         # names the list that actually goes up rather than the plan before it.
         to_upload = expand_takeoff_legs(self.waypoints)
         added = len(to_upload) - len(self.waypoints)
+        # One line, not a lecture. An operator reads this with a hand on the
+        # aircraft; the reason a takeoff needs its own leg is on the Plan
+        # status line when the command is picked, and in the user guide.
         note = ""
         if added:
-            note = (
-                f"\n\n{added} waypoint(s) will be added automatically, one "
-                "under each TAKEOFF: a takeoff climbs where the aircraft "
-                "stands and the flight controller ignores its position, so "
-                "without them the aircraft would climb at home and fly "
-                "straight to the waypoint AFTER the takeoff.")
+            note = (f"\n\nIncludes {added} added under TAKEOFF, "
+                    "so the takeoff point is flown.")
         reply = QMessageBox.question(
             self, "Confirm Write",
             f"Write {len(to_upload)} waypoint(s) to the vehicle?{note}\n\n"
