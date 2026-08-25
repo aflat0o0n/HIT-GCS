@@ -3606,8 +3606,12 @@ class MissionPlannerWindow(QMainWindow):
 
     # (header, fixed pixel width or None to stretch). Command stretches
     # because its names are the long ones (DO_GIMBAL_MANAGER_PITCHYAW).
+    # "Alt rel" is not a space saving: the home panel on this same screen
+    # shows an altitude AMSL (520 m at Taxila), and an unlabelled "Alt" of
+    # 50 next to an unlabelled "Alt" of 520 is read as two numbers in one
+    # datum. They are not - every item here is metres ABOVE HOME.
     WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
-                  ("Latitude", 72), ("Longitude", 72), ("Alt (m)", 48),
+                  ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
                   ("Del", 34)]
     (COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT,
      COL_DELETE) = range(7)
@@ -3672,6 +3676,12 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table = WaypointTable(0, len(self.WP_COLUMNS))
         self.wp_table.setHorizontalHeaderLabels(
             [c[0] for c in self.WP_COLUMNS])
+        alt_head = self.wp_table.horizontalHeaderItem(self.COL_ALT)
+        if alt_head is not None:
+            alt_head.setToolTip(
+                "Altitude in metres ABOVE HOME, not above sea level\n"
+                "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME panel below "
+                "shows home's own altitude, which is AMSL.")
         header = self.wp_table.horizontalHeader()
         for col, (_, width) in enumerate(self.WP_COLUMNS):
             if width is None:
@@ -3759,8 +3769,15 @@ class MissionPlannerWindow(QMainWindow):
         fields.addWidget(lon_lbl)
         self.home_lon_edit = _compact("--", 88)
         fields.addWidget(self.home_lon_edit)
-        alt_lbl = self._field_label("Alt"); alt_lbl.setStyleSheet(
+        # Labelled AMSL permanently, not just as placeholder text: the
+        # placeholder disappears the moment a home is read from the vehicle,
+        # which is exactly when the number (520.09 at Taxila) starts sitting
+        # next to waypoint altitudes of 50 in the table above it.
+        alt_lbl = self._field_label("Alt AMSL"); alt_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        alt_lbl.setToolTip(
+            "Home altitude above MEAN SEA LEVEL. Waypoint altitudes in the "
+            "table are measured from here, not from this number.")
         fields.addWidget(alt_lbl)
         self.home_alt_edit = _compact("m AMSL", 60)
         fields.addWidget(self.home_alt_edit)
@@ -3988,6 +4005,17 @@ class MissionPlannerWindow(QMainWindow):
             self.home_source_label.setText(f"{source} (not sent)")
             self.home_source_label.setStyleSheet(
                 f"color: {HIT_GOLD}; font-size: 9px; border: none;")
+        # The altitude tooltips quote home's AMSL figure, so a new home
+        # makes every one of them stale.
+        if self.waypoints:
+            self._table_updating = True
+            self.wp_table.blockSignals(True)
+            try:
+                for row, wp in enumerate(self.waypoints):
+                    self._set_alt_cell(row, wp)
+            finally:
+                self.wp_table.blockSignals(False)
+                self._table_updating = False
         if self.map_ready:
             self.map_view.page().runJavaScript(
                 f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
@@ -4305,9 +4333,7 @@ class MissionPlannerWindow(QMainWindow):
                     i, self.COL_COMMAND, self._make_command_combo(i, wp))
                 self._set_delay_cell(i, wp)
                 self._set_position_cells(i, wp)
-                alt_item = QTableWidgetItem(str(wp["alt"]))
-                alt_item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
-                self.wp_table.setItem(i, self.COL_ALT, alt_item)
+                self._set_alt_cell(i, wp)
 
                 self.wp_table.setCellWidget(
                     i, self.COL_DELETE,
@@ -4386,6 +4412,32 @@ class MissionPlannerWindow(QMainWindow):
                 "something else and is left as loaded")
             item.setForeground(QColor(TEXT_MUTED))
         self.wp_table.setItem(row, self.COL_DELAY, item)
+
+    def _set_alt_cell(self, row, wp):
+        """Altitude above home, with the sea-level equivalent on hover.
+
+        The operator plans in metres above the launch point, which is what
+        goes up the link. But home itself is reported AMSL - 520 m at Taxila -
+        so the two numbers on this screen are in different datums. Once a home
+        altitude is known, the tooltip states both, which is the one place the
+        arithmetic can be shown without cluttering the column."""
+        item = QTableWidgetItem(str(wp["alt"]))
+        item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+        try:
+            rel = float(wp["alt"])
+        except (TypeError, ValueError):
+            rel = None
+        if rel is None:
+            tip = "Altitude in metres above home"
+        elif self.home is not None:
+            tip = (f"{rel:g} m above home\n"
+                   f"= {self.home['alt'] + rel:.1f} m AMSL "
+                   f"(home is {self.home['alt']:.2f} m AMSL)")
+        else:
+            tip = (f"{rel:g} m above home - home altitude not known yet, "
+                   "so the sea-level equivalent cannot be shown")
+        item.setToolTip(tip)
+        self.wp_table.setItem(row, self.COL_ALT, item)
 
     def _set_position_cells(self, row, wp):
         """Lat/lon, blanked for commands that carry no position."""
