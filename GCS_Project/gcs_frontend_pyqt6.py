@@ -3474,6 +3474,40 @@ SUBWINDOW_FLAGS = (
 )
 
 
+# A window asks for its DESIGN size; the screen decides what it gets. The
+# sizes below were chosen on a large monitor, and on a 1366x768 laptop - with
+# the app's own 1.2 UI scale on top - a 1100x700 request lands taller than the
+# desktop, so the operator drags and resizes the Plan window every time it is
+# opened. Clamping to the available geometry (which already excludes the
+# taskbar) and centring means it opens usable on whatever it lands on.
+SCREEN_MARGIN_W = 60
+SCREEN_MARGIN_H = 80
+
+
+def screen_of(win, ref=None):
+    """The screen this window will appear on, preferring the one `ref` is on."""
+    for candidate in (ref, win):
+        if candidate is not None:
+            scr = candidate.screen()
+            if scr is not None:
+                return scr
+    return QApplication.primaryScreen()
+
+
+def fit_to_screen(win, want_w, want_h, ref=None):
+    """Size `win` to at most the usable screen area, then centre it there."""
+    scr = screen_of(win, ref)
+    if scr is None:                       # no screen at all (headless probe)
+        win.resize(want_w, want_h)
+        return
+    avail = scr.availableGeometry()
+    w = max(320, min(want_w, avail.width() - SCREEN_MARGIN_W))
+    h = max(240, min(want_h, avail.height() - SCREEN_MARGIN_H))
+    win.resize(w, h)
+    win.move(avail.x() + (avail.width() - w) // 2,
+             avail.y() + (avail.height() - h) // 2)
+
+
 def present_window(win):
     """Bring a sub-window to the operator, from whatever state it is in.
 
@@ -3483,6 +3517,17 @@ def present_window(win):
         win.setWindowState(
             (win.windowState() & ~Qt.WindowState.WindowMinimized)
             | Qt.WindowState.WindowActive)
+    # The window may have been sized on a bigger monitor that is now
+    # unplugged, or moved to a smaller one. Only re-fit when it genuinely no
+    # longer fits: re-centring a window the operator has placed deliberately
+    # would be its own annoyance.
+    if not win.isMaximized() and not win.isFullScreen():
+        scr = screen_of(win)
+        if scr is not None:
+            avail = scr.availableGeometry()
+            if (win.width() > avail.width()
+                    or win.height() > avail.height()):
+                fit_to_screen(win, win.width(), win.height())
     win.show()
     win.raise_()
     win.activateWindow()
@@ -3530,7 +3575,7 @@ class ToolWindow(QMainWindow):
         # Unparented windows count towards "last window closed"; without this
         # the whole GCS would quit if this happened to be the last one shut.
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.resize(900, 620)
+        fit_to_screen(self, 900, 620, ref=main_app)
         self._force_close = False
         holder = QWidget()
         lay = QVBoxLayout(holder)
@@ -3576,6 +3621,63 @@ class WaypointTable(QTableWidget):
 
     rowMoved = pyqtSignal(int, int)     # source row, insertion point
 
+    # Qt's own drop indicator cannot say what this table actually does. It
+    # reports OnItem for everything except the outer 2 px of a row, and paints
+    # a BOX AROUND THE ROW - which reads as "drop onto this waypoint and
+    # replace it". The drop never does that: drop_row() inserts BETWEEN rows
+    # on the half-way rule. So Qt's indicator is switched off in the window
+    # that builds this table, and the real insertion point is drawn here.
+    _drop_slot = None
+
+    def dragMoveEvent(self, event):
+        super().dragMoveEvent(event)
+        if event.source() is not self:
+            return              # not a reorder; leave it to the base class
+        self.note_drop_at(event.position().toPoint())
+        event.accept()
+
+    def note_drop_at(self, pos):
+        """Remember where a drop here would land, and redraw the line."""
+        slot = self.drop_row(pos)
+        if slot != self._drop_slot:
+            self._drop_slot = slot
+            self.viewport().update()
+        return slot
+
+    def dragLeaveEvent(self, event):
+        self._clear_drop_slot()
+        super().dragLeaveEvent(event)
+
+    def _clear_drop_slot(self):
+        if self._drop_slot is not None:
+            self._drop_slot = None
+            self.viewport().update()
+
+    def _slot_y(self, slot):
+        """Screen y of the boundary a drop at `slot` would insert on."""
+        if self.rowCount() == 0:
+            return 0
+        if slot < self.rowCount():
+            return self.visualRect(self.model().index(slot, 0)).top()
+        return self.visualRect(
+            self.model().index(self.rowCount() - 1, 0)).bottom()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_slot is None:
+            return
+        y = max(1, min(self._slot_y(self._drop_slot),
+                       self.viewport().height() - 2))
+        painter = QPainter(self.viewport())
+        painter.setPen(QPen(QColor(HIT_GOLD), 2))
+        painter.drawLine(2, y, self.viewport().width() - 2, y)
+        # End caps: a bare line can be mistaken for a row separator, and the
+        # operator is deciding where a leg of the flight goes.
+        painter.drawLine(2, y - 3, 2, y + 3)
+        painter.drawLine(self.viewport().width() - 2, y - 3,
+                         self.viewport().width() - 2, y + 3)
+        painter.end()
+
     def drop_row(self, pos):
         """Which slot in the list a drop at `pos` means.
 
@@ -3594,6 +3696,7 @@ class WaypointTable(QTableWidget):
             super().dropEvent(event)
             return
         dest = self.drop_row(event.position().toPoint())
+        self._clear_drop_slot()
         event.setDropAction(Qt.DropAction.MoveAction)
         event.accept()
         self.rowMoved.emit(self.currentRow(), dest)
@@ -3633,7 +3736,7 @@ class MissionPlannerWindow(QMainWindow):
         self.setWindowFlags(SUBWINDOW_FLAGS)
         self.setWindowIcon(app_icon())
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.resize(1100, 700)
+        fit_to_screen(self, 1100, 700, ref=main_app)
         self.waypoints = []
         self._last_click_seq = 0
         self._last_drag_seq = 0
@@ -3701,7 +3804,9 @@ class MissionPlannerWindow(QMainWindow):
             QAbstractItemView.SelectionMode.SingleSelection)
         self.wp_table.setDragEnabled(True)
         self.wp_table.setAcceptDrops(True)
-        self.wp_table.setDropIndicatorShown(True)
+        # Off: WaypointTable draws its own insertion line, because Qt's
+        # indicator would box the row under the cursor and promise a swap.
+        self.wp_table.setDropIndicatorShown(False)
         self.wp_table.setDragDropOverwriteMode(False)
         self.wp_table.setDragDropMode(
             QAbstractItemView.DragDropMode.InternalMove)
@@ -5179,7 +5284,7 @@ class GroundControlStation(QMainWindow):
         super().__init__()
         self.setWindowTitle("HIT - Ground Control Station")
         self.setWindowIcon(app_icon())
-        self.resize(1300, 820)
+        fit_to_screen(self, 1300, 820)
         self.mav_thread = None
         self.map_ready = False
         self.current_layer = "street"
