@@ -121,11 +121,36 @@ xvfb-run -a -s "-screen 0 1920x1200x24" python tools/mission_flight_check.py
 valid 4-waypoint box at 50 m inside the offline tile coverage, in the Plan
 screen's own mission format.
 
-> **Ordering matters on a QuadPlane.** Takeoff must be sent in GUIDED —
-> ArduPlane rejects `NAV_TAKEOFF` in FBWA, and the app only *warns* about the
-> mode rather than switching it. And because the Plan screen writes every item
-> as `NAV_WAYPOINT`, a plan saved from this GCS has no takeoff item: AUTO from
-> the ground leaves a quadplane sitting on the pad. Take off first, then AUTO.
+> **Ordering matters on a QuadPlane.** A *GUIDED* takeoff must be sent in
+> GUIDED — ArduPlane rejects `NAV_TAKEOFF` in FBWA, and the app only *warns*
+> about the mode rather than switching it. A plan that carries its own takeoff
+> item needs none of that: set row 1's Command to `VTOL_TAKEOFF` in the Plan
+> screen, then arm in AUTO and the mission lifts off by itself.
+
+### Proving a takeoff waypoint is flown, not skipped
+
+A takeoff item has no position — ArduPilot uses only its altitude — so a plan
+whose waypoint 1 is a takeoff would climb at home and fly straight to
+waypoint 2 unless the GCS adds the missing leg (see
+[`expand_takeoff_legs`](../reference/mavlink-bridge-api.md#missions)).
+[`tools/takeoff_leg_flight.py`](../../tools/takeoff_leg_flight.py) flies that
+on the real firmware, twice, and measures how close the aircraft came to each
+planned waypoint:
+
+```bash
+# fresh SITL for each run, or run 2 starts wherever run 1 landed
+python tools/takeoff_leg_flight.py fixed  out/     # engine as shipped
+python tools/takeoff_leg_flight.py prefix out/     # expansion disabled
+```
+
+Position comes from a second MAVLink link (SERIAL1, tcp 5761) that never
+touches the GCS. On the Taxila circuit the difference is unambiguous: with the
+expansion disabled the aircraft's closest approach to waypoint 1 is ~342 m;
+with the engine as shipped it is ~37 m, which is ArduPlane cutting the corner
+at `WP_RADIUS`. Each run writes a `flight_<mode>.json` with the full track.
+
+The bench equivalent, needing no SITL at all, is
+[`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py).
 
 ---
 
