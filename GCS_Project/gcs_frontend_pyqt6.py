@@ -3697,7 +3697,14 @@ class WaypointTable(QTableWidget):
             return
         dest = self.drop_row(event.position().toPoint())
         self._clear_drop_slot()
-        event.setDropAction(Qt.DropAction.MoveAction)
+        # NOT MoveAction. Qt's startDrag() cleans up after a move it believes
+        # it performed: when drag.exec() returns MoveAction it deletes the
+        # source row from the view. This table does not work that way - the
+        # window rebuilds it from self.waypoints - so that cleanup ran AFTER
+        # the rebuild and quietly removed one row from the display. The plan
+        # still held every waypoint and Write still uploaded them, so the
+        # operator saw a mission one leg shorter than the one that would fly.
+        event.setDropAction(Qt.DropAction.CopyAction)
         event.accept()
         self.rowMoved.emit(self.currentRow(), dest)
 
@@ -3808,8 +3815,15 @@ class MissionPlannerWindow(QMainWindow):
         # indicator would box the row under the cursor and promise a swap.
         self.wp_table.setDropIndicatorShown(False)
         self.wp_table.setDragDropOverwriteMode(False)
+        # DragDrop, not InternalMove. InternalMove forces MoveAction as the
+        # ONLY action a drop may take, which makes Qt clean up after itself by
+        # deleting the row it believes it moved - a row this window has
+        # already rebuilt from self.waypoints. The table then showed one
+        # waypoint fewer than the plan actually held, while Write still
+        # uploaded them all. In DragDrop mode the drop can answer CopyAction
+        # (see WaypointTable.dropEvent) and Qt deletes nothing.
         self.wp_table.setDragDropMode(
-            QAbstractItemView.DragDropMode.InternalMove)
+            QAbstractItemView.DragDropMode.DragDrop)
         self.wp_table.itemChanged.connect(self._on_wp_table_edited)
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
         self.wp_table.rowMoved.connect(self._move_waypoint)

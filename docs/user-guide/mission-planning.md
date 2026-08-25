@@ -25,6 +25,11 @@ own map, so you can keep the Data tab's live view open behind it.
 - **Select** a table row to highlight the matching marker (`_on_wp_selected`).
 - **Delete** a waypoint (`delete_waypoint`) or **Clear** the whole plan
   (`clear_waypoints`).
+- **Drag a row** by its number, latitude or longitude cell to change the order the
+  mission flies (`_move_waypoint`). A gold line shows where the row will land — it drops
+  *between* rows, never onto one, so nothing is ever replaced. The command, altitude and
+  parameters travel with the row. `tools/waypoint_drag_check.py` exercises this with a
+  real mouse.
 
 ### Takeoff waypoints
 
