@@ -27,7 +27,8 @@ clears and the message is on the status line when you open it again.
 ### Add waypoints
 
 - **Click the map** to drop a waypoint at that point (`add_waypoint`, default altitude
-  20 m).
+  20 m), or press the small **+** under the table to add one on the end
+  (`append_waypoint`).
 - Waypoints appear in an **editable table** (`_refresh_wp_table`) with sequence,
   latitude, longitude, and altitude columns.
 

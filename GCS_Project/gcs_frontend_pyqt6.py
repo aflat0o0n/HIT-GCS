@@ -3897,9 +3897,10 @@ class MissionPlannerWindow(QMainWindow):
         heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         right.addWidget(heading)
 
-        hint = QLabel("Click the map to add a waypoint, or use Add Waypoint "
-                      "below. Set its command in the Command column, - removes "
-                      "it, and rows can be dragged to reorder the mission.")
+        hint = QLabel("Click the map to add a waypoint, or \u002b under the "
+                      "table. Set its command in the Command column, "
+                      "\u2212 removes it, and rows can be dragged to reorder "
+                      "the mission.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         right.addWidget(hint)
@@ -3967,15 +3968,26 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.rowMoved.connect(self._move_waypoint)
         right.addWidget(self.wp_table, stretch=1)
 
-        # Sits directly under the command list: one click, one more waypoint
-        # on the end of the mission. The map is still the natural way to
-        # place a point, but a plan can now be grown without leaving the
-        # table - and the map cannot be clicked at all before it has loaded.
-        self.add_wp_btn = self._make_button("+   Add Waypoint",
-                                            self.append_waypoint)
-        self.add_wp_btn.setToolTip(
-            "Add a waypoint to the end of the mission")
-        right.addWidget(self.add_wp_btn)
+        # One click, one more waypoint on the end of the mission. The map is
+        # still the natural way to place a point, but a plan can be grown
+        # without leaving the table - and the map cannot be clicked at all
+        # before it has loaded.
+        #
+        # Same size and styling as the row's own remove button, and indented
+        # to sit under the Command column, so + and - read as the pair they
+        # are. It was a full-width banner before, which gave the commonest
+        # action on the screen more weight than Write.
+        self.add_wp_btn = self._glyph_button(
+            "\u002b", "Add a waypoint to the end of the mission", HIT_GOLD)
+        self.add_wp_btn.clicked.connect(
+            lambda _checked=False: self.append_waypoint())
+        add_row = QHBoxLayout()
+        add_row.setContentsMargins(0, 2, 0, 2)
+        # The "#" column is 26 px; line the + up with the Command header.
+        add_row.addSpacing(self.WP_COLUMNS[self.COL_INDEX][1] + 2)
+        add_row.addWidget(self.add_wp_btn)
+        add_row.addStretch()
+        right.addLayout(add_row)
 
         # ---- Home position (compact) --------------------------------------
         home_frame = QFrame()
@@ -4679,14 +4691,12 @@ class MissionPlannerWindow(QMainWindow):
             functools.partial(self._on_wp_command_changed, row))
         return combo
 
-    def _row_button(self, tip, colour, handler, row, glyph=""):
-        """The small per-row button. The row is bound at build time, which is
-        safe because every change to the list rebuilds the table, so a button
-        never outlives the row index it was made for.
+    def _glyph_button(self, glyph, tip, colour):
+        """A small square button carrying one character.
 
-        The glyph is U+2212 MINUS SIGN, not a hyphen and not an emoji: it is
-        drawn full-width and centred by every standard font, so the control
-        looks the same on every machine."""
+        The glyphs are U+2212 MINUS SIGN and U+002B PLUS SIGN, not hyphens and
+        not emoji: both are drawn full-width and centred by every standard
+        font, so the controls look the same on every machine."""
         btn = QPushButton(glyph)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tip)
@@ -4704,6 +4714,13 @@ class MissionPlannerWindow(QMainWindow):
             f" border-color: {colour}; }}"
             f"QPushButton:pressed {{ background-color: rgba({rgb}, 0.40); }}"
         )
+        return btn
+
+    def _row_button(self, tip, colour, handler, row, glyph=""):
+        """The small per-row button. The row is bound at build time, which is
+        safe because every change to the list rebuilds the table, so a button
+        never outlives the row index it was made for."""
+        btn = self._glyph_button(glyph, tip, colour)
         # clicked() carries a checked flag; swallow it and keep the bound row.
         btn.clicked.connect(lambda _checked=False, r=row: handler(r))
         return btn
