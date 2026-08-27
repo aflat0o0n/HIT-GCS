@@ -152,6 +152,22 @@ at `WP_RADIUS`. Each run writes a `flight_<mode>.json` with the full track.
 The bench equivalent, needing no SITL at all, is
 [`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py).
 
+### The whole Plan screen, then a flight
+
+[`tools/plan_screen_acceptance.py`](../../tools/plan_screen_acceptance.py) is the
+end-to-end one: it drives the panel, the floating **+**, a drag reorder (real X11 mouse
+events via `xdotool`), the takeoff command, the Acc rad / Pass by columns, the altitude
+labelling, Write and Read — then arms in AUTO through the app's own controls and checks
+the vehicle flew to every item.
+
+```bash
+sudo apt-get install xdotool
+xvfb-run -a -s "-screen 0 1920x1200x24" python tools/plan_screen_acceptance.py
+```
+
+It writes `acceptance.json` (results, run log, the mission as read back, closest
+approach per item, full track) and a screenshot per phase. Start a fresh SITL first.
+
 ---
 
 ## End-to-end flight test
