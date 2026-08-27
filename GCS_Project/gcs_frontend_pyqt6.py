@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
-    QAbstractItemView,
+    QAbstractItemView, QSizePolicy,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
@@ -3609,6 +3609,110 @@ class ToolWindow(QMainWindow):
         _refresh_main_tabs(self.main_app)
 
 
+# Width of the strip that collapses the waypoint panel. Narrow enough that
+# the map keeps the space, wide enough to be an easy mouse target.
+PANEL_HANDLE_W = 20
+
+
+class PanelHandle(QPushButton):
+    """The slim strip between the waypoint panel and the Plan map.
+
+    Clicking it collapses the panel so the map has the whole window, and
+    clicks it back. It is always visible - a panel that can be hidden needs
+    a way back that is on screen, not in a menu - and when collapsed it says
+    what is behind it rather than leaving a bare arrow.
+
+    The status line lives inside the panel, so a message that arrives while
+    the panel is collapsed would go unseen. Rather than pop the panel open
+    under the operator's hands, the strip shows a dot and carries the text in
+    its tooltip until the panel is opened again."""
+
+    LABEL = "MISSION WAYPOINTS"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedWidth(PANEL_HANDLE_W)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed,
+                           QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFlat(True)
+        self._collapsed = False
+        self._hover = False
+        self._unread = False
+        self._refresh_tip()
+
+    # ----- state -----
+    def set_collapsed(self, collapsed):
+        self._collapsed = bool(collapsed)
+        if not self._collapsed:
+            self._unread = False
+        self._refresh_tip()
+        self.update()
+
+    def flag_unread(self, text):
+        """A status message arrived while the panel was hidden."""
+        if not self._collapsed:
+            return
+        self._unread = True
+        self.setToolTip(f"{self.LABEL.title()}: {text}\n\nClick to show the panel")
+        self.update()
+
+    def _refresh_tip(self):
+        self.setToolTip("Show the waypoint panel" if self._collapsed
+                        else "Hide the waypoint panel and give the map the "
+                             "whole window")
+
+    # ----- painting -----
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        painter.fillRect(0, 0, w, h, QColor(PANEL))
+        painter.setPen(QPen(QColor(PANEL_EDGE), 1))
+        painter.drawLine(0, 0, 0, h)
+        painter.drawLine(w - 1, 0, w - 1, h)
+
+        ink = QColor(HIT_GOLD) if self._hover else QColor(TEXT_MUTED)
+        painter.setPen(QPen(ink, 2, cap=Qt.PenCapStyle.RoundCap,
+                            join=Qt.PenJoinStyle.RoundJoin))
+        # Chevron points the way the panel will go: left to hide it, right to
+        # bring it back.
+        cx, cy, arm = w / 2.0, 16.0, 3.5
+        tip = cx + arm if self._collapsed else cx - arm
+        back = cx - arm if self._collapsed else cx + arm
+        painter.drawLine(QPointF(back, cy - arm), QPointF(tip, cy))
+        painter.drawLine(QPointF(tip, cy), QPointF(back, cy + arm))
+
+        if self._collapsed:
+            painter.save()
+            painter.translate(w / 2.0, h / 2.0)
+            painter.rotate(-90)
+            font = painter.font()
+            font.setPointSize(8)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(ink)
+            painter.drawText(QRectF(-h / 2.0, -w / 2.0, h, w),
+                             int(Qt.AlignmentFlag.AlignCenter), self.LABEL)
+            painter.restore()
+            if self._unread:
+                painter.setBrush(QColor(HIT_GOLD))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(w / 2.0, h - 14.0), 3.5, 3.5)
+        painter.end()
+
+
 class WaypointTable(QTableWidget):
     """The Plan screen's waypoint table, with rows that reorder by dragging.
 
@@ -3959,14 +4063,21 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         right.addWidget(self.status_label)
 
-        right_widget = QWidget()
-        right_widget.setLayout(right)
+        self.wp_panel = QWidget()
+        self.wp_panel.setLayout(right)
+        right_widget = self.wp_panel
         # 320 px fitted the original four-column table. The Command dropdown,
         # the Delay column and the row's remove button need the extra width,
         # or the command names - the whole point of that column - are elided
         # to "DO_GIMBAL_MAN...".
         right_widget.setFixedWidth(510)
-        layout.addWidget(right_widget)
+        # The panel docks on the LEFT of the map, with a strip between them
+        # that collapses it. insertWidget rather than addWidget because the
+        # map was added to this layout further up, while it was being built.
+        self.panel_handle = PanelHandle()
+        self.panel_handle.clicked.connect(self.toggle_waypoint_panel)
+        layout.insertWidget(0, right_widget)
+        layout.insertWidget(1, self.panel_handle)
 
         self.click_poll_timer = QTimer(self)
         self.click_poll_timer.timeout.connect(self._poll_map_click)
@@ -3974,6 +4085,15 @@ class MissionPlannerWindow(QMainWindow):
         # hides it rather than destroying it, so without this the planner
         # would keep querying the web view 2.5 times a second forever - for
         # clicks that cannot happen, on the flight-critical machine.
+
+    # ----- the collapsing waypoint panel ---------------------------------
+    def toggle_waypoint_panel(self):
+        self.set_waypoint_panel_visible(not self.wp_panel.isVisible())
+
+    def set_waypoint_panel_visible(self, visible):
+        """Show or hide the panel. The map keeps whatever space is left."""
+        self.wp_panel.setVisible(bool(visible))
+        self.panel_handle.set_collapsed(not visible)
 
     # ----- window lifecycle ----------------------------------------------
     def showEvent(self, event):
@@ -4743,6 +4863,9 @@ class MissionPlannerWindow(QMainWindow):
 
     def on_mission_status(self, text):
         self.status_label.setText(text)
+        # The status line is inside the panel; if that is collapsed the
+        # message would never be seen. The handle carries it instead.
+        self.panel_handle.flag_unread(text)
 
     def on_mission_downloaded(self, waypoints):
         self.waypoints = waypoints

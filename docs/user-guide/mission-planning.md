@@ -6,6 +6,17 @@ The **Plan** tab opens the **Mission Planning window** (`MissionPlannerWindow`),
 dedicated editor for building, editing, and transferring waypoint missions. It has its
 own map, so you can keep the Data tab's live view open behind it.
 
+## The waypoint panel
+
+The waypoint table and the mission controls are docked down the **left** side, with the
+map filling the rest of the window. The slim strip between them collapses the panel
+(`toggle_waypoint_panel`) so the map has the whole window, and brings it back. It only
+moves when you click it — nothing auto-hides while you are planning.
+
+While the panel is collapsed the strip shows what is behind it, and a gold dot if a
+status message arrived meanwhile (the status line lives inside the panel); the dot
+clears and the message is on the status line when you open it again.
+
 ---
 
 ## Building a mission
