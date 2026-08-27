@@ -3743,6 +3743,9 @@ class WaypointTable(QTableWidget):
     also what keeps the map markers and the row numbers in step."""
 
     rowMoved = pyqtSignal(int, int)     # source row, insertion point
+    # Anything that moves the cells under the floating + button: a resize, a
+    # scroll, a column that changed width.
+    viewportChanged = pyqtSignal()
 
     # Qt's own drop indicator cannot say what this table actually does. It
     # reports OnItem for everything except the outer 2 px of a row, and paints
@@ -3751,6 +3754,22 @@ class WaypointTable(QTableWidget):
     # on the half-way rule. So Qt's indicator is switched off in the window
     # that builds this table, and the real insertion point is drawn here.
     _drop_slot = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # A column changing width moves the cells sideways WITHOUT resizing
+        # the table, so resizeEvent never fires and the header has to say so
+        # itself - otherwise the floating + is left behind at the old x.
+        self.horizontalHeader().sectionResized.connect(
+            lambda *_: self.viewportChanged.emit())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewportChanged.emit()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.viewportChanged.emit()
 
     def dragMoveEvent(self, event):
         super().dragMoveEvent(event)
@@ -3765,6 +3784,11 @@ class WaypointTable(QTableWidget):
         if slot != self._drop_slot:
             self._drop_slot = slot
             self.viewport().update()
+            # The + floats in the empty space below the last row, which is
+            # exactly where a row is dropped to send it to the end. A button
+            # there would swallow that drop, so it gets out of the way for
+            # the duration of the drag.
+            self.viewportChanged.emit()
         return slot
 
     def dragLeaveEvent(self, event):
@@ -3775,6 +3799,7 @@ class WaypointTable(QTableWidget):
         if self._drop_slot is not None:
             self._drop_slot = None
             self.viewport().update()
+            self.viewportChanged.emit()
 
     def _slot_y(self, slot):
         """Screen y of the boundary a drop at `slot` would insert on."""
@@ -3977,17 +4002,18 @@ class MissionPlannerWindow(QMainWindow):
         # to sit under the Command column, so + and - read as the pair they
         # are. It was a full-width banner before, which gave the commonest
         # action on the screen more weight than Write.
+        # It floats INSIDE the table, on the empty row under the last one and
+        # in the Command column - where the next waypoint is about to appear.
+        # Its position is read off the table rather than hard-coded, so it
+        # follows the cells: down as rows are added, sideways if a column is
+        # added or resized, and with the content when the table scrolls.
         self.add_wp_btn = self._glyph_button(
             "\u002b", "Add a waypoint to the end of the mission", HIT_GOLD)
+        self.add_wp_btn.setParent(self.wp_table.viewport())
         self.add_wp_btn.clicked.connect(
             lambda _checked=False: self.append_waypoint())
-        add_row = QHBoxLayout()
-        add_row.setContentsMargins(0, 2, 0, 2)
-        # The "#" column is 26 px; line the + up with the Command header.
-        add_row.addSpacing(self.WP_COLUMNS[self.COL_INDEX][1] + 2)
-        add_row.addWidget(self.add_wp_btn)
-        add_row.addStretch()
-        right.addLayout(add_row)
+        self.wp_table.viewportChanged.connect(self._place_add_button)
+        self._place_add_button()
 
         # ---- Home position (compact) --------------------------------------
         home_frame = QFrame()
@@ -4667,6 +4693,29 @@ class MissionPlannerWindow(QMainWindow):
         finally:
             self.wp_table.blockSignals(False)
             self._table_updating = False
+        self._place_add_button()
+
+    def _place_add_button(self):
+        """Park the + on the empty row beneath the last waypoint."""
+        table, btn = self.wp_table, self.add_wp_btn
+        if table._drop_slot is not None:
+            btn.hide()          # a row is being dragged over this space
+            return
+        viewport = table.viewport()
+        rows = table.rowCount()
+        if rows:
+            bottom = (table.rowViewportPosition(rows - 1)
+                      + table.rowHeight(rows - 1))
+        else:
+            bottom = 0
+        x = table.columnViewportPosition(self.COL_COMMAND) + 2
+        y = bottom + 4
+        # A full table would push it out of sight; keep it reachable at the
+        # bottom edge instead, still under the Command column.
+        y = min(y, max(0, viewport.height() - btn.height() - 4))
+        btn.move(int(x), int(y))
+        btn.raise_()
+        btn.show()
 
     def _make_command_combo(self, row, wp):
         """The Command dropdown for one row. The current command is selected
