@@ -45,6 +45,21 @@ clears and the message is on the status line when you open it again.
   parameters travel with the row. `tools/waypoint_drag_check.py` exercises this with a
   real mouse.
 
+### Acceptance radius and pass-by
+
+Two columns match Mission Planner's, and edit the same mission-item parameters:
+
+| Column | Item field | Meaning |
+| --- | --- | --- |
+| **Acc rad** | `param2` | How close the aircraft must come for the waypoint to count as reached. `0` leaves it to the vehicle's own `WP_RADIUS`. |
+| **Pass by** | `param3` | `0` flies through the waypoint; a value lets the aircraft cut the corner at that radius. |
+
+Both are live on a **WAYPOINT** row and show `-` on every other command, because
+`param2` and `param3` mean those things on `NAV_WAYPOINT` and nothing else — on a
+`VTOL_TAKEOFF` `param2` is the front-transition heading, on a `LAND` it is the
+precision-land mode, and across the LOITER family `param3` is a loiter radius. On those
+rows the value is shown as `-`, left exactly as loaded, and cannot be typed over.
+
 ### Takeoff waypoints
 
 Set a row's **Command** to `TAKEOFF` (or `VTOL_TAKEOFF`) and the aircraft climbs to that

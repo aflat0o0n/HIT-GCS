@@ -381,6 +381,25 @@ PLAN_DELAY_CMDS = {
                  "CONDITION_DELAY"}
 }
 
+# param2 as an ACCEPTANCE RADIUS and param3 as a PASS-BY RADIUS are true of
+# NAV_WAYPOINT and nothing else in this list. The dialect's own parameter
+# descriptions are unambiguous about the near misses, and every one of them
+# would be a different instruction to the aircraft:
+#   VTOL_TAKEOFF param2  front transition heading
+#   LAND         param2  precision land mode
+#   LOITER_TO_ALT param2 loiter radius
+#   DELAY        param2  hour of day (UTC)
+#   LOITER_*     param3  loiter radius
+#   VTOL_LAND    param3  approach altitude
+#   DELAY        param3  minute of the hour
+# So both columns are live on a WAYPOINT row and show "-" everywhere else,
+# exactly as the Delay column does - the value is left as loaded, never
+# overwritten by a number typed into a column that does not apply.
+PLAN_ACCEPT_RADIUS_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS if label == "WAYPOINT"
+}
+PLAN_PASS_BY_CMDS = PLAN_ACCEPT_RADIUS_CMDS
+
 
 def plan_command_label(cmd):
     """Human name for a MAV_CMD, falling back to the raw number for a command
@@ -3825,10 +3844,11 @@ class MissionPlannerWindow(QMainWindow):
     # 50 next to an unlabelled "Alt" of 520 is read as two numbers in one
     # datum. They are not - every item here is metres ABOVE HOME.
     WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
+                  ("Acc rad", 58), ("Pass by", 58),
                   ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
                   ("Del", 34)]
-    (COL_INDEX, COL_COMMAND, COL_DELAY, COL_LAT, COL_LON, COL_ALT,
-     COL_DELETE) = range(7)
+    (COL_INDEX, COL_COMMAND, COL_DELAY, COL_ACC, COL_PASS,
+     COL_LAT, COL_LON, COL_ALT, COL_DELETE) = range(9)
 
     # Read-only cells still take part in selection and dragging - a row that
     # cannot be selected cannot be picked up, and the coordinate columns are
@@ -3898,6 +3918,18 @@ class MissionPlannerWindow(QMainWindow):
                 "Altitude in metres ABOVE HOME, not above sea level\n"
                 "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME panel below "
                 "shows home's own altitude, which is AMSL.")
+        for col, tip in (
+                (self.COL_ACC,
+                 "Acceptance radius in metres (param2): how close the "
+                 "aircraft\nmust come for the waypoint to count as reached. "
+                 "0 leaves it\nto the vehicle's own WP_RADIUS parameter."),
+                (self.COL_PASS,
+                 "Pass-by radius in metres (param3): 0 flies through the "
+                 "waypoint,\na value lets the aircraft cut the corner at "
+                 "that radius.")):
+            head = self.wp_table.horizontalHeaderItem(col)
+            if head is not None:
+                head.setToolTip(tip)
         header = self.wp_table.horizontalHeader()
         for col, (_, width) in enumerate(self.WP_COLUMNS):
             if width is None:
@@ -4096,7 +4128,10 @@ class MissionPlannerWindow(QMainWindow):
         # clicks that cannot happen, on the flight-critical machine.
 
     # ----- the collapsing waypoint panel ---------------------------------
-    PANEL_W = 510          # fits the Command names without eliding them
+    # Fits the Command names without eliding them, plus the two radius
+    # columns. The panel floats over the map, so this width costs map the
+    # operator can see only while the panel is open.
+    PANEL_W = 630
 
     def _place_panel(self):
         """Map edge to edge, panel and its handle pinned to the right."""
@@ -4608,6 +4643,7 @@ class MissionPlannerWindow(QMainWindow):
                 self.wp_table.setCellWidget(
                     i, self.COL_COMMAND, self._make_command_combo(i, wp))
                 self._set_delay_cell(i, wp)
+                self._set_radius_cells(i, wp)
                 self._set_position_cells(i, wp)
                 self._set_alt_cell(i, wp)
 
@@ -4715,6 +4751,35 @@ class MissionPlannerWindow(QMainWindow):
         item.setToolTip(tip)
         self.wp_table.setItem(row, self.COL_ALT, item)
 
+    def _set_radius_cells(self, row, wp):
+        """param2 and param3, live only where they are radii (see
+        PLAN_ACCEPT_RADIUS_CMDS). Elsewhere the cell reads "-" and is not
+        editable, so a number typed into it can never reach the aircraft as
+        a transition heading or a loiter radius."""
+        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
+        for col, key, live, name, tip in (
+                (self.COL_ACC, "param2", PLAN_ACCEPT_RADIUS_CMDS,
+                 "acceptance radius",
+                 "How close counts as reaching this waypoint, in metres.\n"
+                 "0 uses the vehicle's own WP_RADIUS."),
+                (self.COL_PASS, "param3", PLAN_PASS_BY_CMDS,
+                 "pass-by radius",
+                 "0 flies through the waypoint; a value lets the aircraft\n"
+                 "cut the corner at that radius, in metres.")):
+            if cmd in live:
+                item = QTableWidgetItem(
+                    f"{float(wp.get(key, 0) or 0):g}")
+                item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+                item.setToolTip(tip)
+            else:
+                item = QTableWidgetItem("-")
+                item.setFlags(self.CELL_FLAGS)
+                item.setToolTip(
+                    f"{plan_command_label(cmd)} has no {name} - its {key} "
+                    "means something else and is left as loaded")
+                item.setForeground(QColor(TEXT_MUTED))
+            self.wp_table.setItem(row, col, item)
+
     def _set_position_cells(self, row, wp):
         """Lat/lon, blanked for commands that carry no position."""
         if waypoint_has_position(wp):
@@ -4752,6 +4817,7 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.blockSignals(True)
         try:
             self._set_delay_cell(row, wp)
+            self._set_radius_cells(row, wp)
             self._set_position_cells(row, wp)
         finally:
             self.wp_table.blockSignals(False)
@@ -4792,6 +4858,18 @@ class MissionPlannerWindow(QMainWindow):
                 self._table_updating = True
                 try:
                     self._set_delay_cell(row, self.waypoints[row])
+                finally:
+                    self._table_updating = False
+        elif col in (self.COL_ACC, self.COL_PASS):
+            key = "param2" if col == self.COL_ACC else "param3"
+            try:
+                self.waypoints[row][key] = float(item.text())
+            except ValueError:
+                # Same rule as the Delay column: show what is stored, not
+                # what was mistyped.
+                self._table_updating = True
+                try:
+                    self._set_radius_cells(row, self.waypoints[row])
                 finally:
                     self._table_updating = False
 

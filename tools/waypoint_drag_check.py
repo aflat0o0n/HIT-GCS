@@ -91,8 +91,11 @@ def drag(plan, from_row, to_row, lower=True):
     """
     table = plan.wp_table
     viewport = table.viewport()
-    start = table.visualRect(table.model().index(from_row, 3))
-    target = table.visualRect(table.model().index(to_row, 3))
+    # Grab by the Latitude cell, named rather than numbered: a column added
+    # to the table would otherwise silently move what this picks up.
+    col = plan.COL_LAT
+    start = table.visualRect(table.model().index(from_row, col))
+    target = table.visualRect(table.model().index(to_row, col))
     p0 = viewport.mapToGlobal(start.center())
     if lower:
         y_end = viewport.mapToGlobal(target.bottomLeft()).y() - 3
