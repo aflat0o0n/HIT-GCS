@@ -8,10 +8,13 @@ own map, so you can keep the Data tab's live view open behind it.
 
 ## The waypoint panel
 
-The waypoint table and the mission controls are docked down the **left** side, with the
-map filling the rest of the window. The slim strip between them collapses the panel
-(`toggle_waypoint_panel`) so the map has the whole window, and brings it back. It only
-moves when you click it — nothing auto-hides while you are planning.
+The waypoint table and the mission controls are docked down the **right** side, floating
+**over** the map rather than taking space from it. The map is the full width of the
+window at all times, so collapsing the panel reveals what was underneath instead of
+resizing and re-centring the view — nothing on screen jumps.
+
+The slim strip beside the panel collapses it (`toggle_waypoint_panel`) and brings it
+back. It only moves when you click it — nothing auto-hides while you are planning.
 
 While the panel is collapsed the strip shows what is behind it, and a gold dot if a
 status message arrived meanwhile (the status line lives inside the panel); the dot

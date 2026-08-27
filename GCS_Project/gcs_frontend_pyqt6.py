@@ -3686,11 +3686,11 @@ class PanelHandle(QPushButton):
         ink = QColor(HIT_GOLD) if self._hover else QColor(TEXT_MUTED)
         painter.setPen(QPen(ink, 2, cap=Qt.PenCapStyle.RoundCap,
                             join=Qt.PenJoinStyle.RoundJoin))
-        # Chevron points the way the panel will go: left to hide it, right to
-        # bring it back.
+        # Chevron points the way the panel will travel: right to send it off
+        # the edge, left to pull it back over the map.
         cx, cy, arm = w / 2.0, 16.0, 3.5
-        tip = cx + arm if self._collapsed else cx - arm
-        back = cx - arm if self._collapsed else cx + arm
+        tip = cx - arm if self._collapsed else cx + arm
+        back = cx + arm if self._collapsed else cx - arm
         painter.drawLine(QPointF(back, cy - arm), QPointF(tip, cy))
         painter.drawLine(QPointF(tip, cy), QPointF(back, cy + arm))
 
@@ -3858,17 +3858,19 @@ class MissionPlannerWindow(QMainWindow):
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QHBoxLayout(central)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-        central.setStyleSheet(f"background-color: {BG};")
+        # No layout on the central widget: the map fills it and the waypoint
+        # panel floats OVER the map's right edge rather than taking space from
+        # it, so collapsing the panel does not resize the map underneath - the
+        # view never jumps, and the operator keeps the whole window of map
+        # whether the panel is open or shut. Same arrangement the Data screen
+        # uses for its own floating panels; geometry is set in _place_panel().
+        self.central = QWidget()
+        self.setCentralWidget(self.central)
+        self.central.setStyleSheet(f"background-color: {BG};")
 
-        self.map_view = QWebEngineView()
+        self.map_view = QWebEngineView(self.central)
         self.map_view.setHtml(build_plan_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
-        layout.addWidget(self.map_view, stretch=2)
 
         right = QVBoxLayout()
         heading = QLabel("MISSION WAYPOINTS")
@@ -4063,21 +4065,28 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         right.addWidget(self.status_label)
 
-        self.wp_panel = QWidget()
+        self.wp_panel = QWidget(self.central)
         self.wp_panel.setLayout(right)
+        # Named so the background applies to the panel itself and does not
+        # cascade into the table and buttons inside it. Near-opaque rather
+        # than solid: enough of the map shows through at the edges to read as
+        # a panel lying ON the map, without costing any legibility.
+        self.wp_panel.setObjectName("wpPanel")
+        self.wp_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        panel_rgb = ", ".join(str(int(PANEL.lstrip("#")[i:i + 2], 16))
+                              for i in (0, 2, 4))
+        self.wp_panel.setStyleSheet(
+            f"#wpPanel {{ background-color: rgba({panel_rgb}, 0.97);"
+            f" border-left: 1px solid {PANEL_EDGE}; }}")
+        right.setContentsMargins(10, 10, 10, 10)
         right_widget = self.wp_panel
         # 320 px fitted the original four-column table. The Command dropdown,
         # the Delay column and the row's remove button need the extra width,
         # or the command names - the whole point of that column - are elided
         # to "DO_GIMBAL_MAN...".
-        right_widget.setFixedWidth(510)
-        # The panel docks on the LEFT of the map, with a strip between them
-        # that collapses it. insertWidget rather than addWidget because the
-        # map was added to this layout further up, while it was being built.
-        self.panel_handle = PanelHandle()
+        self.panel_handle = PanelHandle(self.central)
         self.panel_handle.clicked.connect(self.toggle_waypoint_panel)
-        layout.insertWidget(0, right_widget)
-        layout.insertWidget(1, self.panel_handle)
+        self._place_panel()
 
         self.click_poll_timer = QTimer(self)
         self.click_poll_timer.timeout.connect(self._poll_map_click)
@@ -4087,17 +4096,45 @@ class MissionPlannerWindow(QMainWindow):
         # clicks that cannot happen, on the flight-critical machine.
 
     # ----- the collapsing waypoint panel ---------------------------------
+    PANEL_W = 510          # fits the Command names without eliding them
+
+    def _place_panel(self):
+        """Map edge to edge, panel and its handle pinned to the right."""
+        w, h = self.central.width(), self.central.height()
+        if w <= 0 or h <= 0:
+            return
+        self.map_view.setGeometry(0, 0, w, h)
+        self.map_view.lower()
+        # Never let the panel cover the whole window on a narrow screen.
+        panel_w = max(260, min(self.PANEL_W, w - PANEL_HANDLE_W - 40))
+        if self.wp_panel.isVisible():
+            self.wp_panel.setGeometry(w - panel_w, 0, panel_w, h)
+            self.panel_handle.setGeometry(
+                w - panel_w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+        else:
+            self.panel_handle.setGeometry(
+                w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+        self.wp_panel.raise_()
+        self.panel_handle.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_panel()
+
     def toggle_waypoint_panel(self):
         self.set_waypoint_panel_visible(not self.wp_panel.isVisible())
 
     def set_waypoint_panel_visible(self, visible):
-        """Show or hide the panel. The map keeps whatever space is left."""
+        """Show or hide the panel. The map underneath is untouched either
+        way - it is already the full width of the window."""
         self.wp_panel.setVisible(bool(visible))
         self.panel_handle.set_collapsed(not visible)
+        self._place_panel()
 
     # ----- window lifecycle ----------------------------------------------
     def showEvent(self, event):
         super().showEvent(event)
+        self._place_panel()
         self.click_poll_timer.start(400)
         # Heading is pushed only when it CHANGES by a couple of degrees, so a
         # window opened between two pushes would otherwise sit at 0 until the
