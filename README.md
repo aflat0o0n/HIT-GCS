@@ -27,7 +27,7 @@ python -m pip install PyQt6 PyQt6-WebEngine pymavlink pyserial
 ```
 
 ### Run the app
-
+ 
 From the repository root:
 
 ```bash
@@ -101,6 +101,9 @@ The complete wiki lives in [`docs/`](docs/Home.md). Start here:
 - **Development:** [Build & packaging](docs/development/build-and-packaging.md) ·
   [Testing with SITL](docs/development/testing-with-sitl.md)
 - [Troubleshooting](docs/troubleshooting.md)
+
+  rtsp://192.168.144.25:8554/video1
+
 
 ---
 

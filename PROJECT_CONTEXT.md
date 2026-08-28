@@ -1,0 +1,792 @@
+# HIT Integrated GCS — Complete Project Context
+
+**Purpose of this file.** A single self-contained briefing for an AI agent or model that
+has never seen this repository. It describes the whole system — architecture, every
+module, the UI layout, the exact colour theme, all data contracts between layers, the
+threading model, and the rules that must not be broken. Read this before changing code.
+
+**Authority.** Symbol names (classes, functions, signals, dict keys, JS functions) are
+authoritative. Line numbers are anchors as of 2026-08 and drift as the code changes —
+grep for the name, don't trust the number.
+
+**Not covered here:** ArduPilot/MAVLink protocol semantics. Upstream docs
+(ardupilot.org, mavlink.io) are the authority on vehicle behaviour.
+
+---
+
+## 1. What this project is
+
+A desktop **Ground Control Station** for ArduPilot / MAVLink vehicles, specialised for
+**VTOL / QuadPlane** aircraft, built by and for **Heavy Industries Taxila (HIT)**,
+Pakistan. One operator window: connect to a vehicle (real telemetry radio or Mission
+Planner SITL), watch live telemetry on a synthetic horizon and a map, fly the aircraft,
+plan and upload missions, read/write parameters, and view a video feed — all working
+**offline** in a field with no internet.
+
+- Language: **Python 3.10+**. GUI toolkit: **PyQt6** (+ PyQt6-WebEngine).
+- MAVLink: **pymavlink**. Optional service layer: **FastAPI + uvicorn**.
+- Video: **OpenCV (cv2)**, optionally **GStreamer**.
+- Maps: **Leaflet** (vendored locally) over locally-served raster tiles.
+- Target platform: Windows primarily (also Linux). Not mobile — see §14.
+
+Everything runs in **one process**: the PyQt6 GUI imports the MAVLink engine and drives
+it in-process. There is no server to start and no web page to open for normal use.
+
+---
+
+## 2. Repository layout
+
+```
+HIT-integrated-GCS/
+├── run.py                    # launcher — python run.py  (the normal entry point)
+├── HIT_GCS.bat               # Windows double-click launcher
+├── README.md                 # human-facing overview
+├── docs/                     # 19-file human-facing wiki (~1850 lines)
+├── GCS_Project/              # ===== FRONTEND =====
+│   ├── gcs_frontend_pyqt6.py # 4.7k lines — the entire GUI. The main file.
+│   ├── mavlink_thread.py     # Qt worker: signals/queue API over the Bridge
+│   ├── backend_link.py       # sys.path shim so GCS/ is importable
+│   ├── download_tiles.py     # offline tile downloader (standalone script)
+│   ├── download_leaflet.py   # fetches leaflet.js/.css into leaflet/
+│   ├── clean_bad_tiles.py    # deletes corrupt tiles
+│   ├── test_connection.py    # 21-line link smoke test
+│   ├── assets/               # hit_logo.png, horizon_sky.jpg, vtol.svg
+│   ├── leaflet/              # vendored leaflet.js + leaflet.css
+│   ├── map_tiles/            # ~399 MB pre-packed street/ + satellite/ tiles
+│   ├── camera_captures/      # photos/ and videos/ written at runtime
+│   └── Mission Planner/      # bundled MP config + SITL binaries (external tool)
+└── GCS/                      # ===== BACKEND =====
+    ├── mavlink_bridge.py     # 979 lines — THE MAVLINK ENGINE (class Bridge)
+    ├── GCS_backend_service.py# 480 lines — optional FastAPI REST + WebSocket
+    ├── backend_inprocess.py  # starts FastAPI on a daemon thread
+    ├── Drone_client.py       # Qt client that talks to the REST service over HTTP
+    ├── main.py               # entry point for the REST-variant packaged build
+    ├── GCS_launcher.py       # alternate launcher: spawns router + backend
+    ├── connect_dialog.py     # connection dialog for the REST variant
+    ├── test_flight.py        # end-to-end SITL flight test
+    ├── gcs.spec              # PyInstaller spec
+    ├── build_windows.bat / build_linux.sh
+    └── gcs_config.example.json
+```
+
+### File sizes (orientation — where the code actually lives)
+
+| File | Lines | Weight |
+| --- | ---: | --- |
+| `GCS_Project/gcs_frontend_pyqt6.py` | 4761 | 60% of the codebase. Everything UI. |
+| `GCS/mavlink_bridge.py` | 979 | The flight engine. |
+| `GCS/GCS_backend_service.py` | 480 | Optional REST wrapper. |
+| `GCS/Drone_client.py` | 352 | REST-variant client (not used by the desktop app). |
+| `GCS_Project/mavlink_thread.py` | 343 | GUI ⇄ engine adapter. |
+| everything else | < 200 each | support scripts. |
+
+---
+
+## 3. Architecture and process model
+
+### The normal (desktop) path — one process
+
+```
+run.py
+  └─ sys.path += GCS_Project/
+     └─ gcs_frontend_pyqt6.main()
+          ├─ QApplication
+          └─ GroundControlStation (QMainWindow)
+               ├─ LocalTileServer  → http://127.0.0.1:8765  (serves leaflet/, map_tiles/, assets/)
+               ├─ QWebEngineView   → Leaflet map HTML (built in-Python from a template)
+               ├─ CameraThread     → OpenCV / GStreamer frames
+               └─ MavlinkThread (QThread)          [GCS_Project/mavlink_thread.py]
+                    └─ Bridge (in-process)         [GCS/mavlink_bridge.py]
+                         └─ pymavlink → serial / TCP / UDP → flight controller
+```
+
+Import chain that makes the backend reachable from the frontend:
+
+```
+gcs_frontend_pyqt6.py:665   from mavlink_thread import MavlinkThread   # deliberate mid-file import
+mavlink_thread.py:29        import backend_link        # side effect: sys.path += ../GCS
+mavlink_thread.py:30        from mavlink_bridge import Bridge
+```
+
+`backend_link.py` searches sibling folders `GCS`, `HIL_GCS_v1.2`, `HIL_GCS` for
+`mavlink_bridge.py`, and honours the `HIT_GCS_BACKEND_DIR` environment variable as an
+override. It raises a fixable error message if the backend folder was moved.
+
+### The optional (REST) path — not used by the desktop GUI
+
+```
+GCS_backend_service.py (FastAPI)  --HTTP/WS-->  any client (Drone_client.py, browser, phone)
+        └─ Bridge  --MAVLink-->  flight controller
+```
+
+`mavlink_bridge.py` is the **single source of truth for flight logic**. The FastAPI
+service is a thin optional wrapper. Never fork engine logic into the service or the GUI.
+
+---
+
+## 4. `GCS/mavlink_bridge.py` — the MAVLink engine
+
+Pure pymavlink + threads. No Qt, no FastAPI, no HTTP. **Every command blocks until the
+flight controller's real acknowledgment and returns the actual result. Nothing is
+fire-and-forget.**
+
+### Module constants
+
+| Name | Default | Meaning |
+| --- | --- | --- |
+| `DEFAULT_CONNECTION` | `udp:127.0.0.1:14551` | env `GCS_CONNECTION` |
+| `DEFAULT_BAUD` | `115200` | env `GCS_BAUD` |
+| `ACK_TIMEOUT_S` | `3.0` | how long a command waits for COMMAND_ACK |
+| `HEARTBEAT_STALE_S` | `5.0` | link considered stale |
+| `HEARTBEAT_LOST_S` | `10.0` | supervisor reconnects after this silence |
+| `GCS_SOURCE_SYSTEM` | `254` | env `GCS_SOURCE_SYSTEM` |
+| `LOG_DIR` | env `GCS_LOG_DIR` | per-flight CSV logs |
+
+**Why source_system 254 and never 255:** 255 is Mission Planner's ID. Using it makes the
+FC or a router confuse this GCS with a Mission Planner running on the same link.
+
+### `class Bridge`
+
+State lives in `self.state`, a flat dict returned (copied) by `snapshot()`:
+
+```
+lat, lon, alt_rel, alt_amsl
+mode, armed
+roll, pitch, yaw
+groundspeed, airspeed, climb, throttle, heading
+wind_speed, wind_dir
+battery_v, battery_a, battery_pct
+gps_fix, gps_fix_name, satellites, hdop
+ekf_ok, ekf_flags
+vehicle          # "copter" | "plane" | "vtol"
+vtol_state       # "mc" | "fw" | "transition_to_fw" | "transition_to_mc" | "undefined"
+landed_state     # 1 = on ground, 2 = in air  (EXTENDED_SYS_STATE)
+current_wp, wp_dist
+home_lat, home_lon, home_alt
+last_heartbeat
+link_alive       # derived in snapshot()
+```
+
+### Public API
+
+| Method | Returns / notes |
+| --- | --- |
+| `connect(connection, baud=115200)` | Blocks up to 15 s for a heartbeat; raises `ConnectionError` if none. Hardens the UDP socket, pins the UDP peer, requests streams, starts the RX thread. |
+| `disconnect()` / `teardown()` | Closes the link; `_want_link=False` so the supervisor won't fight it. |
+| `start_supervisor(connection, baud)` | Auto-reconnect loop after `HEARTBEAT_LOST_S`. |
+| `snapshot()` | dict of current vehicle state (see above). |
+| `arm(bool)` | `{"accepted": bool, "result": str}` |
+| `set_mode(str)` / `set_mode_number(int)` | same ack shape |
+| `available_modes()` | modes valid for the connected vehicle family |
+| `takeoff(alt_m)`, `land()`, `rtl(vtol_land=False)` | ack shape |
+| `pause()`, `resume()` | ack shape |
+| `change_speed(speed_ms, airspeed=True)`, `change_altitude(alt_m)` | ack shape |
+| `goto(lat, lon, alt_m)` | GUIDED reposition |
+| `set_home(use_current, lat, lon, alt)` | **alt is AMSL** (DO_SET_HOME param7) |
+| `set_current_wp(seq)` | ack shape |
+| `vtol_transition(to_fixed_wing: bool)` | ack shape |
+| `mission_download(kind="mission")` | `list[dict]`, includes seq 0 (home) |
+| `mission_upload(waypoints, on_progress=None)` | `{"accepted","result","items_uploaded","waypoints"}` |
+| `mission_clear(kind="mission")` | `{"accepted","result"}` — MISSION_CLEAR_ALL |
+| `mission_start()` | begin AUTO |
+| `param_fetch_all(timeout_s=60, on_param=None)` | `{"count_received","count_expected","complete"}`; `on_param(name, value)` fires per parameter as it lands |
+| `param_get(name)`, `param_set(name, value)` | set is verified by read-back |
+| `events_since(seq)` | STATUSTEXT ring buffer (200 entries) |
+
+### Threading and locking
+
+- `_rx_loop` runs on a daemon thread and owns all message parsing → `self.state`.
+- `_lock` serialises outgoing sends.
+- `_subs` / `_subscribe()` / `_unsubscribe()` give mission and parameter protocol
+  handlers their own message queues so they don't race the RX loop.
+- Flight CSV logging starts on arm and stops on disarm (`_log_start` / `_log_stop`).
+
+### Platform hardening (do not remove)
+
+- `_harden_udp()` sets `SIO_UDP_CONNRESET` on Windows so an ICMP "port unreachable"
+  from a dead peer cannot kill the UDP socket.
+- `_pin_udp_peer()` pins outgoing packets to the peer that sent the first heartbeat.
+  Without it, shared-port UDP sends every command twice, which shows up as
+  `MAV_MISSION_INVALID_SEQUENCE` on mission upload.
+
+---
+
+## 5. `GCS_Project/mavlink_thread.py` — the GUI ⇄ engine adapter
+
+A `QThread` that owns a `Bridge`, polls `snapshot()` at **10 Hz**, and emits only
+**changed** fields. Its public contract is what the GUI is written against.
+
+### Signals
+
+| Signal | Payload |
+| --- | --- |
+| `telemetry(dict)` | changed fields only (see key list below) |
+| `position(float, float)` | lat, lon — emitted when lat/lon change |
+| `status(str)` | human-readable link/command status |
+| `mission_status(str)` | mission protocol progress and results |
+| `mission_downloaded(list)` | `[{"lat","lon","alt"}, ...]`, home (seq 0) stripped |
+| `mission_cleared(bool)` | True **only** when the vehicle acknowledged the erase |
+| `param_received(str, float)` | one parameter, streamed during a refresh |
+| `home_position(float, float, float)` | lat, lon, alt **AMSL** |
+
+### Queue API (thread-safe; the GUI calls these from the UI thread)
+
+`queue_arm(bool)` · `queue_set_mode(int)` · `queue_takeoff(float)` ·
+`queue_goto(lat, lon, alt)` · `queue_set_home(lat, lon, alt)` ·
+`queue_mission_upload(list)` · `queue_mission_download()` · `queue_mission_clear()` ·
+`queue_param_refresh()` · `queue_param_set(name, value)` · `stop()`
+
+Commands go into a `queue.Queue` and are executed by `_process_command_queue()` at the
+top of each 10 Hz tick, dispatched to `_do_*` handlers.
+
+### Telemetry dict keys (the exact contract `update_telemetry` reads)
+
+```
+hdop        float or "--"          gps          int satellites
+gps_fix     str (see GPS_FIX_TYPES) battery     int percent or "--"
+speed       float groundspeed      airspeed     float
+roll, pitch, heading  float degrees
+wind_speed, wind_dir  float
+vtol_state  int 0-4 (MAV_VTOL_STATE)
+mode        str      armed        bool
+home_lat, home_lon, home_alt   float or None
+lat, lon    float (only when a fix exists)
+alt         float relative        alt_amsl     float or None
+```
+
+Home fields are re-sent as a group whenever any one of them changes, so a partial
+update can never leave the Plan screen with a half-updated home.
+
+---
+
+## 6. `GCS_Project/gcs_frontend_pyqt6.py` — the GUI (the main file)
+
+Single module, ~4761 lines. Layout of the file, in order:
+
+| Region | Contents |
+| --- | --- |
+| 52–152 | Configuration constants + **colour theme** + ArduPilot mode tables + safety thresholds |
+| 155–173 | `LocalTileServer` |
+| 190–657 | Map HTML/JS templates and their builders |
+| 665 | `from mavlink_thread import MavlinkThread` (deliberate mid-file import) |
+| 678–1010 | `AttitudeIndicator` — the HUD, all QPainter |
+| 1013–1410 | Camera stack: GStreamer helpers, `GstProcessReader`, `CameraProbeThread`, `CameraThread` |
+| 1414–1575 | Overlay boxes and `CameraView` |
+| 1577–1908 | Floating-panel system: `FloatGlass`, `FloatingPanel`, `MapOverlayContainer` |
+| 1910–1968 | Window helpers: `app_icon`, `SUBWINDOW_FLAGS`, `present_window`, `_refresh_main_tabs` |
+| 1973–2031 | `ToolWindow` — hosts Parameter / Log as independent windows |
+| 2035–2665 | `MissionPlannerWindow` — the Plan screen |
+| 2667–2836 | Tile sources, terrain elevation, `TileDownloadThread` |
+| 2839–4699 | `GroundControlStation` — the main window (the bulk of the file) |
+| 4702–4760 | `_install_crash_guard`, `_set_windows_app_id`, `main()` |
+
+### 6.1 Configuration constants (top of file)
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `TILE_MIN_ZOOM` / `TILE_MAX_ZOOM` | 12 / 16 | zoom range with real tiles behind it |
+| `AUTO_TILE_DOWNLOAD` | `True` | download tiles on first run, no prompt |
+| `AUTO_TILE_SOURCE` | `"OpenStreetMap + Esri (no key)"` | key into `TILE_SOURCES` |
+| `AUTO_TILE_API_KEY` | `""` | only for keyed providers (e.g. MapTiler). No dialog by design. |
+| `AUTO_TILE_RETRIES` / `_RETRY_SECONDS` | 2 / 120 | field GCS may get connectivity minutes later |
+| `MAP_CENTER_LAT/LON` | 33.675, 72.95 | Taxila / Rawalpindi, Pakistan |
+| `LOCAL_TILE_PORT` | 8765 | the built-in HTTP server |
+| `COVERAGE_MIN/MAX_LAT/LON` | 33.55–33.80, 72.75–73.15 | **must match `download_tiles.py`** |
+| `MIN_SATS_FOR_ARM` | 6 | pre-arm check |
+| `MAX_HDOP_FOR_ARM` | 2.0 | pre-arm check |
+| `MIN_BATTERY_FOR_ARM` | 20 (%) | pre-arm check |
+| `DEFAULT_TAKEOFF_ALT_M` | `"10"` | prefilled in the Actions panel |
+| `HEARTBEAT_TIMEOUT_SECONDS` | 5 | link-loss threshold |
+
+**Mode tables.** `PLANE_MODES` maps ArduPilot **Plane/QuadPlane** custom_mode numbers to
+names (0 MANUAL … 25 LOITER_ALT_QLAND). `FLIGHT_MODE_NUMBERS` is the reverse.
+`MODE_LIST = ["QSTABILIZE","MANUAL","GUIDED","CRUISE","AUTO"]` is what the Flight Modes
+panel shows. **QuadPlane mode numbering is completely different from Copter's** — do not
+substitute Copter tables.
+
+### 6.2 The map layer (Leaflet in QWebEngineView)
+
+Two HTML templates, each a Python string with `__PLACEHOLDER__` tokens filled by
+`_fill_map_template()`: `__DRONE_GLYPH_FN__`, `__CENTER_LAT__`, `__CENTER_LON__`,
+`__PORT__`, `__MIN_ZOOM__`, `__MAX_ZOOM__`, `__COV_*__`.
+
+- `DATA_MAP_HTML_TEMPLATE` → `build_map_html()` — the Data screen map.
+- `PLAN_MAP_HTML_TEMPLATE` → `build_plan_map_html()` — the Plan screen map.
+- `DRONE_GLYPH_JS` is defined **once** and injected into both, so the two maps cannot
+  drift apart. The aircraft icon is `assets/vtol.svg`, served over the local tile server
+  (it is ~750 kB of path data; inlining it would put a copy in each map's HTML), drawn
+  nose-up at 0° so the CSS rotation angle *is* the compass heading.
+
+Tiles are loaded from `http://127.0.0.1:8765/map_tiles/{street|satellite}/{z}/{x}/{y}.{png|jpg}`.
+Leaflet itself is served from `http://127.0.0.1:8765/leaflet/`. Nothing hits the internet
+at runtime.
+
+#### Python → JavaScript API (called with `page().runJavaScript(...)`)
+
+| Function | Map | Purpose |
+| --- | --- | --- |
+| `setLayer('street'\|'satellite')` | both | switch base layer |
+| `updateDrone(lat, lon, hdg)` | both | move the aircraft marker, extend the trail |
+| `setDroneHeading(hdg)` | both | rotate the icon only |
+| `clearPath()` | data | wipe the flight trail (on connect) |
+| `addMissionWaypoint(index, lat, lon)` | data | draw a committed mission waypoint |
+| `clearMissionWaypoints()` | data | erase the mission overlay |
+| `addWaypointMarker(index, lat, lon)` | plan | draggable, numbered, right-click-deletable |
+| `clearWaypointMarkers()` | plan | erase all plan markers |
+| `recenter(lat, lon)` | plan | centre the planning map |
+| `setHomeMarker(lat, lon)` / `clearHomeMarker()` | plan | home marker |
+
+#### JavaScript → Python (polled, because QWebChannel is not used)
+
+| Read | Poller | Interval |
+| --- | --- | --- |
+| `activeLayer` (a JS variable) | `_poll_map_layer` → `_store_map_layer` | 1000 ms |
+| `getGotoRequest()` → JSON `{seq,lat,lon}` | `_poll_goto_request` → `_handle_goto_request` | 300 ms |
+| `getPlanEvents()` → JSON `{clickSeq,clickLat,clickLon,dragSeq,dragIndex,dragLat,dragLon,delSeq,delIndex}` | `MissionPlannerWindow._poll_map_click` → `_handle_plan_events` | 400 ms |
+
+Each event carries a monotonically increasing `seq`; Python stores the last one it saw
+(`_last_click_seq`, `_last_drag_seq`, `_last_del_seq`, `_last_goto_seq`) and ignores
+repeats. **This is the only mechanism for map→Python events — preserve the seq pattern.**
+
+### 6.3 `AttitudeIndicator` — the HUD
+
+A single `QWidget` drawn entirely in `paintEvent` (~260 lines of QPainter): artificial
+horizon, roll/pitch, compass strip, speed and altitude tapes, wind arrow, battery, GPS
+fix text, armed state, flight mode, VTOL state. Fed by `update_field(**kwargs)`; reset by
+`clear_all()`. Optionally composites `assets/horizon_sky.jpg` behind the horizon
+(`background_horizon_frac = 0.30` is where the horizon sits in that photo).
+
+Fixed instrument colours (deliberately **not** theme-swapped — real ADIs don't change
+sky/ground for day/night):
+
+| Constant | Value |
+| --- | --- |
+| `SKY_COLOR` | `QColor(40, 105, 175)` natural sky blue |
+| `GROUND_COLOR` | `QColor(87, 74, 40)` earthy brown |
+| `MARKER_COLOR` | `QColor(212, 176, 46)` gold aircraft symbol |
+| `ARMED_COLOR` | gold `(212,176,46)` |
+| `DISARMED_COLOR` | white |
+
+Theme-aware members read at construction: `LINE_COLOR = TEXT`, `BORDER_COLOR = PANEL_EDGE`,
+`TAPE_BG = PANEL` at alpha 215.
+
+**Rule: nothing in this widget is simulated. Every value comes from a real MAVLink
+message.** If a value is unknown it shows `--`, never a plausible-looking number.
+
+### 6.4 Camera stack
+
+| Piece | Role |
+| --- | --- |
+| `cv2_has_gstreamer()` | is OpenCV built with the GStreamer backend |
+| `gst_launch_path()` | path to `gst-launch-1.0`, if the runtime is installed |
+| `default_gst_pipeline(port=5600, codec="h264")` | the standard UDP downlink pipeline |
+| `GstProcessReader` | reads raw BGR frames from a `gst-launch-1.0` subprocess (fallback when cv2 lacks GStreamer); exposes `read()` like `cv2.VideoCapture` |
+| `CameraProbeThread` | tries every candidate source, best first, 2.5 s each; emits the first that produces frames |
+| `CameraThread` | the live capture worker; also handles snapshots and recording |
+| `CameraView` | the floating video widget: video label, status label, and a 30 px control strip (`STRIP_H = 30`) with ⚙ settings, Connect, 📷 photo, REC |
+
+**Source spec dict** — the shape passed around everywhere:
+
+```python
+{"kind": "usb",     "value": 0,                 "label": "USB camera 0"}
+{"kind": "network", "value": "rtsp://...",      "label": "network stream"}
+{"kind": "gst",     "value": "<pipeline>",      "label": "...", "width": 1280, "height": 720}
+```
+
+Auto-detect order (`camera_candidates()`): configured GStreamer pipeline → default
+H.264 then H.265 UDP pipelines on the configured port → configured network URL → USB
+indices 0,1,2. Auto-detect starts 1200 ms after the window appears; the operator is never
+asked first.
+
+Captures are written to `camera_captures/photos/` and `camera_captures/videos/`.
+
+### 6.5 Floating panel system
+
+`FloatingPanel` is a draggable, mouse-resizable container; `FloatGlass` is a transparent
+overlay that sits on top of it and catches mouse events **because a `QWebEngineView`
+swallows them**. The glass also paints the chrome: gold border, corner tag chip, resize
+handles.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `EDGE` | 10 px | grab band along each edge |
+| `CORNER` | 26 px | corner squares — the easiest resize target |
+| `CLICK_SLOP` | 5 px | movement still counting as a click, not a drag |
+| `WHEEL_STEP` | 1.12 | scale factor per mouse-wheel notch |
+
+`MapOverlayContainer` composes the Data screen: a full-size main view, a clickable
+picture-in-picture panel, the HUD panel, and two telemetry overlay boxes. Clicking the
+PiP calls `swap_views()` — map and camera trade places. `set_content(widget,
+reserve_bottom=N)` keeps the bottom N px (the camera's control strip) clickable.
+
+Corner tags: the PiP shows **"MAP"** when the camera is fullscreen; it shows **no tag**
+when it holds the camera, and the HUD panel has **no tag** — a video feed and an
+artificial horizon are self-evident and the chip only ate into the instrument.
+
+### 6.6 Windows
+
+All three sub-windows are **independent native top-level windows** — no Qt parent, so
+each gets its own Windows taskbar button, preview thumbnail and Alt-Tab entry.
+
+```python
+SUBWINDOW_FLAGS = (Qt.WindowType.Window
+                   | Qt.WindowType.WindowMinimizeButtonHint
+                   | Qt.WindowType.WindowMaximizeButtonHint
+                   | Qt.WindowType.WindowCloseButtonHint)
+```
+
+**Do not add `Qt.WindowType.Tool` and do not give them a Qt parent.** A tool-styled or
+owned window is skipped by the Windows taskbar (no button, no thumbnail) and Windows
+refuses to draw a minimize box on a tool frame. Because they are unparented, Python must
+hold the reference (`_tool_windows`, `mission_planner_window`), and each sets
+`WA_QuitOnClose = False` so closing one can never quit the GCS.
+
+| Window | Class | Opened by |
+| --- | --- | --- |
+| Parameters | `ToolWindow` (index 2) | Parameter tab button |
+| Event Log | `ToolWindow` (index 3) | Log tab button |
+| Mission Planning | `MissionPlannerWindow` | Plan tab button |
+
+`ToolWindow.closeEvent` **hides** rather than destroys, so the built content and its live
+signal wiring are reused on reopen; `_force_close = True` is set by the main window's
+`closeEvent` to let a real shutdown through. `present_window(win)` reopens a window from
+any state — it clears only the minimised bit, so a maximised window is not shrunk.
+
+### 6.7 `GroundControlStation` — the main window
+
+Title `HIT - Ground Control Station`, 1300×820. Structure:
+
+```
+┌ header (76 px) ─────────────────────────────────────────────────────────┐
+│ logo | HEAVY INDUSTRIES TAXILA / red rule / "Ground Control Station"     │
+│                          Type ▾ | [COM+Baud | IP+Port] | Day/Night       │
+├ tab bar (44 px) ────────────────────────────────────────────────────────┤
+│ Data  Plan  Parameter  Log            ● status | Connect | Arm | ● armed │
+├ main stack ─────────────────────────────────────────────────────────────┤
+│ ┌ Actions (150) ┐  ┌ MapOverlayContainer ────────────────────────────┐   │
+│ │ Takeoff [alt] │  │  map (full width)                               │   │
+│ │ QLand         │  │    ┌ camera PiP ┐   ┌ HUD ┐                     │   │
+│ │ QRTL          │  │    └────────────┘   └─────┘                     │   │
+│ ├ Flight Modes ─┤  │  [HDOP|Sat]            [Lat|Lon|Alt|Battery]    │   │
+│ │ QStabilize    │  └─────────────────────────────────────────────────┘   │
+│ │ Manual/Guided │                                                        │
+│ │ Cruise/Auto   │                                                        │
+├ status bar ─────────────────────────────────────────────────────────────┤
+```
+
+**The main area only ever shows the Data view.** Tab indices 1/2/3 are *actions* that
+open their own windows; `_switch_tab` calls `_open_tool_window(index)` and the main stack
+stays on index 0. `_refresh_tab_highlights()` styles Data as filled (it is what the main
+area shows) and outlines Plan/Parameter/Log while their window is open — a minimised
+window still counts as open, and clicking its tab is how it comes back.
+
+Connection cluster: `Type` selects Serial / TCP / UDP and a `QStackedWidget` swaps
+COM+Baud (page 0) for IP+Port (page 1), so only relevant fields are ever visible.
+Defaults: TCP `127.0.0.1:5762` (Mission Planner SITL), serial `COM3` @ 57600.
+`_build_connection_string()` returns `(port, baud)` for serial or `("tcp:ip:port", None)`
+for network.
+
+Street/satellite switching lives **on the map** (a Leaflet control), not in the header,
+so there is one control that can never disagree with the map.
+
+### 6.8 Event log
+
+`log_message(text, severity="info")` is the central sink. Records are buffered in
+`_log_records` and replayed when the Log window is first opened, so nothing is lost
+before the window exists.
+
+| Severity | Colour | Rank |
+| --- | --- | --- |
+| `debug` | `#7A8290` | 0 |
+| `info` | `#C7CDD6` | 0 |
+| `notice` | `#4D9FDC` | 1 |
+| `success` | `#37C871` | 1 |
+| `warning` | `#F5A623` | 2 |
+| `error` | `#E5484D` | 3 |
+
+Timestamps render in `#6C7480`. Filter combo maps index → minimum rank via
+`_LOG_FILTER_MIN = {0: -1, 1: 0, 2: 2, 3: 3}` (All / Info+ / Warnings+ / Errors only).
+Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .txt.
+
+### 6.9 Mission planning (`MissionPlannerWindow`)
+
+Left: the Plan map. Right (320 px fixed): waypoint table (`#`, Latitude, Longitude,
+Altitude — only altitude is editable), a compact HOME frame (Lat/Lon/Alt + Pick /
+Drone Pos / Set on Vehicle), then the button rows:
+
+| Row | Buttons |
+| --- | --- |
+| clear | **Clear All** (plan only) · **Clear on Vehicle** (MISSION_CLEAR_ALL) |
+| vehicle | **Read** · **Write** |
+| file | path + browse |
+| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt}, ...]`) |
+
+Waypoint dict shape everywhere: `{"lat": float, "lon": float, "alt": float}` (alt defaults
+to 20.0 m, relative).
+
+**Key invariant — what the Data map shows.** The Data map mirrors the mission the
+*vehicle* holds, never the plan being edited. It is updated only by `_sync_to_data_map()`,
+which is called after **Write** (commit), after **Read** (download), and after an
+**accepted** Clear-on-Vehicle. `Clear All` deliberately leaves the Data map alone and
+says so in the status label.
+
+The window polls the map at 400 ms only while visible (`showEvent` starts the timer,
+`hideEvent` stops it) so a hidden planner does not query a web view 2.5×/s for clicks
+that cannot happen.
+
+### 6.10 Parameters
+
+`Refresh Parameters` → `queue_param_refresh()`. Values stream in via `param_received` and
+land in `last_known_params` **even when the Parameter window has never been opened**;
+opening it replays the cache. A vehicle reports 800+ parameters, so a name filter is
+mandatory (`_apply_param_filter`, case-insensitive substring, re-applied per arriving
+row). Editing the Value column and pressing Enter sends `queue_param_set`, which the
+Bridge verifies by read-back.
+
+### 6.11 Offline maps
+
+`LocalTileServer` serves the whole `GCS_Project/` folder over `127.0.0.1:8765`.
+On startup, if `map_tiles/` is empty, `start_auto_tile_download()` fires 1200 ms later
+with **no prompt** — an operator in the field with a blank map wants tiles, not a dialog.
+`TileDownloadThread` walks `TILE_MIN_ZOOM..TILE_MAX_ZOOM` over the coverage box for both
+street and satellite. The coarse zooms finish first, so the maps reload early
+(`refresh_offline_maps()`) instead of waiting for the whole run. Failure retries up to
+`AUTO_TILE_RETRIES` times, `AUTO_TILE_RETRY_SECONDS` apart.
+
+`TILE_SOURCES` holds the provider URL templates and a `needs_key` flag.
+`terrain_elevation(lat, lon)` reads SRTM `.hgt` files from `terrain/` if present.
+
+---
+
+## 7. Colour theme and visual design system
+
+### 7.1 The palette
+
+Module-level globals, reassigned by `apply_theme_palette(palette)`. **Widgets read them
+at construction time inside f-string stylesheets**, so a theme change requires a UI
+rebuild (`_rebuild_ui()`), not a repaint.
+
+| Global | Night (default) | Day | Role |
+| --- | --- | --- | --- |
+| `HIT_RED` | `#A81818` | `#A81818` | primary brand accent: active tab, panel headings, buttons, mission line |
+| `HIT_RED_HOVER` | `#C41E1E` | `#C41E1E` | hover state |
+| `HIT_GOLD` | `#D4B02E` | `#9C7A1E` | secondary accent: subtitle, armed state, flight trail, panel borders |
+| `BG` | `#12100F` | `#F5F2EC` | window background |
+| `PANEL` | `#1E1B1A` | `#FFFFFF` | panel / header / table background |
+| `PANEL_EDGE` | `#3A302E` | `#D8D2C8` | 1 px borders and gridlines |
+| `TEXT` | `#F0EDE8` | `#1A1815` | primary text |
+| `TEXT_MUTED` | `#9A938C` | `#6B655F` | labels, hints, placeholder values |
+
+The brand red is identical in both themes — it is the HIT identity colour, not a
+theme colour. Gold darkens in Day mode for contrast on white.
+
+### 7.2 Colours defined outside the palette
+
+| Where | Value | What |
+| --- | --- | --- |
+| tab bar background | `#17140F` | darker than `PANEL`, both themes |
+| table header background | `#17140F` | `QHeaderView::section` |
+| inactive mode button | `#2A2624` | `_mode_button_style(active=False)` |
+| flight trail polyline | `#D4B02E` | gold, weight 3 |
+| mission line (Data map) | `#A81818` | red, weight 2, dashed `5,5` |
+| waypoint line (Plan map) | `#D4B02E` | gold, weight 2, dashed `5,5` |
+| HOME heading label | `#37C871` | green |
+| log severities | see §6.8 | six fixed colours, not themed |
+| HUD sky / ground / marker | see §6.3 | fixed instrument colours, not themed |
+| panel chrome (FloatGlass) | `HIT_GOLD` | 2 px border, 3 px while resizing |
+| tag chip background | `rgba(0,0,0,170)` | corner label |
+
+### 7.3 Styling conventions
+
+- **All styling is inline Qt stylesheets built with f-strings**, e.g.
+  `f"color: {TEXT}; font-size: 11px;"`. There is no .qss file and no central stylesheet.
+- Reusable style helpers on the main window: `_combo_style()`, `_edit_style()`,
+  `_table_style()`, `_tab_button_style(active, open_window=False)`,
+  `_mode_button_style(active)`, `_panel_frame(title)`, `_make_button(text, handler)`.
+  `MissionPlannerWindow` carries its own smaller copies that mirror the same look.
+- Typography: 17 px bold title, 12 px tab labels, 11 px body/labels, 10 px panel headings
+  and mode buttons, 9 px status pills. Panel headings are `HIT_RED`, bold, uppercase,
+  `letter-spacing: 1px`.
+- Geometry: 8 px panel radius, 4–6 px control radius, 8 px layout spacing, 10 px content
+  margins, 32 px control height in the header, 150 px fixed side panels, 320 px Plan
+  sidebar.
+- `UI_SCALE = 1.2` exists as a global scale hint.
+
+### 7.4 Adding or changing a colour
+
+1. If it is a brand/surface colour, add it to **both** `NIGHT_THEME` and `DAY_THEME`,
+   declare the global, and assign it in `apply_theme_palette()`.
+2. If it is a semantic colour that must not flip with the theme (an instrument, a
+   severity), define it as a class constant next to its peers instead.
+3. Anything read into an f-string stylesheet only takes effect on the next
+   `_rebuild_ui()` — verify by toggling Day/Night.
+
+---
+
+## 8. Cross-cutting data contracts (quick reference)
+
+```
+Bridge.snapshot()            → flat state dict          §4
+MavlinkThread.telemetry      → changed-keys-only dict   §5
+waypoint                     → {"lat","lon","alt"}      §6.9
+camera source spec           → {"kind","value","label"[,"width","height"]}  §6.4
+map events (JS→Py)           → JSON with monotonic seq  §6.2
+command results (Bridge)     → {"accepted": bool, "result": str}
+```
+
+### Threads and timers
+
+| Worker | Type | Rate |
+| --- | --- | --- |
+| `Bridge._rx_loop` | daemon thread | message-driven |
+| `MavlinkThread` | QThread | 10 Hz snapshot poll |
+| `CameraThread` | QThread | frame-driven |
+| `CameraProbeThread` | QThread | 2.5 s per candidate |
+| `TileDownloadThread` | QThread | 0.12 s between tiles |
+| `LocalTileServer` | ThreadingHTTPServer | on demand |
+| map layer poll | QTimer | 1000 ms |
+| go-to poll | QTimer | 300 ms |
+| plan events poll | QTimer | 400 ms (visible only) |
+| heading push | rate-limited | ≥2° change, ≤10 Hz |
+
+---
+
+## 9. Safety rules and invariants (do not break)
+
+1. **Never fake telemetry.** Unknown values display `--`. No placeholder numbers, no
+   interpolation, no simulated attitude.
+2. **Commands are ack-verified.** The Bridge blocks for the FC's real
+   COMMAND_ACK / MISSION_ACK / PARAM_VALUE read-back and returns the actual result.
+   Do not add fire-and-forget paths.
+3. **Destructive or safety-relevant actions confirm first**, with the real consequence
+   spelled out: Arm, Disarm, Takeoff, Go-to, Write mission, Clear on Vehicle, Set Home.
+4. **Pre-arm checks** (`_get_arm_safety_warnings`) compare only real numbers — telemetry
+   can legitimately be the string `"--"`, and a `str < int` comparison would crash the
+   app mid-flight.
+5. **The crash guard stays.** `_install_crash_guard()` keeps an unhandled exception in a
+   Qt slot from tearing down the GCS; the window stays up so the operator can hit RTL.
+6. **The map must not lie.** Only draw mission waypoints the vehicle actually holds; only
+   clear them on an accepted ack (`mission_cleared(True)`).
+7. **Home altitude is AMSL**, because it is round-tripped into DO_SET_HOME param7.
+   Emitting 0.0 would set home to sea level.
+8. **`source_system` is 254**, never 255.
+9. **Clean shutdown**: `closeEvent` force-closes tool windows, cancels a running tile
+   download, stops the MAVLink thread, the camera probe, the camera thread, and the tile
+   server — in that order.
+10. **Optional backend capabilities are `hasattr`-guarded** (`mission_cleared`,
+    `home_position`), so an older `mavlink_thread.py` still runs.
+
+---
+
+## 10. Code conventions
+
+- **Comments explain *why*, never *what*.** Nearly every non-obvious block carries a
+  short rationale, often naming the failure it prevents ("without this the planner would
+  keep querying the web view 2.5 times a second forever"). Match this density and tone;
+  do not add restating comments.
+- Hyphens, not em-dashes, in comments and UI strings. Plain ASCII except deliberate
+  Unicode glyphs (`●`, `⚙`, `📷`, `≥`).
+- Private helpers are `_prefixed`; Qt slots are named `on_*` or `_on_*`.
+- Builders are `_build_*` and return the widget; they are re-callable, because a theme
+  change rebuilds the whole UI.
+- Theme rebuild pattern (`_rebuild_ui`): snapshot widget values → close and drop the tool
+  windows → **`delattr` the widget attributes** (deleteLater is deferred, so `hasattr`
+  would keep returning True and a MAVLink callback would hit a destroyed C++ object) →
+  rebuild → restore values. Data (`last_known_params`, `_log_records`) is deliberately
+  kept so both windows repopulate.
+- No test framework. `test_connection.py` and `GCS/test_flight.py` are manual scripts.
+
+---
+
+## 11. Running, building, testing
+
+```bash
+python -m pip install PyQt6 PyQt6-WebEngine pymavlink pyserial
+python run.py                      # from the repo root — the normal way
+# or double-click HIT_GCS.bat on Windows
+```
+
+Connection presets:
+
+| Setup | Type | Address |
+| --- | --- | --- |
+| Mission Planner SITL, same PC | Network (TCP) | `127.0.0.1` : `5762` |
+| Mission Planner UDP forward | Network (UDP) | `0.0.0.0` : `14550` |
+| Real radio / autopilot | Serial | e.g. `COM7` @ `57600` |
+
+Optional REST service:
+
+```bash
+pip install fastapi uvicorn requests websockets
+GCS_CONNECTION="tcp:127.0.0.1:5760" python -m uvicorn GCS_backend_service:app --host 0.0.0.0 --port 8000
+# interactive docs at http://localhost:8000/docs
+```
+
+Packaging: `pyinstaller gcs.spec --noconfirm` (one-folder bundle, entry point
+`GCS/main.py`).
+
+---
+
+## 12. REST API surface (optional service)
+
+`GET /status` · `POST /connect` · `POST /disconnect` · `GET /ports` · `GET /modes` ·
+`GET /events?since=` · `GET /logs` · `GET /logs/{name}`
+
+`POST /command/`: `arm` · `mode` · `takeoff` · `goto` · `rtl` · `land` · `pause` ·
+`resume` · `speed` · `altitude` · `set_wp` · `set_home` · `transition` · `mission_start`
+
+`GET|POST|DELETE /mission` (and the same trio for other mission kinds, e.g. fence and
+rally, registered in a loop) · `GET /parameters` · `GET|PUT /parameters/{name}` ·
+`WS /ws/telemetry` (10 Hz JSON state stream).
+
+Every command endpoint blocks until the FC acknowledges and returns the real result.
+
+---
+
+## 13. Known gaps, stale references, and traps
+
+- **`GCS/main.py` is not the real UI.** It is a small demo window for the REST-variant
+  packaging pattern. The real application is `GCS_Project/gcs_frontend_pyqt6.py`.
+- **`gcs.spec` lists `frontend/` and `gcs_panel.html`, which do not exist** in this
+  repository. A PyInstaller build using it will fail on those data entries until they are
+  removed or supplied.
+- `GroundControlStation.send_command(name)` is a **stub** — it only prints "real command
+  sending comes in a later phase". Live commands go through the `queue_*` methods.
+- `COVERAGE_*` in the frontend must stay in sync with `download_tiles.py`'s
+  `MIN_LAT/MAX_LAT/MIN_LON/MAX_LON` by hand; nothing enforces it.
+- `map_tiles/` is ~399 MB of binary data — never rewrite or bulk-read it.
+- `GCS_Project/Mission Planner/` contains third-party Mission Planner config and SITL
+  binaries. It is not this project's code.
+- `awais.md`, `saad.md`, `aaaamd`, `read.md` are scratch files with no content of value.
+- There is no automated test suite; changes are verified by running the app or by
+  targeted stub-driven scripts.
+
+---
+
+## 14. Porting note (asked frequently)
+
+An Android port is a **UI rewrite, not a port**. `mavlink_bridge.py` (pure pymavlink) and
+`GCS_backend_service.py` (REST/WS) run on Android unchanged, and the Leaflet map JS is
+reusable in a WebView. But PyQt6 has no Android wheels, **Qt WebEngine does not exist on
+Android at all** (both maps die with it), `cv2.VideoCapture` with DSHOW/GStreamer and the
+`gst-launch-1.0` subprocess reader have no Android equivalent, and `pyserial` cannot open
+a USB-OTG telemetry radio (that needs the Android USB Host API). The viable route is a
+mobile web UI on the existing FastAPI service, with the transport swapped under
+`mavutil.mavlink_connection`.
+
+---
+
+## 15. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| **GCS** | Ground Control Station — this application |
+| **FC** | Flight controller — the autopilot on the aircraft |
+| **HIT** | Heavy Industries Taxila, the organisation this is built for |
+| **VTOL / QuadPlane** | Fixed-wing aircraft with vertical-lift rotors; ArduPilot Plane firmware with VTOL support |
+| **SITL** | Software In The Loop — a simulated vehicle (via Mission Planner) |
+| **AMSL / relative alt** | Above Mean Sea Level vs. above the home point |
+| **HDOP** | Horizontal Dilution Of Precision — GPS accuracy; lower is better |
+| **EKF** | Extended Kalman Filter — the FC's state estimator; `ekf_ok` gates safe flight |
+| **AUTO / GUIDED / RTL / QRTL / QLAND** | ArduPilot flight modes: fly the stored mission / accept position commands / return to launch / VTOL return / VTOL land |
+| **ACK** | The FC's acknowledgment of a command; every command here waits for one |

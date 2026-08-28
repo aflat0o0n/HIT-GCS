@@ -1,0 +1,92 @@
+{
+  "session": "20260812_150221",
+  "connection": {
+    "target_ip": "192.168.144.25",
+    "sdk_port": 37260,
+    "host": "Suneela",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.6",
+    "local_address": "192.168.144.30",
+    "rtsp_main": true,
+    "rtsp_sub": true,
+    "transport": "UDP"
+  },
+  "capabilities": {
+    "probes": {
+      "0x00": {
+        "name": "heartbeat",
+        "responded": false
+      },
+      "0x01": {
+        "name": "firmware version",
+        "responded": true,
+        "rtt_ms": 54.85,
+        "len": 12,
+        "payload_hex": "060001891101008a00000000"
+      },
+      "0x02": {
+        "name": "hardware id",
+        "responded": false
+      },
+      "0x0A": {
+        "name": "gimbal config",
+        "responded": true,
+        "rtt_ms": 10.44,
+        "len": 8,
+        "payload_hex": "0000000201020000"
+      },
+      "0x0D": {
+        "name": "gimbal attitude",
+        "responded": false
+      },
+      "0x10": {
+        "name": "image mode",
+        "responded": true,
+        "rtt_ms": 10.84,
+        "len": 2,
+        "payload_hex": "0002"
+      },
+      "0x16": {
+        "name": "max zoom",
+        "responded": true,
+        "rtt_ms": 5.92,
+        "len": 2,
+        "payload_hex": "a501"
+      }
+    },
+    "answering_ids": [
+      1,
+      10,
+      16,
+      22
+    ]
+  },
+  "acquisition": {
+    "duration_s": 60.0,
+    "interrupted": false,
+    "sent": 600,
+    "received": 362,
+    "reply_rate_pct": 60.3,
+    "effective_hz": 6.03,
+    "rtt_ms": {
+      "min": 7.52,
+      "mean": 31.79,
+      "p95": 43.43,
+      "max": 51.21
+    },
+    "worst_gap_s": 1.498,
+    "dropouts_over_1s": 3,
+    "yaw_deg": {
+      "min": 89.5,
+      "max": 90.2
+    },
+    "pitch_deg": {
+      "min": -155.0,
+      "max": -154.9
+    },
+    "roll_deg": {
+      "min": 0.0,
+      "max": 0.0
+    }
+  }
+}

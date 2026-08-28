@@ -1,0 +1,55 @@
+MT11 session 20260812_150221  (2026-08-12T15:02:21+05:00)
+
+==================================================================
+  CONNECTION
+==================================================================
+  Host           : Suneela
+  Local address  : 192.168.144.30
+  Pod            : 192.168.144.25:37260
+  RTSP main      : 192.168.144.25:8554  OK (6.0 ms)
+  RTSP sub       : 192.168.144.80:8554  OK (10.3 ms)
+  Stream URL     : rtsp://192.168.144.25:8554/video1
+
+==================================================================
+  CAPABILITY PROBE
+==================================================================
+    CMD  NAME                     RTT  LEN  PAYLOAD
+  -----  ------------------ ---------  ---  --------------------------
+  0x00   heartbeat                 --   --  no reply
+  0x01   firmware version       54.8ms   12  06 00 01 89 11 01 00 8a ..
+  0x02   hardware id               --   --  no reply
+  0x0A   gimbal config          10.4ms    8  00 00 00 02 01 02 00 00
+  0x0D   gimbal attitude           --   --  no reply
+  0x10   image mode             10.8ms    2  00 02
+  0x16   max zoom                5.9ms    2  a5 01
+
+  Answering IDs : 0x01, 0x0A, 0x10, 0x16
+
+  firmware      : 060001891101008a00000000
+  hardware id   : unknown
+  max zoom      : 165.1
+  mode          : Follow
+  recording     : False
+  SD card       : False
+
+==================================================================
+  ACQUISITION
+==================================================================
+  Rate     : 10 Hz
+  Duration : 60 s
+  CSV      : mt11_logs\mt11_20260812_150221.csv
+
+
+  Sent 600, received 362 (60.3%), effective 6.03 Hz
+  RTT  min 7.52 / mean 31.79 / p95 43.43 / max 51.21 ms
+  Worst sample gap 1.498 s, 3 dropouts over 1 s
+  Yaw   +89.5 .. +90.2 deg
+  Pitch -155.0 .. -154.9 deg
+  Roll  +0.0 .. +0.0 deg
+
+==================================================================
+  FILES
+==================================================================
+  mt11_logs\mt11_20260812_150221.log
+  mt11_logs\mt11_20260812_150221.csv
+  mt11_logs\mt11_20260812_150221.json

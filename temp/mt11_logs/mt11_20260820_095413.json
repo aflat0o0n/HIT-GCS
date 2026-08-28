@@ -1,0 +1,100 @@
+{
+  "session": "20260820_095413",
+  "connection": {
+    "target_ip": "127.0.0.1",
+    "sdk_port": 37260,
+    "host": "Suneela",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.6",
+    "local_address": "127.0.0.1",
+    "rtsp_main": true,
+    "rtsp_sub": false,
+    "transport": "UDP"
+  },
+  "capabilities": {
+    "probes": {
+      "0x00": {
+        "name": "heartbeat",
+        "responded": false
+      },
+      "0x01": {
+        "name": "firmware version",
+        "responded": true,
+        "rtt_ms": 4.84,
+        "len": 12,
+        "payload_hex": "060001891101008a00000000"
+      },
+      "0x02": {
+        "name": "hardware id",
+        "responded": true,
+        "rtt_ms": 2.91,
+        "len": 12,
+        "payload_hex": "384130323234303231360000"
+      },
+      "0x0A": {
+        "name": "gimbal config",
+        "responded": true,
+        "rtt_ms": 1.32,
+        "len": 8,
+        "payload_hex": "0000000001020000"
+      },
+      "0x0D": {
+        "name": "gimbal attitude",
+        "responded": true,
+        "rtt_ms": 3.93,
+        "len": 12,
+        "payload_hex": "400107070000000000000000"
+      },
+      "0x10": {
+        "name": "image mode",
+        "responded": true,
+        "rtt_ms": 3.82,
+        "len": 2,
+        "payload_hex": "0002"
+      },
+      "0x16": {
+        "name": "max zoom",
+        "responded": true,
+        "rtt_ms": 1.35,
+        "len": 2,
+        "payload_hex": "a501"
+      }
+    },
+    "answering_ids": [
+      1,
+      2,
+      10,
+      13,
+      16,
+      22
+    ]
+  },
+  "acquisition": {
+    "duration_s": 3.0,
+    "interrupted": false,
+    "sent": 30,
+    "received": 30,
+    "reply_rate_pct": 100.0,
+    "effective_hz": 9.99,
+    "rtt_ms": {
+      "min": 1.09,
+      "mean": 1.82,
+      "p95": 2.83,
+      "max": 7.63
+    },
+    "worst_gap_s": 0.106,
+    "dropouts_over_1s": 0,
+    "yaw_deg": {
+      "min": 32.0,
+      "max": 32.0
+    },
+    "pitch_deg": {
+      "min": 179.9,
+      "max": 179.9
+    },
+    "roll_deg": {
+      "min": 0.0,
+      "max": 0.0
+    }
+  }
+}
