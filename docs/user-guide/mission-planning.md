@@ -48,20 +48,40 @@ clears and the message is on the status line when you open it again.
   parameters travel with the row. `tools/waypoint_drag_check.py` exercises this with a
   real mouse.
 
-### Acceptance radius and pass-by
+### The P1–P4 columns
 
-Two columns match Mission Planner's, and edit the same mission-item parameters:
+A mission item carries four bare floats, and what they mean depends entirely on the
+command. The four columns after **Command** are named for the parameters of the
+**row you have selected**, the way Mission Planner does it:
 
-| Column | Item field | Meaning |
-| --- | --- | --- |
-| **Acc rad** | `param2` | How close the aircraft must come for the waypoint to count as reached. `0` leaves it to the vehicle's own `WP_RADIUS`. |
-| **Pass by** | `param3` | `0` flies through the waypoint; a value lets the aircraft cut the corner at that radius. |
+| Command | P1 | P2 | P3 | P4 |
+| --- | --- | --- | --- | --- |
+| `WAYPOINT` | Delay | Acc radius | Pass by | Yaw angle |
+| `VTOL_TAKEOFF` | – | Trans hdg | – | Yaw angle |
+| `LAND` | Abort alt | Prec land | – | Yaw angle |
+| `LOITER_TURNS` | Turns | – | Radius | Xtrack |
+| `DELAY` | Delay | Hour | Minute | Second |
+| `DO_JUMP` | WP number | Repeat | – | – |
+| `SCRIPT_TIME` | Command # | Timeout | arg1 | arg2 |
 
-Both are live on a **WAYPOINT** row and show `-` on every other command, because
-`param2` and `param3` mean those things on `NAV_WAYPOINT` and nothing else — on a
-`VTOL_TAKEOFF` `param2` is the front-transition heading, on a `LAND` it is the
-precision-land mode, and across the LOITER family `param3` is a loiter radius. On those
-rows the value is shown as `-`, left exactly as loaded, and cannot be typed over.
+Select a row, or change its command, and the headers follow it — changing a command
+also selects that row, so the headers and the highlighted row always describe the same
+waypoint. With nothing selected the columns read `P1`–`P4`.
+
+A **`–` header, and a `-` in the cell**, means the command does not use that parameter.
+Those cells cannot be typed into and the stored value is left exactly as loaded, so a
+number entered under one command can never reach the aircraft as something else under
+another — `param2` is an acceptance radius on a `WAYPOINT`, a front transition heading
+on a `VTOL_TAKEOFF` and the hour of the day on a `DELAY`.
+
+Which parameters a command uses, and the full text on each cell's tooltip, come from the
+pymavlink dialect at runtime — the same source the Command dropdown is built from. Only
+the short column names are held in the GCS, because a header has room for two words and
+the dialect's descriptions are sentences.
+
+> The header row names one row's parameters. Other rows keep their own values in place
+> underneath it, so a figure in the `Acc radius` column may be a transition heading on a
+> takeoff row; its own tooltip always names the right thing.
 
 ### Takeoff waypoints
 

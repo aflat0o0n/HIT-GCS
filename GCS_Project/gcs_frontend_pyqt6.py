@@ -375,30 +375,112 @@ PLAN_PATH_CMDS = {
 # "Hold time" / "Loiter time" / "Delay" for exactly these, and "Minimum pitch"
 # (TAKEOFF), "Number of turns" (LOITER_TURNS) or "Maximum distance to descend"
 # (PAYLOAD_PLACE) for the near misses.
-PLAN_DELAY_CMDS = {
-    cmd for label, cmd in PLAN_COMMANDS
-    if label in {"WAYPOINT", "SPLINE_WAYPOINT", "LOITER_TIME", "DELAY",
-                 "CONDITION_DELAY"}
+# ---------------------------------------------------------------------------
+# What param1..param4 MEAN, per command
+# ---------------------------------------------------------------------------
+# A mission item carries four bare floats. What they mean depends entirely on
+# the command: param2 is an acceptance radius on a WAYPOINT, a front
+# transition heading on a VTOL_TAKEOFF, a precision-land mode on a LAND and
+# the hour of the day on a DELAY. Mission Planner renames its four param
+# columns to match the selected row, and this screen now does the same.
+#
+# WHICH params a command uses, and the long text behind each one, come from
+# the pymavlink dialect at runtime - the same source the Command dropdown is
+# built from, so it cannot drift from the aircraft's own definition. What is
+# hand-written here is only the SHORT NAME shown in a narrow column, because
+# the dialect's descriptions are sentences ("Acceptance radius (if the sphere
+# with this radius is hit, the waypoint counts as reached)") and a column
+# header has room for two words. Anything missing from this table falls back
+# to the dialect's own wording, shortened; nothing is invented.
+PLAN_PARAM_NAMES = {
+    "WAYPOINT": ("Delay", "Acc radius", "Pass by", "Yaw angle"),
+    "SPLINE_WAYPOINT": ("Delay", None, None, None),
+    "TAKEOFF": ("Min pitch", None, None, "Yaw angle"),
+    "VTOL_TAKEOFF": (None, "Trans hdg", None, "Yaw angle"),
+    "LAND": ("Abort alt", "Prec land", None, "Yaw angle"),
+    "VTOL_LAND": ("Land opts", None, "Apch alt", "Yaw angle"),
+    "LOITER_TIME": ("Time", None, "Radius", "Xtrack"),
+    "LOITER_TURNS": ("Turns", None, "Radius", "Xtrack"),
+    "LOITER_UNLIM": (None, None, "Radius", "Yaw angle"),
+    "LOITER_TO_ALT": ("Head req", "Radius", None, "Xtrack"),
+    "PAYLOAD_PLACE": ("Max descent", None, None, None),
+    "ATTITUDE_TIME": ("Time", "Roll", "Pitch", "Yaw"),
+    "DELAY": ("Delay", "Hour", "Minute", "Second"),
+    "GUIDED_ENABLE": ("Enable", None, None, None),
+    "SCRIPT_TIME": ("Command #", "Timeout", "arg1", "arg2"),
+    "DO_SEND_SCRIPT_MESSAGE": ("ID", "Value 1", "Value 2", "Value 3"),
+    "CONDITION_DELAY": ("Delay", None, None, None),
+    "CONDITION_DISTANCE": ("Distance", None, None, None),
+    "CONDITION_YAW": ("Angle", "Speed", "Direction", "Relative"),
+    "DO_JUMP": ("WP number", "Repeat", None, None),
+    "JUMP_TAG": ("Tag", None, None, None),
+    "DO_JUMP_TAG": ("Tag", "Repeat", None, None),
+    "DO_CHANGE_SPEED": ("Speed type", "Speed", "Throttle", None),
+    "DO_SET_ROI": ("ROI mode", "WP index", "ROI index", None),
+    "DO_SET_HOME": ("Use current", None, None, None),
+    "DO_SET_SERVO": ("Servo #", "PWM", None, None),
+    "DO_SET_RELAY": ("Relay #", "Setting", None, None),
+    "DO_REPEAT_SERVO": ("Servo #", "PWM", "Count", "Cycle time"),
+    "DO_REPEAT_RELAY": ("Relay #", "Count", "Cycle time", None),
+    "DO_SET_CAM_TRIGG_DIST": ("Distance", "Shutter", "Trigger now", None),
+    "DO_SET_RESUME_REPEAT_DIST": ("Distance", None, None, None),
+    "DO_GRIPPER": ("Gripper #", "Action", None, None),
+    "DO_WINCH": ("Winch #", "Action", "Length", "Rate"),
+    "DO_PARACHUTE": ("Action", None, None, None),
+    "DO_SPRAYER": ("Enable", None, None, None),
+    "DO_AUX_FUNCTION": ("Function", "Level", None, None),
+    "DO_ENGINE_CONTROL": ("Start", "Cold start", "Height delay", "Options"),
+    "DO_GUIDED_LIMITS": ("Timeout", "Min alt", "Max alt", "Horiz limit"),
+    "DO_MOUNT_CONTROL": ("Pitch", "Roll", "Yaw", None),
+    "DO_GIMBAL_MANAGER_PITCHYAW": ("Pitch", "Yaw", "Pitch rate", "Yaw rate"),
+    "DO_DIGICAM_CONFIGURE": ("Mode", "Shutter", "Aperture", "ISO"),
+    "DO_DIGICAM_CONTROL": ("Session", "Zoom pos", "Zoom step", "Focus lock"),
+    "IMAGE_START_CAPTURE": ("Camera ID", "Interval", "Count", "Sequence"),
+    "IMAGE_STOP_CAPTURE": ("Camera ID", None, None, None),
+    "SET_CAMERA_ZOOM": ("Zoom type", "Zoom value", None, None),
+    "SET_CAMERA_FOCUS": ("Focus type", "Focus value", None, None),
+    "SET_CAMERA_SOURCE": ("Camera ID", "Primary", "Secondary", None),
+    "VIDEO_START_CAPTURE": ("Stream ID", "Status freq", None, None),
+    "VIDEO_STOP_CAPTURE": ("Stream ID", None, None, None),
 }
 
-# param2 as an ACCEPTANCE RADIUS and param3 as a PASS-BY RADIUS are true of
-# NAV_WAYPOINT and nothing else in this list. The dialect's own parameter
-# descriptions are unambiguous about the near misses, and every one of them
-# would be a different instruction to the aircraft:
-#   VTOL_TAKEOFF param2  front transition heading
-#   LAND         param2  precision land mode
-#   LOITER_TO_ALT param2 loiter radius
-#   DELAY        param2  hour of day (UTC)
-#   LOITER_*     param3  loiter radius
-#   VTOL_LAND    param3  approach altitude
-#   DELAY        param3  minute of the hour
-# So both columns are live on a WAYPOINT row and show "-" everywhere else,
-# exactly as the Delay column does - the value is left as loaded, never
-# overwritten by a number typed into a column that does not apply.
-PLAN_ACCEPT_RADIUS_CMDS = {
-    cmd for label, cmd in PLAN_COMMANDS if label == "WAYPOINT"
-}
-PLAN_PASS_BY_CMDS = PLAN_ACCEPT_RADIUS_CMDS
+# Dialect wording that means "this command does not use this parameter".
+_PARAM_UNUSED = ("", "empty", "reserved", "user defined", "user-defined")
+
+
+def _dialect_params(cmd):
+    """{1..4: description} for a command, straight from the dialect."""
+    entry = mavutil.mavlink.enums.get("MAV_CMD", {}).get(int(cmd))
+    return (getattr(entry, "param", None) or {}) if entry is not None else {}
+
+
+def _shorten(desc):
+    """First clause of a dialect description, for a command with no name here."""
+    text = re.split(r"[.(,;:]| - | if | in degrees", desc)[0].strip()
+    text = re.sub(r"\s+", " ", text)
+    return text[:18] if text else None
+
+
+def plan_param_spec(cmd):
+    """[(short name or None, full description or None)] for param1..param4.
+
+    A name of None means this command does not use that parameter: the cell
+    shows "-", cannot be edited, and the stored value is left exactly as
+    loaded. That is the rule that stops a number typed under one command
+    reaching the aircraft as something else entirely under another."""
+    label = PLAN_COMMAND_LABELS.get(int(cmd))
+    names = PLAN_PARAM_NAMES.get(label, (None, None, None, None))
+    described = _dialect_params(cmd)
+    spec = []
+    for i in range(4):
+        desc = (described.get(i + 1) or "").strip()
+        used = desc and desc.lower().rstrip(".") not in _PARAM_UNUSED \
+            and not desc.lower().startswith("reserved")
+        if not used:
+            spec.append((None, None))
+            continue
+        spec.append((names[i] or _shorten(desc) or "param%d" % (i + 1), desc))
+    return spec
 
 
 def plan_command_label(cmd):
@@ -3868,12 +3950,17 @@ class MissionPlannerWindow(QMainWindow):
     # shows an altitude AMSL (520 m at Taxila), and an unlabelled "Alt" of
     # 50 next to an unlabelled "Alt" of 520 is read as two numbers in one
     # datum. They are not - every item here is metres ABOVE HOME.
-    WP_COLUMNS = [("#", 26), ("Command", None), ("Delay", 44),
-                  ("Acc rad", 58), ("Pass by", 58),
+    # P1..P4 are placeholders: the headers are rewritten to the selected
+    # row's own parameter names (see _update_param_headers), the way Mission
+    # Planner does it, because a mission item's four floats mean different
+    # things under different commands.
+    WP_COLUMNS = [("#", 26), ("Command", None),
+                  ("P1", 74), ("P2", 74), ("P3", 74), ("P4", 74),
                   ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
                   ("Del", 34)]
-    (COL_INDEX, COL_COMMAND, COL_DELAY, COL_ACC, COL_PASS,
-     COL_LAT, COL_LON, COL_ALT, COL_DELETE) = range(9)
+    (COL_INDEX, COL_COMMAND, COL_P1, COL_P2, COL_P3, COL_P4,
+     COL_LAT, COL_LON, COL_ALT, COL_DELETE) = range(10)
+    PARAM_COLS = (COL_P1, COL_P2, COL_P3, COL_P4)
 
     # Read-only cells still take part in selection and dragging - a row that
     # cannot be selected cannot be picked up, and the coordinate columns are
@@ -3900,6 +3987,9 @@ class MissionPlannerWindow(QMainWindow):
         self._last_dl_seq = 0
         self._centered_on_drone = False
         self._home_pick_mode = False
+        # Which row the param columns are named for. None until a row is
+        # selected, which is also the state the table opens in.
+        self._selected_row = None
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
@@ -3944,18 +4034,7 @@ class MissionPlannerWindow(QMainWindow):
                 "Altitude in metres ABOVE HOME, not above sea level\n"
                 "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME panel below "
                 "shows home's own altitude, which is AMSL.")
-        for col, tip in (
-                (self.COL_ACC,
-                 "Acceptance radius in metres (param2): how close the "
-                 "aircraft\nmust come for the waypoint to count as reached. "
-                 "0 leaves it\nto the vehicle's own WP_RADIUS parameter."),
-                (self.COL_PASS,
-                 "Pass-by radius in metres (param3): 0 flies through the "
-                 "waypoint,\na value lets the aircraft cut the corner at "
-                 "that radius.")):
-            head = self.wp_table.horizontalHeaderItem(col)
-            if head is not None:
-                head.setToolTip(tip)
+        self._update_param_headers()
         header = self.wp_table.horizontalHeader()
         for col, (_, width) in enumerate(self.WP_COLUMNS):
             if width is None:
@@ -4169,7 +4248,7 @@ class MissionPlannerWindow(QMainWindow):
     # Fits the Command names without eliding them, plus the two radius
     # columns. The panel floats over the map, so this width costs map the
     # operator can see only while the panel is open.
-    PANEL_W = 630
+    PANEL_W = 700
 
     def _place_panel(self):
         """Map edge to edge, panel and its handle pinned to the right."""
@@ -4680,8 +4759,7 @@ class MissionPlannerWindow(QMainWindow):
 
                 self.wp_table.setCellWidget(
                     i, self.COL_COMMAND, self._make_command_combo(i, wp))
-                self._set_delay_cell(i, wp)
-                self._set_radius_cells(i, wp)
+                self._set_param_cells(i, wp)
                 self._set_position_cells(i, wp)
                 self._set_alt_cell(i, wp)
 
@@ -4693,6 +4771,7 @@ class MissionPlannerWindow(QMainWindow):
         finally:
             self.wp_table.blockSignals(False)
             self._table_updating = False
+        self._update_param_headers()
         self._place_add_button()
 
     def _place_add_button(self):
@@ -4774,23 +4853,6 @@ class MissionPlannerWindow(QMainWindow):
         btn.clicked.connect(lambda _checked=False, r=row: handler(r))
         return btn
 
-    def _set_delay_cell(self, row, wp):
-        """param1, shown only where param1 is genuinely a time in seconds."""
-        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
-        if cmd in PLAN_DELAY_CMDS:
-            item = QTableWidgetItem(
-                f"{float(wp.get('param1', 0) or 0):g}")
-            item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
-            item.setToolTip("Hold time in seconds (param1)")
-        else:
-            item = QTableWidgetItem("-")
-            item.setFlags(self.CELL_FLAGS)
-            item.setToolTip(
-                f"{plan_command_label(cmd)} has no delay - its param1 means "
-                "something else and is left as loaded")
-            item.setForeground(QColor(TEXT_MUTED))
-        self.wp_table.setItem(row, self.COL_DELAY, item)
-
     def _set_alt_cell(self, row, wp):
         """Altitude above home, with the sea-level equivalent on hover.
 
@@ -4817,34 +4879,61 @@ class MissionPlannerWindow(QMainWindow):
         item.setToolTip(tip)
         self.wp_table.setItem(row, self.COL_ALT, item)
 
-    def _set_radius_cells(self, row, wp):
-        """param2 and param3, live only where they are radii (see
-        PLAN_ACCEPT_RADIUS_CMDS). Elsewhere the cell reads "-" and is not
-        editable, so a number typed into it can never reach the aircraft as
-        a transition heading or a loiter radius."""
+    def _set_param_cells(self, row, wp):
+        """param1..param4 for one row, named and enabled by its command.
+
+        A parameter the command does not use shows "-" and cannot be edited,
+        so its stored value is left exactly as loaded. That matters more than
+        it sounds: type 25 under a WAYPOINT's Acc radius, change the row to
+        VTOL_TAKEOFF, and that same param2 is a front transition heading."""
         cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
-        for col, key, live, name, tip in (
-                (self.COL_ACC, "param2", PLAN_ACCEPT_RADIUS_CMDS,
-                 "acceptance radius",
-                 "How close counts as reaching this waypoint, in metres.\n"
-                 "0 uses the vehicle's own WP_RADIUS."),
-                (self.COL_PASS, "param3", PLAN_PASS_BY_CMDS,
-                 "pass-by radius",
-                 "0 flies through the waypoint; a value lets the aircraft\n"
-                 "cut the corner at that radius, in metres.")):
-            if cmd in live:
-                item = QTableWidgetItem(
-                    f"{float(wp.get(key, 0) or 0):g}")
-                item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
-                item.setToolTip(tip)
-            else:
+        for i, col in enumerate(self.PARAM_COLS):
+            name, desc = plan_param_spec(cmd)[i]
+            if name is None:
                 item = QTableWidgetItem("-")
                 item.setFlags(self.CELL_FLAGS)
-                item.setToolTip(
-                    f"{plan_command_label(cmd)} has no {name} - its {key} "
-                    "means something else and is left as loaded")
                 item.setForeground(QColor(TEXT_MUTED))
+                item.setToolTip(
+                    f"{plan_command_label(cmd)} does not use param{i + 1} - "
+                    "the stored value is left as loaded")
+            else:
+                item = QTableWidgetItem(
+                    f"{float(wp.get('param%d' % (i + 1), 0) or 0):g}")
+                item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+                item.setToolTip(f"param{i + 1} \u2013 {name}\n\n{desc}")
             self.wp_table.setItem(row, col, item)
+
+    def _update_param_headers(self, row=None):
+        """Rename P1..P4 to the parameters of the row being worked on.
+
+        The row is read from the table's own selection rather than a
+        remembered index: a rebuild or a delete can leave a cached row
+        pointing at a different waypoint, and headers naming the wrong row's
+        parameters are worse than the generic P1..P4."""
+        if row is None:
+            selected = self.wp_table.selectionModel().selectedRows()
+            row = selected[0].row() if selected else None
+        cmd = None
+        if row is not None and 0 <= row < len(self.waypoints):
+            cmd = int(self.waypoints[row].get("command", MAV_CMD_NAV_WAYPOINT))
+        spec = plan_param_spec(cmd) if cmd is not None else [(None, None)] * 4
+        for i, col in enumerate(self.PARAM_COLS):
+            head = self.wp_table.horizontalHeaderItem(col)
+            if head is None:
+                continue
+            name, desc = spec[i]
+            if cmd is None:
+                head.setText("P%d" % (i + 1))
+                head.setToolTip(
+                    "Mission item parameter %d. Select a row and this column "
+                    "takes\nthe name that parameter has under that row's "
+                    "command." % (i + 1))
+            else:
+                head.setText(name or "\u2013")
+                head.setToolTip(
+                    f"param{i + 1} of {plan_command_label(cmd)}"
+                    + (f"\n\n{desc}" if desc else
+                       "\n\nNot used by this command."))
 
     def _set_position_cells(self, row, wp):
         """Lat/lon, blanked for commands that carry no position."""
@@ -4882,12 +4971,19 @@ class MissionPlannerWindow(QMainWindow):
         self._table_updating = True
         self.wp_table.blockSignals(True)
         try:
-            self._set_delay_cell(row, wp)
-            self._set_radius_cells(row, wp)
+            self._set_param_cells(row, wp)
             self._set_position_cells(row, wp)
         finally:
             self.wp_table.blockSignals(False)
             self._table_updating = False
+
+        # This row's parameters now mean something else. Make it the current
+        # row and rename the columns for it: headers that describe a row the
+        # operator is not looking at are how a number ends up typed into the
+        # wrong parameter. selectRow is a no-op when the row is already
+        # current, so the headers are set explicitly as well.
+        self.wp_table.selectRow(row)
+        self._update_param_headers(row)
 
         # A command that joined or left the flight path changes what belongs
         # on the map, so the markers and the path line are rebuilt.
@@ -4915,34 +5011,27 @@ class MissionPlannerWindow(QMainWindow):
                 self.waypoints[row]["alt"] = float(item.text())
             except ValueError:
                 pass
-        elif col == self.COL_DELAY:
-            try:
-                self.waypoints[row]["param1"] = float(item.text())
-            except ValueError:
-                # Put the stored value back rather than leave the cell
-                # showing a delay the mission does not actually carry.
-                self._table_updating = True
-                try:
-                    self._set_delay_cell(row, self.waypoints[row])
-                finally:
-                    self._table_updating = False
-        elif col in (self.COL_ACC, self.COL_PASS):
-            key = "param2" if col == self.COL_ACC else "param3"
+        elif col in self.PARAM_COLS:
+            key = "param%d" % (self.PARAM_COLS.index(col) + 1)
             try:
                 self.waypoints[row][key] = float(item.text())
             except ValueError:
-                # Same rule as the Delay column: show what is stored, not
-                # what was mistyped.
+                # Put the stored value back rather than leave the cell
+                # showing a number the mission does not actually carry.
                 self._table_updating = True
+                self.wp_table.blockSignals(True)
                 try:
-                    self._set_radius_cells(row, self.waypoints[row])
+                    self._set_param_cells(row, self.waypoints[row])
                 finally:
+                    self.wp_table.blockSignals(False)
                     self._table_updating = False
 
     def _on_wp_selected(self):
         rows = self.wp_table.selectionModel().selectedRows()
         if rows:
             self._selected_row = rows[0].row()
+            # The four param columns belong to whichever row is in hand.
+            self._update_param_headers(self._selected_row)
 
     def clear_waypoints(self):
         """Empty the plan on THIS screen only. The mission already written to

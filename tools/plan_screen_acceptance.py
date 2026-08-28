@@ -312,23 +312,41 @@ def run(win, obs):
     check_true("Takeoff", "status line warns what a takeoff does",
                "climbs on the spot" in plan.status_label.text(),
                plan.status_label.text())
-    check("Columns", "takeoff row shows - for Acc rad",
-          plan.wp_table.item(0, plan.COL_ACC).text(), "-")
-    check("Columns", "takeoff row shows - for Pass by",
-          plan.wp_table.item(0, plan.COL_PASS).text(), "-")
-    check("Columns", "and the cell cannot be typed into",
-          bool(plan.wp_table.item(0, plan.COL_ACC).flags()
-               & Qt.ItemFlag.ItemIsEditable), False)
+    # A takeoff does not use param2 as a radius, so that column is dead on
+    # its row - and the headers say what the row's params actually are.
+    plan.wp_table.selectRow(0)
+    settle(0.5)
+    heads = [plan.wp_table.horizontalHeaderItem(c).text()
+             for c in plan.PARAM_COLS]
+    check("Columns", "headers follow a VTOL_TAKEOFF row", heads,
+          ["\u2013", "Trans hdg", "\u2013", "Yaw angle"])
+    # param1 and param3 are unused by a VTOL_TAKEOFF, so those cells are dead.
+    # param2 is NOT: it is the front transition heading, and it stays live.
+    check("Columns", "takeoff row shows - for its unused params",
+          [plan.wp_table.item(0, c).text()
+           for c in (plan.COL_P1, plan.COL_P3)], ["-", "-"])
+    check("Columns", "and those cells cannot be typed into",
+          [bool(plan.wp_table.item(0, c).flags() & Qt.ItemFlag.ItemIsEditable)
+           for c in (plan.COL_P1, plan.COL_P3)], [False, False])
+    check("Columns", "its transition heading stays editable",
+          bool(plan.wp_table.item(0, plan.COL_P2).flags()
+               & Qt.ItemFlag.ItemIsEditable), True)
 
-    plan.wp_table.setItem(1, plan.COL_ACC, QTableWidgetItem("25"))
-    plan.wp_table.setItem(1, plan.COL_PASS, QTableWidgetItem("15"))
-    plan.wp_table.setItem(2, plan.COL_ACC, QTableWidgetItem("40"))
+    plan.wp_table.selectRow(1)
+    settle(0.5)
+    heads = [plan.wp_table.horizontalHeaderItem(c).text()
+             for c in plan.PARAM_COLS]
+    check("Columns", "headers follow a WAYPOINT row", heads,
+          ["Delay", "Acc radius", "Pass by", "Yaw angle"])
+    plan.wp_table.setItem(1, plan.COL_P2, QTableWidgetItem("25"))
+    plan.wp_table.setItem(1, plan.COL_P3, QTableWidgetItem("15"))
+    plan.wp_table.setItem(2, plan.COL_P2, QTableWidgetItem("40"))
     settle(0.8)
-    check("Columns", "Acc rad typed on row 2 -> param2",
+    check("Columns", "Acc radius typed on row 2 -> param2",
           plan.waypoints[1]["param2"], 25.0)
     check("Columns", "Pass by typed on row 2 -> param3",
           plan.waypoints[1]["param3"], 15.0)
-    check("Columns", "Acc rad typed on row 3 -> param2",
+    check("Columns", "Acc radius typed on row 3 -> param2",
           plan.waypoints[2]["param2"], 40.0)
 
     # ================= G. altitude labelling ===========================
