@@ -392,6 +392,9 @@ PLAN_PATH_CMDS = {
 # with this radius is hit, the waypoint counts as reached)") and a column
 # header has room for two words. Anything missing from this table falls back
 # to the dialect's own wording, shortened; nothing is invented.
+# Names are kept to about nine characters: that is what the column has
+# room for, and a header that elides tells the operator less than a
+# short one. The cell's own tooltip always spells the parameter out.
 PLAN_PARAM_NAMES = {
     "WAYPOINT": ("Delay", "Acc radius", "Pass by", "Yaw angle"),
     "SPLINE_WAYPOINT": ("Delay", None, None, None),
@@ -403,33 +406,33 @@ PLAN_PARAM_NAMES = {
     "LOITER_TURNS": ("Turns", None, "Radius", "Xtrack"),
     "LOITER_UNLIM": (None, None, "Radius", "Yaw angle"),
     "LOITER_TO_ALT": ("Head req", "Radius", None, "Xtrack"),
-    "PAYLOAD_PLACE": ("Max descent", None, None, None),
+    "PAYLOAD_PLACE": ("Max desc", None, None, None),
     "ATTITUDE_TIME": ("Time", "Roll", "Pitch", "Yaw"),
     "DELAY": ("Delay", "Hour", "Minute", "Second"),
     "GUIDED_ENABLE": ("Enable", None, None, None),
-    "SCRIPT_TIME": ("Command #", "Timeout", "arg1", "arg2"),
+    "SCRIPT_TIME": ("Cmd #", "Timeout", "arg1", "arg2"),
     "DO_SEND_SCRIPT_MESSAGE": ("ID", "Value 1", "Value 2", "Value 3"),
     "CONDITION_DELAY": ("Delay", None, None, None),
     "CONDITION_DISTANCE": ("Distance", None, None, None),
     "CONDITION_YAW": ("Angle", "Speed", "Direction", "Relative"),
-    "DO_JUMP": ("WP number", "Repeat", None, None),
+    "DO_JUMP": ("WP num", "Repeat", None, None),
     "JUMP_TAG": ("Tag", None, None, None),
     "DO_JUMP_TAG": ("Tag", "Repeat", None, None),
     "DO_CHANGE_SPEED": ("Speed type", "Speed", "Throttle", None),
     "DO_SET_ROI": ("ROI mode", "WP index", "ROI index", None),
-    "DO_SET_HOME": ("Use current", None, None, None),
+    "DO_SET_HOME": ("Use curr", None, None, None),
     "DO_SET_SERVO": ("Servo #", "PWM", None, None),
     "DO_SET_RELAY": ("Relay #", "Setting", None, None),
     "DO_REPEAT_SERVO": ("Servo #", "PWM", "Count", "Cycle time"),
     "DO_REPEAT_RELAY": ("Relay #", "Count", "Cycle time", None),
-    "DO_SET_CAM_TRIGG_DIST": ("Distance", "Shutter", "Trigger now", None),
+    "DO_SET_CAM_TRIGG_DIST": ("Distance", "Shutter", "Trig now", None),
     "DO_SET_RESUME_REPEAT_DIST": ("Distance", None, None, None),
     "DO_GRIPPER": ("Gripper #", "Action", None, None),
     "DO_WINCH": ("Winch #", "Action", "Length", "Rate"),
     "DO_PARACHUTE": ("Action", None, None, None),
     "DO_SPRAYER": ("Enable", None, None, None),
     "DO_AUX_FUNCTION": ("Function", "Level", None, None),
-    "DO_ENGINE_CONTROL": ("Start", "Cold start", "Height delay", "Options"),
+    "DO_ENGINE_CONTROL": ("Start", "Cold start", "Ht delay", "Options"),
     "DO_GUIDED_LIMITS": ("Timeout", "Min alt", "Max alt", "Horiz limit"),
     "DO_MOUNT_CONTROL": ("Pitch", "Roll", "Yaw", None),
     "DO_GIMBAL_MANAGER_PITCHYAW": ("Pitch", "Yaw", "Pitch rate", "Yaw rate"),
@@ -437,8 +440,8 @@ PLAN_PARAM_NAMES = {
     "DO_DIGICAM_CONTROL": ("Session", "Zoom pos", "Zoom step", "Focus lock"),
     "IMAGE_START_CAPTURE": ("Camera ID", "Interval", "Count", "Sequence"),
     "IMAGE_STOP_CAPTURE": ("Camera ID", None, None, None),
-    "SET_CAMERA_ZOOM": ("Zoom type", "Zoom value", None, None),
-    "SET_CAMERA_FOCUS": ("Focus type", "Focus value", None, None),
+    "SET_CAMERA_ZOOM": ("Zoom type", "Zoom val", None, None),
+    "SET_CAMERA_FOCUS": ("Focus type", "Focus val", None, None),
     "SET_CAMERA_SOURCE": ("Camera ID", "Primary", "Secondary", None),
     "VIDEO_START_CAPTURE": ("Stream ID", "Status freq", None, None),
     "VIDEO_STOP_CAPTURE": ("Stream ID", None, None, None),
@@ -3955,7 +3958,7 @@ class MissionPlannerWindow(QMainWindow):
     # Planner does it, because a mission item's four floats mean different
     # things under different commands.
     WP_COLUMNS = [("#", 26), ("Command", None),
-                  ("P1", 74), ("P2", 74), ("P3", 74), ("P4", 74),
+                  ("P1", 66), ("P2", 66), ("P3", 66), ("P4", 66),
                   ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
                   ("Del", 34)]
     (COL_INDEX, COL_COMMAND, COL_P1, COL_P2, COL_P3, COL_P4,
@@ -4245,10 +4248,13 @@ class MissionPlannerWindow(QMainWindow):
         # clicks that cannot happen, on the flight-critical machine.
 
     # ----- the collapsing waypoint panel ---------------------------------
-    # Fits the Command names without eliding them, plus the two radius
-    # columns. The panel floats over the map, so this width costs map the
-    # operator can see only while the panel is open.
-    PANEL_W = 700
+    # Wide enough that the Command column - which stretches into whatever is
+    # left - still shows the longest name in the dropdown in full.
+    # DO_GIMBAL_MANAGER_PITCHYAW is the one that sets this: a command elided
+    # to "DO_GIMBAL_MAN..." is the one thing this column cannot do, and four
+    # parameter columns take 136 px more than the three they replaced. The
+    # panel floats over the map, so the width costs map only while it is open.
+    PANEL_W = 790
 
     def _place_panel(self):
         """Map edge to edge, panel and its handle pinned to the right."""

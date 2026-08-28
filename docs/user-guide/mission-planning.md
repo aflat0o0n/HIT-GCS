@@ -61,8 +61,8 @@ command. The four columns after **Command** are named for the parameters of the
 | `LAND` | Abort alt | Prec land | – | Yaw angle |
 | `LOITER_TURNS` | Turns | – | Radius | Xtrack |
 | `DELAY` | Delay | Hour | Minute | Second |
-| `DO_JUMP` | WP number | Repeat | – | – |
-| `SCRIPT_TIME` | Command # | Timeout | arg1 | arg2 |
+| `DO_JUMP` | WP num | Repeat | – | – |
+| `SCRIPT_TIME` | Cmd # | Timeout | arg1 | arg2 |
 
 Select a row, or change its command, and the headers follow it — changing a command
 also selects that row, so the headers and the highlighted row always describe the same
