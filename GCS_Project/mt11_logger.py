@@ -56,6 +56,7 @@ import sys
 import time
 
 RTSP_PORT = 8554
+#DEFAULT_IP = "127.0.0.1"
 DEFAULT_IP = "192.168.144.25"
 SUBSTREAM_IP = "192.168.144.80"
 SDK_PORT = 37260
@@ -567,6 +568,6 @@ def main() -> int:
     log.close()
     return 0
 
-
+print("pod_thread targeting", DEFAULT_IP)
 if __name__ == "__main__":
     sys.exit(main())

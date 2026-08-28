@@ -1,0 +1,57 @@
+MT11 session 20260820_095413  (2026-08-20T09:54:13+05:00)
+
+==================================================================
+  CONNECTION
+==================================================================
+  Host           : Suneela
+  Local address  : 127.0.0.1
+  !! Not on 192.168.144.x -- packets are going out of the wrong
+     interface. Set a static IP such as 192.168.144.30/24.
+  Pod            : 127.0.0.1:37260
+  RTSP main      : 127.0.0.1:8554  OK (16.1 ms)
+  RTSP sub       : 192.168.144.80:8554  no response
+  Stream URL     : rtsp://127.0.0.1:8554/video1
+
+==================================================================
+  CAPABILITY PROBE
+==================================================================
+    CMD  NAME                     RTT  LEN  PAYLOAD
+  -----  ------------------ ---------  ---  --------------------------
+  0x00   heartbeat                 --   --  no reply
+  0x01   firmware version        4.8ms   12  06 00 01 89 11 01 00 8a ..
+  0x02   hardware id             2.9ms   12  38 41 30 32 32 34 30 32 ..
+  0x0A   gimbal config           1.3ms    8  00 00 00 00 01 02 00 00
+  0x0D   gimbal attitude         3.9ms   12  40 01 07 07 00 00 00 00 ..
+  0x10   image mode              3.8ms    2  00 02
+  0x16   max zoom                1.4ms    2  a5 01
+
+  Answering IDs : 0x01, 0x02, 0x0A, 0x0D, 0x10, 0x16
+
+  firmware      : 060001891101008a00000000
+  hardware id   : 8A02240216
+  max zoom      : 165.1
+  mode          : Follow
+  recording     : False
+  SD card       : False
+
+==================================================================
+  ACQUISITION
+==================================================================
+  Rate     : 10 Hz
+  Duration : 3 s
+  CSV      : mt11_logs\mt11_20260820_095413.csv
+
+
+  Sent 30, received 30 (100.0%), effective 9.99 Hz
+  RTT  min 1.09 / mean 1.82 / p95 2.83 / max 7.63 ms
+  Worst sample gap 0.106 s, 0 dropouts over 1 s
+  Yaw   +32.0 .. +32.0 deg
+  Pitch +179.9 .. +179.9 deg
+  Roll  +0.0 .. +0.0 deg
+
+==================================================================
+  FILES
+==================================================================
+  mt11_logs\mt11_20260820_095413.log
+  mt11_logs\mt11_20260820_095413.csv
+  mt11_logs\mt11_20260820_095413.json

@@ -194,12 +194,11 @@ class PodTelemetryThread(QThread):
                 except OSError:
                     return ever
 
-            if now - cfg_at > 1.0:
-                cfg_at = now
-                try:
-                    pod.send(Cmd.GIMBAL_CONFIG)
-                except OSError:
-                    return ever
+            # The 1 Hz GIMBAL_CONFIG (0x0A) poll used to live here. It
+            # is gone because MT11Features polls the same command and
+            # decodes more of it; two pollers on one socket cost
+            # attitude frames for nothing. cfg_at is kept so the loop
+            # shape is unchanged.
 
             t0 = time.perf_counter()
             try:
