@@ -3733,9 +3733,21 @@ class PanelHandle(QPushButton):
 
     LABEL = "MISSION WAYPOINTS"
 
+    # Drag the strip to resize the panel; click it to collapse. The two are
+    # told apart by distance: anything under this many pixels of travel was
+    # a click, which is also what stops a shaky hand resizing the panel by
+    # four pixels every time the operator means to hide it.
+    DRAG_SLOP = 4
+
+    dragStarted = pyqtSignal()
+    dragMoved = pyqtSignal(int)     # pointer travel from the press, in px
+    toggled = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._press_x = None
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.setFixedWidth(PANEL_HANDLE_W)
         self.setSizePolicy(QSizePolicy.Policy.Fixed,
                            QSizePolicy.Policy.Expanding)
@@ -3751,6 +3763,10 @@ class PanelHandle(QPushButton):
         self._collapsed = bool(collapsed)
         if not self._collapsed:
             self._unread = False
+        # Nothing to drag when the panel is away, so the cursor stops
+        # offering it.
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._collapsed
+                       else Qt.CursorShape.SizeHorCursor)
         self._refresh_tip()
         self.update()
 
@@ -3764,8 +3780,41 @@ class PanelHandle(QPushButton):
 
     def _refresh_tip(self):
         self.setToolTip("Show the waypoint panel" if self._collapsed
-                        else "Hide the waypoint panel and give the map the "
-                             "whole window")
+                        else "Drag to resize the panel, click to hide it and "
+                             "give the map the whole window")
+
+    # ----- click to collapse, drag to resize -----
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_x = event.globalPosition().toPoint().x()
+            self._dragging = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_x is None or self._collapsed:
+            super().mouseMoveEvent(event)
+            return
+        travel = event.globalPosition().toPoint().x() - self._press_x
+        if not self._dragging and abs(travel) > self.DRAG_SLOP:
+            self._dragging = True
+            self.dragStarted.emit()
+        if self._dragging:
+            self.dragMoved.emit(travel)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._press_x is None:
+            super().mouseReleaseEvent(event)
+            return
+        was_drag = self._dragging
+        self._press_x = None
+        self._dragging = False
+        event.accept()
+        # A drag that ends over the strip must not also collapse the panel.
+        if not was_drag and self.rect().contains(event.position().toPoint()):
+            self.toggled.emit()
 
     # ----- painting -----
     def enterEvent(self, event):
@@ -3993,6 +4042,10 @@ class MissionPlannerWindow(QMainWindow):
         # Which row the param columns are named for. None until a row is
         # selected, which is also the state the table opens in.
         self._selected_row = None
+        # The panel's width is the operator's to set by dragging the handle;
+        # PANEL_W is only where it starts.
+        self.panel_w = self.PANEL_W
+        self._resize_from = self.PANEL_W
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
@@ -4231,13 +4284,11 @@ class MissionPlannerWindow(QMainWindow):
             f"#wpPanel {{ background-color: rgba({panel_rgb}, 0.97);"
             f" border-left: 1px solid {PANEL_EDGE}; }}")
         right.setContentsMargins(10, 10, 10, 10)
-        right_widget = self.wp_panel
-        # 320 px fitted the original four-column table. The Command dropdown,
-        # the Delay column and the row's remove button need the extra width,
-        # or the command names - the whole point of that column - are elided
-        # to "DO_GIMBAL_MAN...".
+
         self.panel_handle = PanelHandle(self.central)
-        self.panel_handle.clicked.connect(self.toggle_waypoint_panel)
+        self.panel_handle.toggled.connect(self.toggle_waypoint_panel)
+        self.panel_handle.dragStarted.connect(self._begin_panel_resize)
+        self.panel_handle.dragMoved.connect(self._resize_panel_by)
         self._place_panel()
 
         self.click_poll_timer = QTimer(self)
@@ -4255,6 +4306,25 @@ class MissionPlannerWindow(QMainWindow):
     # parameter columns take 136 px more than the three they replaced. The
     # panel floats over the map, so the width costs map only while it is open.
     PANEL_W = 790
+    # Below this the table is all scrollbar; above it the panel would leave
+    # no map worth looking at. The operator drags anywhere between.
+    PANEL_MIN_W = 300
+    PANEL_EDGE_KEEP = 120       # map that must stay visible beside the panel
+
+    def _begin_panel_resize(self):
+        """Remember the width the drag started from."""
+        self._resize_from = self.panel_w
+
+    def _resize_panel_by(self, travel):
+        """Pointer travel while dragging the handle. The panel is on the
+        right, so dragging LEFT makes it wider."""
+        self.panel_w = self._clamp_panel_w(self._resize_from - travel)
+        self._place_panel()
+
+    def _clamp_panel_w(self, want):
+        """Keep the panel usable, and keep some map beside it."""
+        room = self.central.width() - PANEL_HANDLE_W - self.PANEL_EDGE_KEEP
+        return int(max(self.PANEL_MIN_W, min(want, max(self.PANEL_MIN_W, room))))
 
     def _place_panel(self):
         """Map edge to edge, panel and its handle pinned to the right."""
@@ -4264,7 +4334,7 @@ class MissionPlannerWindow(QMainWindow):
         self.map_view.setGeometry(0, 0, w, h)
         self.map_view.lower()
         # Never let the panel cover the whole window on a narrow screen.
-        panel_w = max(260, min(self.PANEL_W, w - PANEL_HANDLE_W - 40))
+        panel_w = self._clamp_panel_w(self.panel_w)
         if self.wp_panel.isVisible():
             self.wp_panel.setGeometry(w - panel_w, 0, panel_w, h)
             self.panel_handle.setGeometry(
@@ -4940,6 +5010,35 @@ class MissionPlannerWindow(QMainWindow):
                     f"param{i + 1} of {plan_command_label(cmd)}"
                     + (f"\n\n{desc}" if desc else
                        "\n\nNot used by this command."))
+        self._apply_param_focus(row)
+
+    def _apply_param_focus(self, row):
+        """Dim the parameter cells of every row the headers do NOT describe.
+
+        There is one header row for a table whose rows can each carry a
+        different command, so "Acc radius" over a takeoff row is naming the
+        selected waypoint's param2, not that row's. Holding the other rows
+        back visually says which values the headers are true of, without
+        hiding numbers the operator still needs to read."""
+        table = self.wp_table
+        # setForeground counts as an item change; without this the edit
+        # handler would re-parse every cell each time a row is selected.
+        blocked = table.blockSignals(True)
+        was_updating = self._table_updating
+        self._table_updating = True
+        try:
+            for r in range(table.rowCount()):
+                lit = row is None or r == row
+                for col in self.PARAM_COLS:
+                    item = table.item(r, col)
+                    if item is None:
+                        continue
+                    dead = item.text() == "-"
+                    item.setForeground(QColor(
+                        TEXT_MUTED if (dead or not lit) else TEXT))
+        finally:
+            self._table_updating = was_updating
+            table.blockSignals(blocked)
 
     def _set_position_cells(self, row, wp):
         """Lat/lon, blanked for commands that carry no position."""

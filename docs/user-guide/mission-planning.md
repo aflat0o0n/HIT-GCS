@@ -13,8 +13,16 @@ The waypoint table and the mission controls are docked down the **right** side, 
 window at all times, so collapsing the panel reveals what was underneath instead of
 resizing and re-centring the view — nothing on screen jumps.
 
-The slim strip beside the panel collapses it (`toggle_waypoint_panel`) and brings it
-back. It only moves when you click it — nothing auto-hides while you are planning.
+The slim strip beside the panel is both its handle and its edge:
+
+- **Click** it to collapse the panel (`toggle_waypoint_panel`) and to bring it back. It
+  only moves when you click it — nothing auto-hides while you are planning.
+- **Drag** it to resize the panel. Left is wider, right is narrower, between 300 px and
+  whatever leaves a strip of map beside it. The width is yours for the session, and
+  collapsing and reopening comes back to it.
+
+A drag is told from a click by distance, so a shaky hand on the collapse button does not
+resize the panel by four pixels.
 
 While the panel is collapsed the strip shows what is behind it, and a gold dot if a
 status message arrived meanwhile (the status line lives inside the panel); the dot
