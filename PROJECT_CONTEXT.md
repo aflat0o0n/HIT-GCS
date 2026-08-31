@@ -186,7 +186,7 @@ link_alive       # derived in snapshot()
 | `set_current_wp(seq)` | ack shape |
 | `vtol_transition(to_fixed_wing: bool)` | ack shape |
 | `mission_download(kind="mission")` | `list[dict]`, includes seq 0 (home) |
-| `mission_upload(waypoints, on_progress=None)` | `{"accepted","result","items_uploaded","waypoints"}` |
+| `mission_upload(waypoints, on_progress=None)` | `{"accepted","result","items_uploaded","waypoints","takeoff_legs_added"}` — a positioned TAKEOFF is followed by a NAV_WAYPOINT at the same spot (`expand_takeoff_legs`), since ArduPilot ignores a takeoff item's lat/lon and would otherwise climb at home and skip that waypoint |
 | `mission_clear(kind="mission")` | `{"accepted","result"}` — MISSION_CLEAR_ALL |
 | `mission_start()` | begin AUTO |
 | `param_fetch_all(timeout_s=60, on_param=None)` | `{"count_received","count_expected","complete"}`; `on_param(name, value)` fires per parameter as it lands |
@@ -224,7 +224,7 @@ A `QThread` that owns a `Bridge`, polls `snapshot()` at **10 Hz**, and emits onl
 | `position(float, float)` | lat, lon — emitted when lat/lon change |
 | `status(str)` | human-readable link/command status |
 | `mission_status(str)` | mission protocol progress and results |
-| `mission_downloaded(list)` | `[{"lat","lon","alt"}, ...]`, home (seq 0) stripped |
+| `mission_downloaded(list)` | `[{"lat","lon","alt","command","frame","param1".."param4"}, ...]`, home (seq 0) stripped. The command/frame/params are carried through deliberately: flattening them made every item read back as a plain WAYPOINT, so Read-then-Write silently replaced the vehicle's TAKEOFF and RTL with waypoints |
 | `mission_cleared(bool)` | True **only** when the vehicle acknowledged the erase |
 | `param_received(str, float)` | one parameter, streamed during a refresh |
 | `home_position(float, float, float)` | lat, lon, alt **AMSL** |
@@ -331,7 +331,7 @@ at runtime.
 | `clearPath()` | data | wipe the flight trail (on connect) |
 | `addMissionWaypoint(index, lat, lon)` | data | draw a committed mission waypoint |
 | `clearMissionWaypoints()` | data | erase the mission overlay |
-| `addWaypointMarker(index, lat, lon)` | plan | draggable, numbered, right-click-deletable |
+| `addWaypointMarker(index, lat, lon)` | plan | draggable, right-click-deletable; `index` is the 1-based TABLE ROW and is stored as `m.wpIndex` (rows whose command has no position are never drawn) |
 | `clearWaypointMarkers()` | plan | erase all plan markers |
 | `recenter(lat, lon)` | plan | centre the planning map |
 | `setHomeMarker(lat, lon)` / `clearHomeMarker()` | plan | home marker |
@@ -510,19 +510,107 @@ Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .t
 
 ### 6.9 Mission planning (`MissionPlannerWindow`)
 
-Left: the Plan map. Right (320 px fixed): waypoint table (`#`, Latitude, Longitude,
-Altitude — only altitude is editable), a compact HOME frame (Lat/Lon/Alt + Pick /
-Drone Pos / Set on Vehicle), then the button rows:
+Left: the Plan map. Right (510 px fixed): waypoint table (`#`, **Command**, **Delay**,
+Latitude, Longitude, Alt, **Del** — Command, Delay and Alt are editable; lat/lon are set on
+the map), an **+ Add Waypoint** button directly under it, a compact HOME frame (Lat/Lon/Alt
++ Pick / Drone Pos / Set on Vehicle), then the button rows:
 
 | Row | Buttons |
 | --- | --- |
 | clear | **Clear All** (plan only) · **Clear on Vehicle** (MISSION_CLEAR_ALL) |
 | vehicle | **Read** · **Write** |
 | file | path + browse |
-| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt}, ...]`) |
+| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt,command,frame,param1..4}, ...]`) |
 
-Waypoint dict shape everywhere: `{"lat": float, "lon": float, "alt": float}` (alt defaults
-to 20.0 m, relative).
+Waypoint dict shape everywhere: `{"lat", "lon", "alt", "command", "frame", "param1".."param4"}`
+(alt defaults to 20.0 m relative; a click on the map adds `command` = `MAV_CMD_NAV_WAYPOINT`,
+`frame` = 3, params 0).
+
+#### The Command column
+
+The dropdown is built from `PLAN_COMMANDS`, an ordered `[(label, cmd_id)]` list assembled
+at import by `_build_plan_commands()`. It is declared in `_PLAN_COMMAND_SPEC` **by MAV_CMD
+constant name** and resolved through `getattr(mavutil.mavlink, ...)` — no MAV_CMD number is
+written out in this file. A constant the installed pymavlink lacks is dropped from the list
+rather than guessed at. Order matches Mission Planner's own Command list.
+
+Two derived sets drive the rest of the behaviour:
+
+| Set | Meaning | Used by |
+| --- | --- | --- |
+| `PLAN_POSITIONAL_CMDS` | the item carries a real lat/lon | `waypoint_has_position()` → the table's Lat/Lon columns, `_keep()` |
+| `PLAN_PATH_CMDS` ⊂ positional | the aircraft **flies to** it | `waypoint_on_path()` → markers and the flight-path line, on both maps |
+| `PLAN_DELAY_CMDS` | the item's **param1 is a time in seconds** | the Delay column |
+
+The positional/path split is the difference between *has* a coordinate and *goes* there.
+`DO_SET_ROI`, `DO_SET_ROI_LOCATION`, `DO_SET_HOME` and `DO_LAND_START` all carry a real
+coordinate — shown in the table, where it is true — but the vehicle never flies to it, so
+they get no marker and no leg: threading the path line through an ROI would draw a route
+that is never flown. (Mission Planner does draw an ROI marker off the path; this build
+shows the coordinate in the table only.)
+
+`plan_command_label(cmd)` names a command, falling back to `CMD <n>` — never a silent
+`WAYPOINT`. A command read off a vehicle that is not in the list is appended to that row's
+dropdown by number so it stays visible and selectable.
+
+**Delay = param1, and only where param1 really is a delay.** Verified against the dialect's
+own parameter text: WAYPOINT / SPLINE_WAYPOINT ("Hold time"), LOITER_TIME ("Loiter time"),
+DELAY and CONDITION_DELAY ("Delay"). For every other command the cell shows `-`, is not
+editable, and the stored param1 is left untouched — param1 on a TAKEOFF is the pitch angle
+and on a DO_JUMP the target sequence number, so a "delay" typed into either would fly a
+mission nobody planned.
+
+**Rows off the flight path draw nothing.** RTL and the `DO_*` / `CONDITION_*` families get
+no marker and no leg, on *both* maps. Because rows are skipped, `addWaypointMarker(index, ...)` is passed the
+**table row number**, and the marker records it as `m.wpIndex`; drag and right-click-delete
+report that, not the marker's slot in the array, which stops matching at the first skipped
+row.
+
+**Editing re-entrancy.** `_refresh_wp_table()` rebuilds every row and recreates the combo
+boxes, so `_on_wp_command_changed` must NOT call it — that would destroy the widget still
+emitting the signal. It updates only its own row's cells (and the markers, if the row gained
+or lost a position). `self._table_updating` guards `_on_wp_table_edited` against the writes
+both paths make.
+
+#### Adding and removing waypoints, and drag-to-reorder
+
+| Control | Method | Behaviour |
+| --- | --- | --- |
+| **−** at the end of each row | `delete_waypoint(row)` | Removes that row. No confirm — the vehicle's mission is untouched until Write, same as the map's right-click delete. The status line **names the command removed**, so a mis-click on a long plan is visible rather than just a row count ticking down. |
+| **+ Add Waypoint** under the table | `append_waypoint()` | Adds one waypoint to the **end** of the mission per click. |
+| drag a row | `WaypointTable.rowMoved` → `_move_waypoint(src, dest)` | Reorders the mission. |
+
+`insert_waypoint_below(row)` still exists and does the placement work: a plain `WAYPOINT`
+at the **midpoint of the leg it splits** (altitude averaged) so it lands on the path rather
+than somewhere to hunt for; with no following waypoint, ~55 m north of the nearest
+positioned one. `append_waypoint()` delegates to it with the last row, which is why
+repeated clicks walk outward instead of stacking every new point on one spot, then rewrites
+the status line — from that button it is an append, not an insert.
+
+**Nothing ever lands at 0,0.** Both paths fall back to home, then the drone's fix, and
+failing both they **say so and add nothing**. 0,0 is a real place in the Gulf of Guinea and
+exactly the waypoint that must never reach an aircraft.
+
+The row button comes from `_row_button()`, which binds the row at build time — safe only
+because every change rebuilds the whole table, so a button never outlives its index. Its
+glyph is `U+2212 MINUS SIGN`, not a hyphen and not an emoji: every standard font draws it
+full-width and centred, so the control looks the same on every machine.
+
+**Why the drag is intercepted.** `WaypointTable.dropEvent` does **not** let Qt perform the
+move. `InternalMove` copies item *data* between rows, and every row owns a `QComboBox` in
+its Command column — a widget, which would be left behind on the row it started on. Instead
+`drop_row(pos)` resolves the drop point (lower half of a row = after it, past the last row =
+the end) and `rowMoved` is emitted; the window reorders `self.waypoints` and rebuilds, which
+is also what keeps markers and row numbers in step. `dest` is measured against the list
+*before* the dragged row is removed, so `_move_waypoint` decrements it when moving downward,
+and treats `dest in (src, src+1)` as "dropped back where it started".
+
+Because a row is now the drag unit, **read-only cells still carry `ItemIsSelectable` and
+`ItemIsDragEnabled`** (`CELL_FLAGS`) — a row that cannot be selected cannot be picked up, and
+the coordinate columns are the easiest place to grab one. `ItemIsDropEnabled` is left off
+throughout so the indicator lands between rows. Selection fills the whole row, so
+`_table_style()` washes it in a dark `#4A1C1A` instead of full-strength `HIT_RED`, which
+drowned the muted cells and the drawn icon.
 
 **Key invariant — what the Data map shows.** The Data map mirrors the mission the
 *vehicle* holds, never the plan being edited. It is updated only by `_sync_to_data_map()`,
@@ -535,6 +623,47 @@ The window polls the map at 400 ms only while visible (`showEvent` starts the ti
 that cannot happen.
 
 ### 6.10 Parameters
+
+**Table columns:** `Parameter` · `Value` (editable) · `On Vehicle` (never editable) ·
+`Options`. Indices are `PCOL_NAME/VALUE/ONVEH/OPTIONS` on `GroundControlStation`.
+
+#### The Options column
+
+Shows what each parameter accepts, the way Mission Planner does:
+
+| Metadata | Cell |
+| --- | --- |
+| `Values` (named settings) | a **QComboBox** of `0: Disabled`, `1: Enabled`, … |
+| `Range` | read-only text `low  high  units` |
+| `Bitmask` | read-only text of the bit labels, full list in the tooltip |
+| nothing | empty |
+
+A dropdown appears **only where there is something to choose** — an empty combo box would
+be furniture, not a control.
+
+**Where the data comes from.** ArduPilot publishes `apm.pdef.json` (~2 MB per vehicle).
+`tools/build_param_meta.py` fetches Copter/Plane/Rover/Sub, keeps only values, range,
+bitmask and units, and writes `GCS_Project/param_meta.json` (~700 KB, 5 788 parameters).
+It is read **from disk**: an operator on a runway has no internet, and a parameter screen
+that only explains itself when online is no use where it is needed. Re-run the tool to
+refresh it against a newer firmware release.
+
+`param_metadata()` loads it **lazily and never fatally** — a missing or damaged file costs
+the Options column and nothing else; the GCS still connects, reads, writes and flies.
+`param_options(name)` returns `{}` for anything the table has never heard of.
+
+**One route to the vehicle.** `_on_param_option_picked` does not write anything itself: it
+puts the chosen number into the Value cell and lets `itemChanged` → `_on_param_table_edited`
+stage it. So a dropdown pick and a typed number reach the aircraft by exactly one path, with
+one set of rules — staged, painted gold, and sent only on **Write Changes to Vehicle**.
+
+`_build_options_cell` runs **once, when the row is created** (a parameter's options never
+change, and rebuilding the widget for each of 800 arriving values would throw it away 800
+times). `_sync_options_cell` then points the dropdown at the current value on every update,
+guarded by `self._param_options_updating` so that programmatic selection never looks like an
+operator edit. A value the metadata does not list gets its **own entry** rather than snapping
+to a neighbour — showing `Enabled` for a parameter the aircraft reports as 7 would be a lie
+about the vehicle.
 
 `Refresh Parameters` → `queue_param_refresh()`. Values stream in via `param_received` and
 land in `last_known_params` **even when the Parameter window has never been opened**;
@@ -628,7 +757,7 @@ theme colour. Gold darkens in Day mode for contrast on white.
 ```
 Bridge.snapshot()            → flat state dict          §4
 MavlinkThread.telemetry      → changed-keys-only dict   §5
-waypoint                     → {"lat","lon","alt"}      §6.9
+waypoint                     → {"lat","lon","alt","command","frame","param1".."param4"}  §6.9
 camera source spec           → {"kind","value","label"[,"width","height"]}  §6.4
 map events (JS→Py)           → JSON with monotonic seq  §6.2
 command results (Bridge)     → {"accepted": bool, "result": str}

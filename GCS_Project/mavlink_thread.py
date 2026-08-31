@@ -31,7 +31,11 @@ import time
 from PyQt6.QtCore import QThread, pyqtSignal
 
 import backend_link  # noqa: F401  - puts the GCS backend folder on sys.path
-from mavlink_bridge import Bridge
+# expand_takeoff_legs is re-exported for the GUI: the Plan window shows the
+# operator the same item list this thread uploads, and one definition of what
+# a takeoff expands to is the only way those two can agree.
+from mavlink_bridge import (Bridge, TAKEOFF_CMDS,  # noqa: F401
+                            expand_takeoff_legs)
 
 HEARTBEAT_TIMEOUT_SECONDS = 5
 TELEMETRY_POLL_S = 0.1          # 10 Hz
@@ -354,8 +358,14 @@ class MavlinkThread(QThread):
                 self.mission_status.emit(f"Uploading waypoint {sent}/{total}...")
             r = self.bridge.mission_upload(waypoints, on_progress=progress)
             if r.get("accepted"):
+                # A takeoff only climbs, so the engine writes a waypoint under
+                # each one to keep the leg the operator drew. Say so: the
+                # count on screen would otherwise not match the plan.
+                added = int(r.get("takeoff_legs_added", 0) or 0)
+                note = (f", {added} added under takeoff(s)" if added else "")
                 self.mission_status.emit(
-                    f"Mission upload successful ({r['waypoints']} waypoints)")
+                    f"Mission upload successful ({r['waypoints']} waypoints"
+                    f"{note})")
             else:
                 self.mission_status.emit(
                     f"Mission upload rejected by vehicle ({r.get('result')})")
@@ -365,8 +375,19 @@ class MavlinkThread(QThread):
     def _do_mission_download(self):
         try:
             items = self.bridge.mission_download()
-            # GUI wants a simple [{lat,lon,alt}, ...]; drop the home item (seq 0)
-            wps = [{"lat": it["lat"], "lon": it["lon"], "alt": it["alt"]}
+            # Drop the home item (seq 0), keep everything else INCLUDING the
+            # command, frame and params. Flattening these to {lat,lon,alt}
+            # made every item read back as a plain WAYPOINT, so a Read
+            # followed by a Write quietly replaced the vehicle's TAKEOFF and
+            # RTL with waypoints - a different mission than the one that was
+            # reviewed, with no sign on screen that anything had changed.
+            wps = [{"lat": it["lat"], "lon": it["lon"], "alt": it["alt"],
+                    "command": int(it.get("command", 16)),
+                    "frame": int(it.get("frame", 3)),
+                    "param1": float(it.get("param1", 0) or 0),
+                    "param2": float(it.get("param2", 0) or 0),
+                    "param3": float(it.get("param3", 0) or 0),
+                    "param4": float(it.get("param4", 0) or 0)}
                    for it in items if it.get("seq", 0) != 0]
             if not wps:
                 self.mission_status.emit("Vehicle has no mission stored")
