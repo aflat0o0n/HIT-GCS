@@ -186,7 +186,7 @@ link_alive       # derived in snapshot()
 | `set_current_wp(seq)` | ack shape |
 | `vtol_transition(to_fixed_wing: bool)` | ack shape |
 | `mission_download(kind="mission")` | `list[dict]`, includes seq 0 (home) |
-| `mission_upload(waypoints, on_progress=None)` | `{"accepted","result","items_uploaded","waypoints"}` |
+| `mission_upload(waypoints, on_progress=None)` | `{"accepted","result","items_uploaded","waypoints","takeoff_legs_added"}` — a positioned TAKEOFF is followed by a NAV_WAYPOINT at the same spot (`expand_takeoff_legs`), since ArduPilot ignores a takeoff item's lat/lon and would otherwise climb at home and skip that waypoint |
 | `mission_clear(kind="mission")` | `{"accepted","result"}` — MISSION_CLEAR_ALL |
 | `mission_start()` | begin AUTO |
 | `param_fetch_all(timeout_s=60, on_param=None)` | `{"count_received","count_expected","complete"}`; `on_param(name, value)` fires per parameter as it lands |

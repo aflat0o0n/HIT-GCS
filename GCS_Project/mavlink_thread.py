@@ -31,7 +31,11 @@ import time
 from PyQt6.QtCore import QThread, pyqtSignal
 
 import backend_link  # noqa: F401  - puts the GCS backend folder on sys.path
-from mavlink_bridge import Bridge
+# expand_takeoff_legs is re-exported for the GUI: the Plan window shows the
+# operator the same item list this thread uploads, and one definition of what
+# a takeoff expands to is the only way those two can agree.
+from mavlink_bridge import (Bridge, TAKEOFF_CMDS,  # noqa: F401
+                            expand_takeoff_legs)
 
 HEARTBEAT_TIMEOUT_SECONDS = 5
 TELEMETRY_POLL_S = 0.1          # 10 Hz
@@ -354,8 +358,14 @@ class MavlinkThread(QThread):
                 self.mission_status.emit(f"Uploading waypoint {sent}/{total}...")
             r = self.bridge.mission_upload(waypoints, on_progress=progress)
             if r.get("accepted"):
+                # A takeoff only climbs, so the engine writes a waypoint under
+                # each one to keep the leg the operator drew. Say so: the
+                # count on screen would otherwise not match the plan.
+                added = int(r.get("takeoff_legs_added", 0) or 0)
+                note = (f", {added} added under takeoff(s)" if added else "")
                 self.mission_status.emit(
-                    f"Mission upload successful ({r['waypoints']} waypoints)")
+                    f"Mission upload successful ({r['waypoints']} waypoints"
+                    f"{note})")
             else:
                 self.mission_status.emit(
                     f"Mission upload rejected by vehicle ({r.get('result')})")
