@@ -1,0 +1,26 @@
+UniPod MT11 diagnostic report
+generated 2026-08-20 15:20:43
+==============================================================
+
+Network
+  192.168.144.25   primary    sdk closed  rtsp closed
+  192.168.144.80   secondary  sdk closed  rtsp closed
+  main  rtsp://192.168.144.25:8554/video1
+  sub   rtsp://192.168.144.25:8554/video2  |  rtsp://192.168.144.80:8554/video1
+
+Identity
+
+Video sources
+  no reply
+
+Zoom
+  current       no reply
+
+Camera state
+
+Attitude
+
+How to read this
+  The pod reports which sensor is live via 0x10 main_stream.
+  WIDE LIVE = YES is the only positive confirmation the
+  wide-angle camera is on air. Zoom level alone does not prove it.

@@ -51,6 +51,9 @@ from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
+from pod_features import MT11Features
+from pod_panel import PodSideDock
+from pod_reticle import ReticleDrag
 
 from pymavlink import mavutil
 
@@ -2281,32 +2284,97 @@ class GridOverlayBox(QFrame):
 
 
 class OverlayBox(QFrame):
-    def __init__(self, labels):
+    """Small telemetry box. Rows stack vertically by default; pass
+    horizontal=True to lay the fields out on one line, which keeps a
+    two-field box short enough to sit beside another along the bottom
+    edge instead of stealing height from the map."""
+
+    def __init__(self, labels, horizontal=False):
         super().__init__()
         self.setStyleSheet(
             f"background-color: rgba(30,27,26,235); border: 1px solid {PANEL_EDGE}; border-radius: 6px;"
         )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(3)
+        self.horizontal = horizontal
+        layout = QHBoxLayout(self) if horizontal else QVBoxLayout(self)
+        layout.setContentsMargins(10, 6 if horizontal else 8, 10,
+                                  6 if horizontal else 8)
+        layout.setSpacing(12 if horizontal else 3)
         self.value_labels = {}
         for name in labels:
-            row = QHBoxLayout()
-            row.setSpacing(14)
             title = QLabel(name + ":")
             title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; border: none;")
             value = QLabel("--")
             value.setStyleSheet(f"color: {HIT_GOLD}; font-size: 12px; font-weight: bold; border: none;")
-            row.addWidget(title)
-            row.addStretch()
-            row.addWidget(value)
-            layout.addLayout(row)
+            if horizontal:
+                # No stretch between the pairs: a stretch would let the box
+                # grow with the window instead of hugging its contents.
+                layout.addWidget(title)
+                layout.addWidget(value)
+            else:
+                row = QHBoxLayout()
+                row.setSpacing(14)
+                row.addWidget(title)
+                row.addStretch()
+                row.addWidget(value)
+                layout.addLayout(row)
             self.value_labels[name] = value
 
     def set_value(self, name, value):
         if name in self.value_labels:
             self.value_labels[name].setText(str(value))
             _refit_overlay(self)
+
+
+class StatusFields(QWidget):
+    """Compact telemetry fields for the status bar.
+
+    Same set_value(name, value) / value_labels API as OverlayBox, so the
+    call sites in update_telemetry and _reset_connection_ui are unchanged
+    - only where the widget LIVES has moved.
+
+    GPS quality belongs here rather than floating on the map: the boxes
+    overlapped whenever the window was short, and these two numbers are
+    read before takeoff, not during it. Sitting beside the link state also
+    puts every "can I fly?" fact on one line.
+    """
+
+    def __init__(self, labels, thresholds=None):
+        super().__init__()
+        # name -> (compare, limit); compare(value, limit) True means BAD.
+        self.thresholds = thresholds or {}
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 6, 0)
+        row.setSpacing(4)
+        self.value_labels = {}
+        for name in labels:
+            title = QLabel(name + ":")
+            title.setStyleSheet(
+                f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+            value = QLabel("--")
+            value.setStyleSheet(
+                f"color: {TEXT_MUTED}; font-size: 11px; font-weight: bold;"
+                f" border: none;")
+            value.setMinimumWidth(26)
+            row.addWidget(title)
+            row.addWidget(value)
+            self.value_labels[name] = value
+
+    def set_value(self, name, value):
+        label = self.value_labels.get(name)
+        if label is None:
+            return
+        label.setText(str(value))
+        # Colour against the same limits the pre-arm check uses, so the
+        # status bar and the Arm dialog can never disagree about whether
+        # the GPS is good enough. A non-numeric placeholder stays grey.
+        colour = TEXT_MUTED
+        rule = self.thresholds.get(name)
+        if rule is not None and isinstance(value, (int, float)):
+            compare, limit = rule
+            colour = "#FF6B6B" if compare(value, limit) else "#37C871"
+        label.setStyleSheet(
+            f"color: {colour}; font-size: 11px; font-weight: bold;"
+            f" border: none;")
 
 
 class CameraSourceForm(QWidget):
@@ -2832,9 +2900,16 @@ class PodOverlay(QWidget):
         """Gimbal angles bottom-left, link/mode bottom-right, both inside
         the picture so they cannot drift onto the black letterbox bars."""
         s = self.sample
+        # Below this width the picture is the floating thumbnail. Three
+        # angle rows plus link/mode/zoom leaves no video visible at that
+        # size, so the thumbnail shows the gimbal angles only - that is
+        # the one thing an operator needs from a glance at a thumbnail.
+        compact = r.width() < 320
         big = max(9, int(min(r.width(), r.height()) * 0.030))
+        if compact:
+            big = max(9, min(big, int(r.height() * 0.11)))
         small = max(8, int(big * 0.78))
-        pad = max(6, int(r.width() * 0.012))
+        pad = max(4, int(r.width() * 0.012))
 
         gold = QColor(HIT_GOLD)
         warn = QColor(235, 170, 60)
@@ -2859,11 +2934,14 @@ class PodOverlay(QWidget):
             self._halo(p, x, y, text, warn if unverified else gold)
             y -= line_h
 
-        if unverified:
+        if unverified and not compact:
             f2 = QFont("Consolas")
             f2.setPixelSize(small)
             p.setFont(f2)
             self._halo(p, x, y - 2, "AXES UNCALIBRATED", warn)
+
+        if compact:
+            return                      # angles only on the thumbnail
 
         # right side: zoom, mode, link quality
         f3 = QFont("Consolas")
@@ -3056,6 +3134,9 @@ class CameraView(QWidget):
         if overlay is not None:
             overlay.setGeometry(0, 0, w, max(0, h - strip_h))
             overlay.set_video_rect(self._video_rect())
+            _dock = getattr(self.window(), "pod_dock", None)
+        if _dock is not None:
+            _dock.reposition()
             overlay.raise_()
         pad = getattr(self, "gimbal_pad", None)
         if pad is not None and pad.isVisible():
@@ -3101,6 +3182,9 @@ class CameraView(QWidget):
         measured against the previous layout.
         """
         self.pod_overlay.set_video_rect(self._video_rect())
+        _dock = getattr(self.window(), "pod_dock", None)
+        if _dock is not None:
+            _dock.reposition()
         if self.gimbal_pad.isVisible():
             self._place_gimbal_pad()
 
@@ -3443,21 +3527,17 @@ class MapOverlayContainer(QWidget):
     floats as a second panel over the map. Both floating panels can be
     dragged anywhere and resized from their bottom-right grip; clicking
     the camera/map thumbnail (without dragging) swaps the two views.
-    The HDOP and info boxes keep floating along the bottom edge."""
+    The Lat/Lon/Alt/Battery box keeps floating along the bottom edge."""
 
-    def __init__(self, map_view, camera_view, horizon_widget,
-                 hdop_box, info_box):
+    def __init__(self, map_view, camera_view, horizon_widget, info_box):
         super().__init__()
         self.map_view = map_view
         self.camera_view = camera_view
-        self.hdop_box = hdop_box
-        self.hdop_box.setParent(self)
         self.info_box = info_box
         self.info_box.setParent(self)
         # A box that grew to fit new telemetry has to be re-centred and
         # re-anchored to the bottom edge, or it grows off-centre and down
         # over the edge of the map.
-        self.hdop_box.on_resized = self._place_overlay_boxes
         self.info_box.on_resized = self._place_overlay_boxes
 
         self.camera_is_main = False   # start: map big, camera floating
@@ -3502,14 +3582,12 @@ class MapOverlayContainer(QWidget):
         self._place_overlay_boxes()
 
     def _place_overlay_boxes(self):
-        """Size the two telemetry overlays to their contents and pin them
-        to the bottom edge - HDOP left, Lat/Lon/Alt/Battery centred.
+        """Size the telemetry overlay to its contents and pin it to the
+        bottom edge. HDOP/Sat used to float here too and overlapped this
+        box on a short window; they live in the status bar now.
 
-        Also called by the boxes themselves when a value grows past the
-        width they were last laid out at (see _refit_overlay)."""
-        self.hdop_box.adjustSize()
-        self.hdop_box.move(10, self.height() - self.hdop_box.height() - 10)
-        self.hdop_box.raise_()
+        Also called by the box itself when a value grows past the width it
+        was last laid out at (see _refit_overlay)."""
         self.info_box.adjustSize()
         self.info_box.move((self.width() - self.info_box.width()) // 2,
                            self.height() - self.info_box.height() - 10)
@@ -5848,6 +5926,7 @@ class GroundControlStation(QMainWindow):
         self.leaflet_available = os.path.isfile(os.path.join(here, "leaflet", "leaflet.js")) and \
             os.path.isfile(os.path.join(here, "leaflet", "leaflet.css"))
 
+
         self._build_central_widget()
 
     # ----- offline map tiles ------------------------------------------------
@@ -6773,7 +6852,14 @@ class GroundControlStation(QMainWindow):
         self.map_view.setHtml(build_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
 
-        self.hdop_box = OverlayBox(["HDOP", "Sat"])
+        # GPS quality lives in the status bar, permanently: showMessage()
+        # only writes the transient area, so a connection message can never
+        # cover these.
+        self.hdop_box = StatusFields(
+            ["HDOP", "Sat"],
+            thresholds={"HDOP": (lambda v, lim: v > lim, MAX_HDOP_FOR_ARM),
+                        "Sat": (lambda v, lim: v < lim, MIN_SATS_FOR_ARM)})
+        self.statusBar().addPermanentWidget(self.hdop_box)
         # Lat/Lon/Alt/Battery as a 4-cell grid across the map's bottom
         self.info_box = GridOverlayBox(
             ["Latitude", "Longitude", "Altitude", "Battery"], columns=4)
@@ -6812,7 +6898,7 @@ class GroundControlStation(QMainWindow):
 
         self.map_container = MapOverlayContainer(
             self.map_view, self.camera_view, self.horizon_view,
-            self.hdop_box, self.info_box)
+            self.info_box)
         map_container = self.map_container
         map_container.setMinimumHeight(300)
 
@@ -6962,6 +7048,14 @@ class GroundControlStation(QMainWindow):
             self.pod_thread.sample.connect(self.on_pod_sample)
             self.pod_thread.link.connect(self.on_pod_link)
             self.pod_thread.start()
+            self.pod_features = MT11Features(self.pod_thread, self)
+            self.pod_features.feedback.connect(self.camera_view.set_status)
+            self.pod_dock = PodSideDock(self.pod_features, self.camera_view,
+                            panel=PANEL, text=TEXT, gold=HIT_GOLD, red=HIT_RED)
+            self.pod_dock.reposition()
+            self.reticle_drag = ReticleDrag(self.pod_thread, self.camera_view,
+                                features=self.pod_features)
+
 
         self.camera_settings_dialog = QDialog(self)
         self.camera_settings_dialog.setWindowTitle("Camera Source")
@@ -8484,6 +8578,8 @@ class GroundControlStation(QMainWindow):
         self.stop_hud_camera_probe()
         if self.hud_camera_thread is not None:
             self.hud_camera_thread.stop()
+        if getattr(self, "pod_features", None) is not None:
+            self.pod_features.stop()
         if getattr(self, "pod_thread", None) is not None:
             self.pod_thread.stop()
             self.pod_thread.wait(3000)
