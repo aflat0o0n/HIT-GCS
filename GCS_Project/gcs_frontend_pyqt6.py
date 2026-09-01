@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
-    QAbstractItemView, QSizePolicy,
+    QAbstractItemView, QSizePolicy, QProgressBar,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
@@ -5907,6 +5907,7 @@ class GroundControlStation(QMainWindow):
         # Guards the Options dropdowns against the programmatic selection
         # _sync_options_cell makes when a value arrives from the vehicle.
         self._param_options_updating = False
+        self._param_settle = None
         # Edits staged in the table but not yet written to the flight
         # controller, {name: new_value}. Kept on the window rather than the
         # tab so a pending edit survives the Parameter tool window being
@@ -6308,6 +6309,13 @@ class GroundControlStation(QMainWindow):
             f"QHeaderView::section {{ background-color: #17140F; color: {HIT_GOLD}; border: none;"
             f" padding: 5px; font-size: 10px; font-weight: bold; }}"
             f"QTableWidget::item:selected {{ background-color: {HIT_RED}; }}"
+            f"QTableWidget QComboBox {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" padding: 2px 4px; font-size: 11px; }}"
+            f"QTableWidget QComboBox QAbstractItemView {{ background-color: {PANEL};"
+            f" color: {TEXT}; selection-background-color: {HIT_RED};"
+            f" selection-color: white; border: 1px solid {PANEL_EDGE};"
+            f" outline: none; }}"
         )
 
     def _on_conn_type_changed(self, index):
@@ -6623,6 +6631,20 @@ class GroundControlStation(QMainWindow):
         # The window may be minimised on the taskbar or buried behind the main
         # window; either way the tab button brings it back.
         present_window(win)
+        if index == 2:
+            self._auto_load_parameters()
+
+    def _auto_load_parameters(self):
+        """Pull the vehicle's parameters the first time the Parameter window is
+        opened on a live link, so the operator does not have to find Refresh to
+        see an empty table's contents. Skipped once anything is cached or
+        staged: reopening the window must never restart a download that has
+        already run, nor discard typed-but-unwritten edits."""
+        if self.mav_thread is None:
+            return
+        if self.last_known_params or self.pending_params:
+            return
+        self.refresh_parameters()
 
     def toggle_arm(self):
         """One button for both actions: what it does depends on the
@@ -6816,7 +6838,7 @@ class GroundControlStation(QMainWindow):
         # _log_records) is deliberately kept, so both windows repopulate in
         # full the next time they are opened.
         for attr in ("param_table", "param_count_label", "param_filter_edit",
-                     "param_write_btn", "param_revert_btn",
+                     "param_write_btn", "param_revert_btn", "param_progress",
                      "param_pending_label",
                      "log_view", "log_filter_combo", "log_autoscroll_chk"):
             if hasattr(self, attr):
@@ -7604,6 +7626,16 @@ class GroundControlStation(QMainWindow):
         self.param_count_label = QLabel("0 parameters loaded")
         self.param_count_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 10px;")
         top.addWidget(self.param_count_label)
+        self.param_progress = QProgressBar()
+        self.param_progress.setFixedWidth(220)
+        self.param_progress.setVisible(False)
+        self.param_progress.setStyleSheet(
+            f"QProgressBar {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" font-size: 10px; text-align: center; }}"
+            f"QProgressBar::chunk {{ background-color: {HIT_GOLD};"
+            f" border-radius: 3px; }}")
+        top.addWidget(self.param_progress)
         top.addStretch()
         layout.addLayout(top)
 
@@ -7649,7 +7681,8 @@ class GroundControlStation(QMainWindow):
             ["Parameter", "Value", "On Vehicle", "Options"])
         head = self.param_table.horizontalHeader()
         head.setSectionResizeMode(self.PCOL_NAME,
-                                  QHeaderView.ResizeMode.ResizeToContents)
+                                  QHeaderView.ResizeMode.Interactive)
+        self.param_table.setColumnWidth(self.PCOL_NAME, 200)
         head.setSectionResizeMode(self.PCOL_VALUE,
                                   QHeaderView.ResizeMode.Fixed)
         self.param_table.setColumnWidth(self.PCOL_VALUE, 90)
@@ -7697,6 +7730,15 @@ class GroundControlStation(QMainWindow):
         self.param_table.setRowCount(0)
         self.param_table.blockSignals(False)
         self.param_rows = {}
+        self.param_count_label.setText("0 parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            # 0..0 is Qt's busy state: the FC has not told us how many
+            # parameters it holds yet, and inventing a total would be a lie
+            # about how much is left.
+            self.param_progress.setFormat("Requesting...")
+            self.param_progress.setRange(0, 0)
+            self.param_progress.setVisible(True)
         self.mav_thread.queue_param_refresh()
         self.statusBar().showMessage("Requesting parameters from vehicle...")
 
@@ -7709,6 +7751,29 @@ class GroundControlStation(QMainWindow):
         self.pending_params.pop(name, None)
         self._show_param_row(name, value)
 
+    def on_param_batch(self, items, received, total):
+        """A chunk of a full refresh. Each value still goes through
+        on_param_received, so a batched load and a single read-back reach the
+        table by exactly one route - only the progress reporting is different."""
+        for name, value in items:
+            self.on_param_received(name, value)
+        if hasattr(self, "param_table"):
+            # The settle timer only updates the counters. Repaint here so the
+            # rows are on screen even if that timer never runs.
+            self.param_table.viewport().update()
+            self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            if total > 0:
+                self.param_progress.setFormat("%v / %m parameters")
+                self.param_progress.setRange(0, total)
+                self.param_progress.setValue(min(received, total))
+            self.param_progress.setVisible(True)
+        self.statusBar().showMessage(
+            f"Loading parameters: {received}"
+            + (f" of {total}" if total else "") + "...")
+        
     def _show_param_row(self, name, value):
         """Draw one parameter into the table. Split out from
         on_param_received because rebuilding the tab re-draws every cached
@@ -7742,11 +7807,38 @@ class GroundControlStation(QMainWindow):
             self._build_options_cell(row, name)
         self._sync_options_cell(name, value)
         self._paint_param_row(name)
-        self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
-        self._update_pending_label()
         # a row arriving while a filter is active must respect that filter
-        self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        if self.param_filter_edit.text().strip():
+            self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        self._defer_param_ui_settle()
 
+    def _defer_param_ui_settle(self):
+        """Re-count the rows, re-evaluate Write and hide the progress bar once
+        the burst stops, instead of on each of 800+ arrivals - every one of
+        those figures is stale a millisecond later.
+
+        It deliberately does NOT freeze the table. An earlier version wrapped
+        the burst in setUpdatesEnabled(False)/(True), which bought very little
+        on top of the batching in mavlink_thread and made a timer that never
+        fired indistinguishable from a failed load: the rows were all present
+        and invisible. On the screen an operator reads before flight, a table
+        that lies about being empty is worse than one that repaints too often.
+        """
+        if self._param_settle is None:
+            self._param_settle = QTimer(self)
+            self._param_settle.setSingleShot(True)
+            self._param_settle.timeout.connect(self._settle_param_ui)
+        self._param_settle.start(250)
+
+    def _settle_param_ui(self):
+        if not hasattr(self, "param_table"):
+            return          # window was torn down mid-burst (theme rebuild)
+        if hasattr(self, "param_progress"):
+            self.param_progress.setVisible(False)
+        self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+        self._update_pending_label()
+        self._apply_param_filter(self.param_filter_edit.text())
     @staticmethod
     def _fmt_param(value):
         """Trim MAVLink's float noise without hiding real precision: 1.0 reads
@@ -7769,7 +7861,6 @@ class GroundControlStation(QMainWindow):
         choices = meta.get("v")
         if choices:
             combo = QComboBox()
-            combo.setStyleSheet(self._combo_style())
             for choice, label in choices:
                 combo.addItem(param_option_label(choice, label), choice)
             combo.setToolTip(
@@ -8192,14 +8283,13 @@ class GroundControlStation(QMainWindow):
             if hasattr(self.mav_thread, "mission_cleared"):
                 self.mav_thread.mission_cleared.connect(self.on_mission_cleared)
             self.mav_thread.param_received.connect(self.on_param_received)
-            # Optional backend capability, as above: batch parameter write.
+            if hasattr(self.mav_thread, "param_batch"):
+                self.mav_thread.param_batch.connect(self.on_param_batch)
             if hasattr(self.mav_thread, "param_write_progress"):
                 self.mav_thread.param_write_progress.connect(
                     self.on_param_write_progress)
                 self.mav_thread.param_write_done.connect(
                     self.on_param_write_done)
-            # Optional backend capability: connect it only if this build's
-            # mavlink_thread actually emits HOME_POSITION.
             if hasattr(self.mav_thread, "home_position"):
                 self.mav_thread.home_position.connect(self.on_home_position)
             else:
