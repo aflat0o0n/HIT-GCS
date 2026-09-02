@@ -45,6 +45,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
+    QAbstractItemView, QSizePolicy, QProgressBar, QScrollArea, 
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
@@ -257,6 +258,345 @@ MIN_BATTERY_FOR_ARM = 20  # percent
 MAV_FRAME_GLOBAL_RELATIVE_ALT = 3
 MAV_CMD_NAV_WAYPOINT = 16
 HEARTBEAT_TIMEOUT_SECONDS = 5
+
+# ---------------------------------------------------------------------------
+# Mission commands offered by the Plan screen's Command dropdown
+# ---------------------------------------------------------------------------
+# Listed in the same order Mission Planner shows them, so an operator who
+# plans in MP finds them where they expect. The numbers are NEVER written out
+# here: each entry names its MAV_CMD constant and the value is read from the
+# pymavlink dialect the rest of the GCS talks. A hand-typed enum that drifts
+# from the dialect would upload a command the aircraft does something ELSE
+# with, which is the one failure mode this screen cannot have.
+#
+# A constant missing from an older pymavlink is dropped from the list rather
+# than guessed at - the dropdown then simply does not offer it.
+_PLAN_COMMAND_SPEC = [
+    ("WAYPOINT", "MAV_CMD_NAV_WAYPOINT"),
+    ("TAKEOFF", "MAV_CMD_NAV_TAKEOFF"),
+    ("RETURN_TO_LAUNCH", "MAV_CMD_NAV_RETURN_TO_LAUNCH"),
+    ("ATTITUDE_TIME", "MAV_CMD_NAV_ATTITUDE_TIME"),
+    ("DELAY", "MAV_CMD_NAV_DELAY"),
+    ("GUIDED_ENABLE", "MAV_CMD_NAV_GUIDED_ENABLE"),
+    ("LAND", "MAV_CMD_NAV_LAND"),
+    ("LOITER_TIME", "MAV_CMD_NAV_LOITER_TIME"),
+    ("LOITER_TURNS", "MAV_CMD_NAV_LOITER_TURNS"),
+    ("LOITER_UNLIM", "MAV_CMD_NAV_LOITER_UNLIM"),
+    ("LOITER_TO_ALT", "MAV_CMD_NAV_LOITER_TO_ALT"),
+    ("PAYLOAD_PLACE", "MAV_CMD_NAV_PAYLOAD_PLACE"),
+    ("SCRIPT_TIME", "MAV_CMD_NAV_SCRIPT_TIME"),
+    ("DO_SEND_SCRIPT_MESSAGE", "MAV_CMD_DO_SEND_SCRIPT_MESSAGE"),
+    ("SPLINE_WAYPOINT", "MAV_CMD_NAV_SPLINE_WAYPOINT"),
+    ("VTOL_TAKEOFF", "MAV_CMD_NAV_VTOL_TAKEOFF"),
+    ("VTOL_LAND", "MAV_CMD_NAV_VTOL_LAND"),
+    ("IMAGE_START_CAPTURE", "MAV_CMD_IMAGE_START_CAPTURE"),
+    ("IMAGE_STOP_CAPTURE", "MAV_CMD_IMAGE_STOP_CAPTURE"),
+    ("SET_CAMERA_ZOOM", "MAV_CMD_SET_CAMERA_ZOOM"),
+    ("SET_CAMERA_FOCUS", "MAV_CMD_SET_CAMERA_FOCUS"),
+    ("SET_CAMERA_SOURCE", "MAV_CMD_SET_CAMERA_SOURCE"),
+    ("VIDEO_START_CAPTURE", "MAV_CMD_VIDEO_START_CAPTURE"),
+    ("VIDEO_STOP_CAPTURE", "MAV_CMD_VIDEO_STOP_CAPTURE"),
+    ("DO_AUX_FUNCTION", "MAV_CMD_DO_AUX_FUNCTION"),
+    ("DO_CHANGE_SPEED", "MAV_CMD_DO_CHANGE_SPEED"),
+    ("DO_DIGICAM_CONFIGURE", "MAV_CMD_DO_DIGICAM_CONFIGURE"),
+    ("DO_DIGICAM_CONTROL", "MAV_CMD_DO_DIGICAM_CONTROL"),
+    ("DO_ENGINE_CONTROL", "MAV_CMD_DO_ENGINE_CONTROL"),
+    ("DO_GIMBAL_MANAGER_PITCHYAW", "MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW"),
+    ("DO_GRIPPER", "MAV_CMD_DO_GRIPPER"),
+    ("DO_GUIDED_LIMITS", "MAV_CMD_DO_GUIDED_LIMITS"),
+    ("DO_JUMP", "MAV_CMD_DO_JUMP"),
+    ("JUMP_TAG", "MAV_CMD_JUMP_TAG"),
+    ("DO_JUMP_TAG", "MAV_CMD_DO_JUMP_TAG"),
+    ("DO_LAND_START", "MAV_CMD_DO_LAND_START"),
+    ("DO_MOUNT_CONTROL", "MAV_CMD_DO_MOUNT_CONTROL"),
+    ("DO_PARACHUTE", "MAV_CMD_DO_PARACHUTE"),
+    ("DO_REPEAT_RELAY", "MAV_CMD_DO_REPEAT_RELAY"),
+    ("DO_REPEAT_SERVO", "MAV_CMD_DO_REPEAT_SERVO"),
+    ("DO_SET_CAM_TRIGG_DIST", "MAV_CMD_DO_SET_CAM_TRIGG_DIST"),
+    ("DO_SET_HOME", "MAV_CMD_DO_SET_HOME"),
+    ("DO_SET_RELAY", "MAV_CMD_DO_SET_RELAY"),
+    ("DO_SET_RESUME_REPEAT_DIST", "MAV_CMD_DO_SET_RESUME_REPEAT_DIST"),
+    ("DO_SET_ROI", "MAV_CMD_DO_SET_ROI"),
+    ("DO_SET_ROI_LOCATION", "MAV_CMD_DO_SET_ROI_LOCATION"),
+    ("DO_SET_ROI_NONE", "MAV_CMD_DO_SET_ROI_NONE"),
+    ("DO_SET_SERVO", "MAV_CMD_DO_SET_SERVO"),
+    ("DO_SPRAYER", "MAV_CMD_DO_SPRAYER"),
+    ("DO_WINCH", "MAV_CMD_DO_WINCH"),
+    ("CONDITION_DELAY", "MAV_CMD_CONDITION_DELAY"),
+    ("CONDITION_DISTANCE", "MAV_CMD_CONDITION_DISTANCE"),
+    ("CONDITION_YAW", "MAV_CMD_CONDITION_YAW"),
+]
+
+
+def _build_plan_commands():
+    """(ordered [(label, cmd_id)], {cmd_id: label}) for the Command dropdown."""
+    ordered, by_id = [], {}
+    for label, const in _PLAN_COMMAND_SPEC:
+        cmd = getattr(mavutil.mavlink, const, None)
+        if cmd is None:
+            continue
+        ordered.append((label, int(cmd)))
+        by_id.setdefault(int(cmd), label)
+    return ordered, by_id
+
+
+PLAN_COMMANDS, PLAN_COMMAND_LABELS = _build_plan_commands()
+
+# Commands that carry a real latitude/longitude, so the table shows their
+# coordinates. Everything else (RTL, most of the DO_* and CONDITION_*
+# families) is an instruction that happens wherever the aircraft already is;
+# those rows show "-" instead of whatever stale or zero coordinate the item
+# happens to hold.
+PLAN_POSITIONAL_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS
+    if label in {"WAYPOINT", "TAKEOFF", "LAND", "LOITER_TIME", "LOITER_TURNS",
+                 "LOITER_UNLIM", "LOITER_TO_ALT", "SPLINE_WAYPOINT",
+                 "PAYLOAD_PLACE", "VTOL_TAKEOFF", "VTOL_LAND",
+                 "DO_SET_HOME", "DO_LAND_START", "DO_SET_ROI",
+                 "DO_SET_ROI_LOCATION"}
+}
+
+# Of those, the ones the aircraft actually FLIES TO. Only these get a marker
+# and a leg on the flight path. The difference matters: a DO_SET_ROI carries a
+# coordinate, but it is where the camera points, not somewhere the vehicle
+# goes - threading the path line through it would draw a route that is never
+# flown, and the same goes for a DO_SET_HOME or a DO_LAND_START. Their
+# coordinates are still shown in the table, which is where they are true.
+PLAN_PATH_CMDS = {
+    cmd for label, cmd in PLAN_COMMANDS
+    if label in {"WAYPOINT", "TAKEOFF", "LAND", "LOITER_TIME", "LOITER_TURNS",
+                 "LOITER_UNLIM", "LOITER_TO_ALT", "SPLINE_WAYPOINT",
+                 "PAYLOAD_PLACE", "VTOL_TAKEOFF", "VTOL_LAND"}
+}
+
+# Commands whose param1 really is a time in seconds. The Plan table's "Delay"
+# column edits param1, so it is live only for these - param1 on a TAKEOFF is
+# the pitch angle and on a DO_JUMP the target sequence number, and typing a
+# hold time into either is how a mission ends up flying something nobody
+# planned. Their param1 is left exactly as loaded, just not shown as a delay.
+# Verified against the dialect's own parameter descriptions - param1 reads
+# "Hold time" / "Loiter time" / "Delay" for exactly these, and "Minimum pitch"
+# (TAKEOFF), "Number of turns" (LOITER_TURNS) or "Maximum distance to descend"
+# (PAYLOAD_PLACE) for the near misses.
+# ---------------------------------------------------------------------------
+# What param1..param4 MEAN, per command
+# ---------------------------------------------------------------------------
+# A mission item carries four bare floats. What they mean depends entirely on
+# the command: param2 is an acceptance radius on a WAYPOINT, a front
+# transition heading on a VTOL_TAKEOFF, a precision-land mode on a LAND and
+# the hour of the day on a DELAY. Mission Planner renames its four param
+# columns to match the selected row, and this screen now does the same.
+#
+# WHICH params a command uses, and the long text behind each one, come from
+# the pymavlink dialect at runtime - the same source the Command dropdown is
+# built from, so it cannot drift from the aircraft's own definition. What is
+# hand-written here is only the SHORT NAME shown in a narrow column, because
+# the dialect's descriptions are sentences ("Acceptance radius (if the sphere
+# with this radius is hit, the waypoint counts as reached)") and a column
+# header has room for two words. Anything missing from this table falls back
+# to the dialect's own wording, shortened; nothing is invented.
+# Names are kept to about nine characters: that is what the column has
+# room for, and a header that elides tells the operator less than a
+# short one. The cell's own tooltip always spells the parameter out.
+PLAN_PARAM_NAMES = {
+    "WAYPOINT": ("Delay", "Acc radius", "Pass by", "Yaw angle"),
+    "SPLINE_WAYPOINT": ("Delay", None, None, None),
+    "TAKEOFF": ("Min pitch", None, None, "Yaw angle"),
+    "VTOL_TAKEOFF": (None, "Trans hdg", None, "Yaw angle"),
+    "LAND": ("Abort alt", "Prec land", None, "Yaw angle"),
+    "VTOL_LAND": ("Land opts", None, "Apch alt", "Yaw angle"),
+    "LOITER_TIME": ("Time", None, "Radius", "Xtrack"),
+    "LOITER_TURNS": ("Turns", None, "Radius", "Xtrack"),
+    "LOITER_UNLIM": (None, None, "Radius", "Yaw angle"),
+    "LOITER_TO_ALT": ("Head req", "Radius", None, "Xtrack"),
+    "PAYLOAD_PLACE": ("Max desc", None, None, None),
+    "ATTITUDE_TIME": ("Time", "Roll", "Pitch", "Yaw"),
+    "DELAY": ("Delay", "Hour", "Minute", "Second"),
+    "GUIDED_ENABLE": ("Enable", None, None, None),
+    "SCRIPT_TIME": ("Cmd #", "Timeout", "arg1", "arg2"),
+    "DO_SEND_SCRIPT_MESSAGE": ("ID", "Value 1", "Value 2", "Value 3"),
+    "CONDITION_DELAY": ("Delay", None, None, None),
+    "CONDITION_DISTANCE": ("Distance", None, None, None),
+    "CONDITION_YAW": ("Angle", "Speed", "Direction", "Relative"),
+    "DO_JUMP": ("WP num", "Repeat", None, None),
+    "JUMP_TAG": ("Tag", None, None, None),
+    "DO_JUMP_TAG": ("Tag", "Repeat", None, None),
+    "DO_CHANGE_SPEED": ("Speed type", "Speed", "Throttle", None),
+    "DO_SET_ROI": ("ROI mode", "WP index", "ROI index", None),
+    "DO_SET_HOME": ("Use curr", None, None, None),
+    "DO_SET_SERVO": ("Servo #", "PWM", None, None),
+    "DO_SET_RELAY": ("Relay #", "Setting", None, None),
+    "DO_REPEAT_SERVO": ("Servo #", "PWM", "Count", "Cycle time"),
+    "DO_REPEAT_RELAY": ("Relay #", "Count", "Cycle time", None),
+    "DO_SET_CAM_TRIGG_DIST": ("Distance", "Shutter", "Trig now", None),
+    "DO_SET_RESUME_REPEAT_DIST": ("Distance", None, None, None),
+    "DO_GRIPPER": ("Gripper #", "Action", None, None),
+    "DO_WINCH": ("Winch #", "Action", "Length", "Rate"),
+    "DO_PARACHUTE": ("Action", None, None, None),
+    "DO_SPRAYER": ("Enable", None, None, None),
+    "DO_AUX_FUNCTION": ("Function", "Level", None, None),
+    "DO_ENGINE_CONTROL": ("Start", "Cold start", "Ht delay", "Options"),
+    "DO_GUIDED_LIMITS": ("Timeout", "Min alt", "Max alt", "Horiz limit"),
+    "DO_MOUNT_CONTROL": ("Pitch", "Roll", "Yaw", None),
+    "DO_GIMBAL_MANAGER_PITCHYAW": ("Pitch", "Yaw", "Pitch rate", "Yaw rate"),
+    "DO_DIGICAM_CONFIGURE": ("Mode", "Shutter", "Aperture", "ISO"),
+    "DO_DIGICAM_CONTROL": ("Session", "Zoom pos", "Zoom step", "Focus lock"),
+    "IMAGE_START_CAPTURE": ("Camera ID", "Interval", "Count", "Sequence"),
+    "IMAGE_STOP_CAPTURE": ("Camera ID", None, None, None),
+    "SET_CAMERA_ZOOM": ("Zoom type", "Zoom val", None, None),
+    "SET_CAMERA_FOCUS": ("Focus type", "Focus val", None, None),
+    "SET_CAMERA_SOURCE": ("Camera ID", "Primary", "Secondary", None),
+    "VIDEO_START_CAPTURE": ("Stream ID", "Status freq", None, None),
+    "VIDEO_STOP_CAPTURE": ("Stream ID", None, None, None),
+}
+
+# Dialect wording that means "this command does not use this parameter".
+_PARAM_UNUSED = ("", "empty", "reserved", "user defined", "user-defined")
+
+
+def _dialect_params(cmd):
+    """{1..4: description} for a command, straight from the dialect."""
+    entry = mavutil.mavlink.enums.get("MAV_CMD", {}).get(int(cmd))
+    return (getattr(entry, "param", None) or {}) if entry is not None else {}
+
+
+def _shorten(desc):
+    """First clause of a dialect description, for a command with no name here."""
+    text = re.split(r"[.(,;:]| - | if | in degrees", desc)[0].strip()
+    text = re.sub(r"\s+", " ", text)
+    return text[:18] if text else None
+
+
+def plan_param_spec(cmd):
+    """[(short name or None, full description or None)] for param1..param4.
+
+    A name of None means this command does not use that parameter: the cell
+    shows "-", cannot be edited, and the stored value is left exactly as
+    loaded. That is the rule that stops a number typed under one command
+    reaching the aircraft as something else entirely under another."""
+    label = PLAN_COMMAND_LABELS.get(int(cmd))
+    names = PLAN_PARAM_NAMES.get(label, (None, None, None, None))
+    described = _dialect_params(cmd)
+    spec = []
+    for i in range(4):
+        desc = (described.get(i + 1) or "").strip()
+        used = desc and desc.lower().rstrip(".") not in _PARAM_UNUSED \
+            and not desc.lower().startswith("reserved")
+        if not used:
+            spec.append((None, None))
+            continue
+        spec.append((names[i] or _shorten(desc) or "param%d" % (i + 1), desc))
+    return spec
+
+
+def plan_command_label(cmd):
+    """Human name for a MAV_CMD, falling back to the raw number for a command
+    this build does not know - never a silent 'WAYPOINT'."""
+    return PLAN_COMMAND_LABELS.get(int(cmd), f"CMD {int(cmd)}")
+
+
+def waypoint_has_position(wp):
+    """The item carries a lat/lon worth showing in the table."""
+    return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_POSITIONAL_CMDS
+
+
+def waypoint_on_path(wp):
+    """The aircraft flies to this item, so it belongs on the map and on the
+    flight-path line."""
+    return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
+
+
+# ---------------------------------------------------------------------------
+# Parameter metadata (the Parameter screen's Options column)
+# ---------------------------------------------------------------------------
+# ArduPilot publishes what each parameter accepts - the enumerated choices, the
+# numeric range, the bitmask labels - as apm.pdef.json, about 2 MB per vehicle.
+# tools/build_param_meta.py distils the four vehicle types down to just those
+# three things and writes param_meta.json next to this file, which is read from
+# DISK: an operator on a runway has no internet, and a parameter screen that
+# only explains itself when online is no use where it is actually needed.
+#
+# Shape, per parameter name:
+#   {"v": [[value, label], ...],   # enumerated choices -> a dropdown
+#    "r": [low, high],             # numeric range      -> shown as "low high"
+#    "b": [[bit, label], ...],     # bitmask labels
+#    "u": "deg/s"}                 # units
+PARAM_META_FILE = "param_meta.json"
+_PARAM_META = None
+
+
+def param_metadata():
+    """The whole table, loaded once on first use.
+
+    Lazily, and never fatally: a missing or damaged file costs the Options
+    column and nothing else. The GCS still connects, still reads and writes
+    parameters, and still flies."""
+    global _PARAM_META
+    if _PARAM_META is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            PARAM_META_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                _PARAM_META = json.load(f)
+        except (OSError, ValueError):
+            _PARAM_META = {}
+    return _PARAM_META
+
+
+def param_options(name):
+    """What this parameter accepts, or {} if the table has never heard of it."""
+    entry = param_metadata().get(name)
+    return entry if isinstance(entry, dict) else {}
+
+
+def param_option_label(choice, label):
+    """'0: Disabled' - the value first, because that is what gets written to
+    the aircraft and what every ArduPilot document refers to."""
+    return f"{choice}: {label}"
+
+def _option_number(value):
+    """0.0 reads as '0'. The value is what gets written to the aircraft, and
+    ArduPilot's own documents write these as whole numbers."""
+    return int(value) if float(value).is_integer() else value
+
+
+def _option_pairs(spec):
+    """[(value, label)] from either shape param_meta.json has carried: a list
+    of pairs, or an object keyed by value. A malformed entry costs one line in
+    the dialog rather than the whole Parameter screen."""
+    if isinstance(spec, dict):
+        spec = list(spec.items())
+    pairs = []
+    for entry in spec or ():
+        try:
+            value, label = entry
+            pairs.append((float(value), str(label)))
+        except (TypeError, ValueError):
+            continue
+    return pairs
+
+def param_option_list(meta):
+    """Every setting a parameter accepts, or None when it has none named.
+
+    Static: it lists what is on offer and never marks which is in force. The
+    Value column already says that, and a marker here only invited the reading
+    that value 0 means "the option labelled 0 is selected" - true for an enum,
+    false for a bitmask, where 0 means no bits are set at all.
+
+    Both kinds print the number the flight controller actually stores, so
+    anything on this line can be typed straight into the Value cell. For an
+    enum that is the setting's own value; for a bitmask it is the bit's
+    decimal weight, and the parameter's value is the sum of the ones wanted.
+    """
+    choices = _option_pairs(meta.get("v"))
+    if choices:
+        return "   ".join(param_option_label(_option_number(c), l)
+                          for c, l in choices)
+    bits = _option_pairs(meta.get("b"))
+    if bits:
+        return "   ".join(f"{int(bit)} : {label}"
+                          for bit, label in bits)
+    
 GPS_FIX_TYPES = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
 
 
@@ -894,7 +1234,11 @@ PLAN_MAP_HTML_TEMPLATE = """
         lastClickLon = e.latlng.lng;
     });
 
-    function markerIndex(m) { return waypointMarkers.indexOf(m); }
+    // Which row of the Plan table a marker belongs to. NOT the marker's slot
+    // in waypointMarkers: rows whose command has no position (RTL, DO_*) are
+    // never drawn, so from the first one onwards the two stop matching and a
+    // drag or a delete would land on the wrong waypoint.
+    function markerIndex(m) { return m.wpIndex; }
 
     function makeIcon(index) {
         return L.divIcon({
@@ -906,8 +1250,11 @@ PLAN_MAP_HTML_TEMPLATE = """
     }
 
     function addWaypointMarker(index, lat, lon) {
+        // index is the 1-based row number shown in the Plan table, so the
+        // label on the map and the row an operator reads always agree.
         // draggable so waypoints can be repositioned by hand
         var m = L.marker([lat, lon], {icon: makeIcon(index), draggable: true}).addTo(map);
+        m.wpIndex = index - 1;
         m.on('drag', function() { redrawLine(); });
         m.on('dragend', function() {
             var i = markerIndex(m);
@@ -1060,7 +1407,8 @@ def build_plan_map_html():
 # (GCS/mavlink_bridge.Bridge), but exposes the SAME signals and queue_*
 # methods this GUI has always used - so the GUI code below is unchanged.
 # ---------------------------------------------------------------------------
-from mavlink_thread import MavlinkThread
+from mavlink_thread import (MavlinkThread, TAKEOFF_CMDS,
+                            expand_takeoff_legs)
 
 
 
@@ -3350,6 +3698,40 @@ SUBWINDOW_FLAGS = (
 )
 
 
+# A window asks for its DESIGN size; the screen decides what it gets. The
+# sizes below were chosen on a large monitor, and on a 1366x768 laptop - with
+# the app's own 1.2 UI scale on top - a 1100x700 request lands taller than the
+# desktop, so the operator drags and resizes the Plan window every time it is
+# opened. Clamping to the available geometry (which already excludes the
+# taskbar) and centring means it opens usable on whatever it lands on.
+SCREEN_MARGIN_W = 60
+SCREEN_MARGIN_H = 80
+
+
+def screen_of(win, ref=None):
+    """The screen this window will appear on, preferring the one `ref` is on."""
+    for candidate in (ref, win):
+        if candidate is not None:
+            scr = candidate.screen()
+            if scr is not None:
+                return scr
+    return QApplication.primaryScreen()
+
+
+def fit_to_screen(win, want_w, want_h, ref=None):
+    """Size `win` to at most the usable screen area, then centre it there."""
+    scr = screen_of(win, ref)
+    if scr is None:                       # no screen at all (headless probe)
+        win.resize(want_w, want_h)
+        return
+    avail = scr.availableGeometry()
+    w = max(320, min(want_w, avail.width() - SCREEN_MARGIN_W))
+    h = max(240, min(want_h, avail.height() - SCREEN_MARGIN_H))
+    win.resize(w, h)
+    win.move(avail.x() + (avail.width() - w) // 2,
+             avail.y() + (avail.height() - h) // 2)
+
+
 def present_window(win):
     """Bring a sub-window to the operator, from whatever state it is in.
 
@@ -3359,6 +3741,17 @@ def present_window(win):
         win.setWindowState(
             (win.windowState() & ~Qt.WindowState.WindowMinimized)
             | Qt.WindowState.WindowActive)
+    # The window may have been sized on a bigger monitor that is now
+    # unplugged, or moved to a smaller one. Only re-fit when it genuinely no
+    # longer fits: re-centring a window the operator has placed deliberately
+    # would be its own annoyance.
+    if not win.isMaximized() and not win.isFullScreen():
+        scr = screen_of(win)
+        if scr is not None:
+            avail = scr.availableGeometry()
+            if (win.width() > avail.width()
+                    or win.height() > avail.height()):
+                fit_to_screen(win, win.width(), win.height())
     win.show()
     win.raise_()
     win.activateWindow()
@@ -3406,7 +3799,7 @@ class ToolWindow(QMainWindow):
         # Unparented windows count towards "last window closed"; without this
         # the whole GCS would quit if this happened to be the last one shut.
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.resize(900, 620)
+        fit_to_screen(self, 900, 620, ref=main_app)
         self._force_close = False
         holder = QWidget()
         lay = QVBoxLayout(holder)
@@ -3440,10 +3833,313 @@ class ToolWindow(QMainWindow):
         _refresh_main_tabs(self.main_app)
 
 
+# Width of the strip that collapses the waypoint panel. Narrow enough that
+# the map keeps the space, wide enough to be an easy mouse target.
+PANEL_HANDLE_W = 20
+
+
+class PanelHandle(QPushButton):
+    """The slim strip between the waypoint panel and the Plan map.
+
+    Clicking it collapses the panel so the map has the whole window, and
+    clicks it back. It is always visible - a panel that can be hidden needs
+    a way back that is on screen, not in a menu - and when collapsed it says
+    what is behind it rather than leaving a bare arrow.
+
+    The status line lives inside the panel, so a message that arrives while
+    the panel is collapsed would go unseen. Rather than pop the panel open
+    under the operator's hands, the strip shows a dot and carries the text in
+    its tooltip until the panel is opened again."""
+
+    LABEL = "MISSION WAYPOINTS"
+
+    # Drag the strip to resize the panel; click it to collapse. The two are
+    # told apart by distance: anything under this many pixels of travel was
+    # a click, which is also what stops a shaky hand resizing the panel by
+    # four pixels every time the operator means to hide it.
+    DRAG_SLOP = 4
+
+    dragStarted = pyqtSignal()
+    dragMoved = pyqtSignal(int)     # pointer travel from the press, in px
+    toggled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._press_x = None
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setFixedWidth(PANEL_HANDLE_W)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed,
+                           QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFlat(True)
+        self._collapsed = False
+        self._hover = False
+        self._unread = False
+        self._refresh_tip()
+
+    # ----- state -----
+    def set_collapsed(self, collapsed):
+        self._collapsed = bool(collapsed)
+        if not self._collapsed:
+            self._unread = False
+        # Nothing to drag when the panel is away, so the cursor stops
+        # offering it.
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._collapsed
+                       else Qt.CursorShape.SizeHorCursor)
+        self._refresh_tip()
+        self.update()
+
+    def flag_unread(self, text):
+        """A status message arrived while the panel was hidden."""
+        if not self._collapsed:
+            return
+        self._unread = True
+        self.setToolTip(f"{self.LABEL.title()}: {text}\n\nClick to show the panel")
+        self.update()
+
+    def _refresh_tip(self):
+        self.setToolTip("Show the waypoint panel" if self._collapsed
+                        else "Drag to resize the panel, click to hide it and "
+                             "give the map the whole window")
+
+    # ----- click to collapse, drag to resize -----
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_x = event.globalPosition().toPoint().x()
+            self._dragging = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_x is None or self._collapsed:
+            super().mouseMoveEvent(event)
+            return
+        travel = event.globalPosition().toPoint().x() - self._press_x
+        if not self._dragging and abs(travel) > self.DRAG_SLOP:
+            self._dragging = True
+            self.dragStarted.emit()
+        if self._dragging:
+            self.dragMoved.emit(travel)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._press_x is None:
+            super().mouseReleaseEvent(event)
+            return
+        was_drag = self._dragging
+        self._press_x = None
+        self._dragging = False
+        event.accept()
+        # A drag that ends over the strip must not also collapse the panel.
+        if not was_drag and self.rect().contains(event.position().toPoint()):
+            self.toggled.emit()
+
+    # ----- painting -----
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        painter.fillRect(0, 0, w, h, QColor(PANEL))
+        painter.setPen(QPen(QColor(PANEL_EDGE), 1))
+        painter.drawLine(0, 0, 0, h)
+        painter.drawLine(w - 1, 0, w - 1, h)
+
+        ink = QColor(HIT_GOLD) if self._hover else QColor(TEXT_MUTED)
+        painter.setPen(QPen(ink, 2, cap=Qt.PenCapStyle.RoundCap,
+                            join=Qt.PenJoinStyle.RoundJoin))
+        # Chevron points the way the panel will travel: right to send it off
+        # the edge, left to pull it back over the map.
+        cx, cy, arm = w / 2.0, 16.0, 3.5
+        tip = cx - arm if self._collapsed else cx + arm
+        back = cx + arm if self._collapsed else cx - arm
+        painter.drawLine(QPointF(back, cy - arm), QPointF(tip, cy))
+        painter.drawLine(QPointF(tip, cy), QPointF(back, cy + arm))
+
+        if self._collapsed:
+            painter.save()
+            painter.translate(w / 2.0, h / 2.0)
+            painter.rotate(-90)
+            font = painter.font()
+            font.setPointSize(8)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(ink)
+            painter.drawText(QRectF(-h / 2.0, -w / 2.0, h, w),
+                             int(Qt.AlignmentFlag.AlignCenter), self.LABEL)
+            painter.restore()
+            if self._unread:
+                painter.setBrush(QColor(HIT_GOLD))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(w / 2.0, h - 14.0), 3.5, 3.5)
+        painter.end()
+
+
+class WaypointTable(QTableWidget):
+    """The Plan screen's waypoint table, with rows that reorder by dragging.
+
+    The move is deliberately NOT left to Qt. Its own InternalMove copies item
+    data between rows, and every row here owns a QComboBox in the Command
+    column - a widget, not item data, which would be left behind on the row it
+    started on. So the drop is intercepted and turned into one signal; the
+    window reorders the waypoint list and rebuilds the table from it, which is
+    also what keeps the map markers and the row numbers in step."""
+
+    rowMoved = pyqtSignal(int, int)     # source row, insertion point
+    # Anything that moves the cells under the floating + button: a resize, a
+    # scroll, a column that changed width.
+    viewportChanged = pyqtSignal()
+
+    # Qt's own drop indicator cannot say what this table actually does. It
+    # reports OnItem for everything except the outer 2 px of a row, and paints
+    # a BOX AROUND THE ROW - which reads as "drop onto this waypoint and
+    # replace it". The drop never does that: drop_row() inserts BETWEEN rows
+    # on the half-way rule. So Qt's indicator is switched off in the window
+    # that builds this table, and the real insertion point is drawn here.
+    _drop_slot = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # A column changing width moves the cells sideways WITHOUT resizing
+        # the table, so resizeEvent never fires and the header has to say so
+        # itself - otherwise the floating + is left behind at the old x.
+        self.horizontalHeader().sectionResized.connect(
+            lambda *_: self.viewportChanged.emit())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewportChanged.emit()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.viewportChanged.emit()
+
+    def dragMoveEvent(self, event):
+        super().dragMoveEvent(event)
+        if event.source() is not self:
+            return              # not a reorder; leave it to the base class
+        self.note_drop_at(event.position().toPoint())
+        event.accept()
+
+    def note_drop_at(self, pos):
+        """Remember where a drop here would land, and redraw the line."""
+        slot = self.drop_row(pos)
+        if slot != self._drop_slot:
+            self._drop_slot = slot
+            self.viewport().update()
+            # The + floats in the empty space below the last row, which is
+            # exactly where a row is dropped to send it to the end. A button
+            # there would swallow that drop, so it gets out of the way for
+            # the duration of the drag.
+            self.viewportChanged.emit()
+        return slot
+
+    def dragLeaveEvent(self, event):
+        self._clear_drop_slot()
+        super().dragLeaveEvent(event)
+
+    def _clear_drop_slot(self):
+        if self._drop_slot is not None:
+            self._drop_slot = None
+            self.viewport().update()
+            self.viewportChanged.emit()
+
+    def _slot_y(self, slot):
+        """Screen y of the boundary a drop at `slot` would insert on."""
+        if self.rowCount() == 0:
+            return 0
+        if slot < self.rowCount():
+            return self.visualRect(self.model().index(slot, 0)).top()
+        return self.visualRect(
+            self.model().index(self.rowCount() - 1, 0)).bottom()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_slot is None:
+            return
+        y = max(1, min(self._slot_y(self._drop_slot),
+                       self.viewport().height() - 2))
+        painter = QPainter(self.viewport())
+        painter.setPen(QPen(QColor(HIT_GOLD), 2))
+        painter.drawLine(2, y, self.viewport().width() - 2, y)
+        # End caps: a bare line can be mistaken for a row separator, and the
+        # operator is deciding where a leg of the flight goes.
+        painter.drawLine(2, y - 3, 2, y + 3)
+        painter.drawLine(self.viewport().width() - 2, y - 3,
+                         self.viewport().width() - 2, y + 3)
+        painter.end()
+
+    def drop_row(self, pos):
+        """Which slot in the list a drop at `pos` means.
+
+        Dropping on the lower half of a row means "after it", the upper half
+        "before it", and past the last row means "at the end" - the same
+        reading as the drop indicator Qt draws while dragging."""
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return self.rowCount()
+        rect = self.visualRect(index)
+        return index.row() + (1 if pos.y() >= rect.center().y() else 0)
+
+    def dropEvent(self, event):
+        if event.source() is not self:
+            # A drop from somewhere else in the app is not a reorder.
+            super().dropEvent(event)
+            return
+        dest = self.drop_row(event.position().toPoint())
+        self._clear_drop_slot()
+        # NOT MoveAction. Qt's startDrag() cleans up after a move it believes
+        # it performed: when drag.exec() returns MoveAction it deletes the
+        # source row from the view. This table does not work that way - the
+        # window rebuilds it from self.waypoints - so that cleanup ran AFTER
+        # the rebuild and quietly removed one row from the display. The plan
+        # still held every waypoint and Write still uploaded them, so the
+        # operator saw a mission one leg shorter than the one that would fly.
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self.rowMoved.emit(self.currentRow(), dest)
+
+
 class MissionPlannerWindow(QMainWindow):
     """Standalone mission planning window: click-to-add waypoints on a map,
     edit them, and Read/Write missions to the vehicle or Load/Save them
     to a file - matching real Mission Planner's Plan screen workflow."""
+
+    # (header, fixed pixel width or None to stretch). Command stretches
+    # because its names are the long ones (DO_GIMBAL_MANAGER_PITCHYAW).
+    # "Alt rel" is not a space saving: the home panel on this same screen
+    # shows an altitude AMSL (520 m at Taxila), and an unlabelled "Alt" of
+    # 50 next to an unlabelled "Alt" of 520 is read as two numbers in one
+    # datum. They are not - every item here is metres ABOVE HOME.
+    # P1..P4 are placeholders: the headers are rewritten to the selected
+    # row's own parameter names (see _update_param_headers), the way Mission
+    # Planner does it, because a mission item's four floats mean different
+    # things under different commands.
+    WP_COLUMNS = [("#", 26), ("Command", None),
+                  ("P1", 66), ("P2", 66), ("P3", 66), ("P4", 66),
+                  ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
+                  ("Del", 34)]
+    (COL_INDEX, COL_COMMAND, COL_P1, COL_P2, COL_P3, COL_P4,
+     COL_LAT, COL_LON, COL_ALT, COL_DELETE) = range(10)
+    PARAM_COLS = (COL_P1, COL_P2, COL_P3, COL_P4)
+
+    # Read-only cells still take part in selection and dragging - a row that
+    # cannot be selected cannot be picked up, and the coordinate columns are
+    # the easiest place to grab a row by. Drop-enabled is cleared throughout
+    # so the drop indicator lands BETWEEN rows rather than on one.
+    CELL_FLAGS = (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                  | Qt.ItemFlag.ItemIsDragEnabled)
 
     def __init__(self, main_app):
         # Independent top-level window, same as ToolWindow above: own taskbar
@@ -3455,7 +4151,7 @@ class MissionPlannerWindow(QMainWindow):
         self.setWindowFlags(SUBWINDOW_FLAGS)
         self.setWindowIcon(app_icon())
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.resize(1100, 700)
+        fit_to_screen(self, 1100, 700, ref=main_app)
         self.waypoints = []
         self._last_click_seq = 0
         self._last_drag_seq = 0
@@ -3463,38 +4159,116 @@ class MissionPlannerWindow(QMainWindow):
         self._last_dl_seq = 0
         self._centered_on_drone = False
         self._home_pick_mode = False
+        # Which row the param columns are named for. None until a row is
+        # selected, which is also the state the table opens in.
+        self._selected_row = None
+        # The panel's width is the operator's to set by dragging the handle;
+        # PANEL_W is only where it starts.
+        self.panel_w = self.PANEL_W
+        self._resize_from = self.PANEL_W
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QHBoxLayout(central)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-        central.setStyleSheet(f"background-color: {BG};")
+        # No layout on the central widget: the map fills it and the waypoint
+        # panel floats OVER the map's right edge rather than taking space from
+        # it, so collapsing the panel does not resize the map underneath - the
+        # view never jumps, and the operator keeps the whole window of map
+        # whether the panel is open or shut. Same arrangement the Data screen
+        # uses for its own floating panels; geometry is set in _place_panel().
+        self.central = QWidget()
+        self.setCentralWidget(self.central)
+        self.central.setStyleSheet(f"background-color: {BG};")
 
-        self.map_view = QWebEngineView()
+        self.map_view = QWebEngineView(self.central)
         self.map_view.setHtml(build_plan_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
-        layout.addWidget(self.map_view, stretch=2)
 
         right = QVBoxLayout()
         heading = QLabel("MISSION WAYPOINTS")
         heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
         right.addWidget(heading)
 
-        hint = QLabel("Click on the map to add a waypoint.")
+        hint = QLabel("Click the map to add a waypoint, or \u002b under the "
+                      "table. Set its command in the Command column, "
+                      "\u2212 removes it, and rows can be dragged to reorder "
+                      "the mission.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         right.addWidget(hint)
 
-        self.wp_table = QTableWidget(0, 4)
-        self.wp_table.setHorizontalHeaderLabels(["#", "Latitude", "Longitude", "Altitude (m)"])
-        self.wp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        # Guards _on_wp_table_edited against the writes _refresh_wp_table
+        # makes while rebuilding, and against a Delay cell being rewritten
+        # from inside a Command change.
+        self._table_updating = False
+
+        self.wp_table = WaypointTable(0, len(self.WP_COLUMNS))
+        self.wp_table.setHorizontalHeaderLabels(
+            [c[0] for c in self.WP_COLUMNS])
+        alt_head = self.wp_table.horizontalHeaderItem(self.COL_ALT)
+        if alt_head is not None:
+            alt_head.setToolTip(
+                "Altitude in metres ABOVE HOME, not above sea level\n"
+                "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME panel below "
+                "shows home's own altitude, which is AMSL.")
+        self._update_param_headers()
+        header = self.wp_table.horizontalHeader()
+        for col, (_, width) in enumerate(self.WP_COLUMNS):
+            if width is None:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            else:
+                header.setSectionResizeMode(
+                    col, QHeaderView.ResizeMode.Fixed)
+                self.wp_table.setColumnWidth(col, width)
+        self.wp_table.verticalHeader().setVisible(False)
         self.wp_table.setStyleSheet(self._table_style())
+        # Drag a row to reorder the mission. Whole rows, one at a time: a
+        # waypoint is the unit an operator thinks in, and a multi-row move
+        # would have to define what happens to the legs between them.
+        self.wp_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.wp_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.wp_table.setDragEnabled(True)
+        self.wp_table.setAcceptDrops(True)
+        # Off: WaypointTable draws its own insertion line, because Qt's
+        # indicator would box the row under the cursor and promise a swap.
+        self.wp_table.setDropIndicatorShown(False)
+        self.wp_table.setDragDropOverwriteMode(False)
+        # DragDrop, not InternalMove. InternalMove forces MoveAction as the
+        # ONLY action a drop may take, which makes Qt clean up after itself by
+        # deleting the row it believes it moved - a row this window has
+        # already rebuilt from self.waypoints. The table then showed one
+        # waypoint fewer than the plan actually held, while Write still
+        # uploaded them all. In DragDrop mode the drop can answer CopyAction
+        # (see WaypointTable.dropEvent) and Qt deletes nothing.
+        self.wp_table.setDragDropMode(
+            QAbstractItemView.DragDropMode.DragDrop)
         self.wp_table.itemChanged.connect(self._on_wp_table_edited)
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
+        self.wp_table.rowMoved.connect(self._move_waypoint)
         right.addWidget(self.wp_table, stretch=1)
+
+        # One click, one more waypoint on the end of the mission. The map is
+        # still the natural way to place a point, but a plan can be grown
+        # without leaving the table - and the map cannot be clicked at all
+        # before it has loaded.
+        #
+        # Same size and styling as the row's own remove button, and indented
+        # to sit under the Command column, so + and - read as the pair they
+        # are. It was a full-width banner before, which gave the commonest
+        # action on the screen more weight than Write.
+        # It floats INSIDE the table, on the empty row under the last one and
+        # in the Command column - where the next waypoint is about to appear.
+        # Its position is read off the table rather than hard-coded, so it
+        # follows the cells: down as rows are added, sideways if a column is
+        # added or resized, and with the content when the table scrolls.
+        self.add_wp_btn = self._glyph_button(
+            "\u002b", "Add a waypoint to the end of the mission", HIT_GOLD)
+        self.add_wp_btn.setParent(self.wp_table.viewport())
+        self.add_wp_btn.clicked.connect(
+            lambda _checked=False: self.append_waypoint())
+        self.wp_table.viewportChanged.connect(self._place_add_button)
+        self._place_add_button()
 
         # ---- Home position (compact) --------------------------------------
         home_frame = QFrame()
@@ -3545,8 +4319,15 @@ class MissionPlannerWindow(QMainWindow):
         fields.addWidget(lon_lbl)
         self.home_lon_edit = _compact("--", 88)
         fields.addWidget(self.home_lon_edit)
-        alt_lbl = self._field_label("Alt"); alt_lbl.setStyleSheet(
+        # Labelled AMSL permanently, not just as placeholder text: the
+        # placeholder disappears the moment a home is read from the vehicle,
+        # which is exactly when the number (520.09 at Taxila) starts sitting
+        # next to waypoint altitudes of 50 in the table above it.
+        alt_lbl = self._field_label("Alt AMSL"); alt_lbl.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        alt_lbl.setToolTip(
+            "Home altitude above MEAN SEA LEVEL. Waypoint altitudes in the "
+            "table are measured from here, not from this number.")
         fields.addWidget(alt_lbl)
         self.home_alt_edit = _compact("m AMSL", 60)
         fields.addWidget(self.home_alt_edit)
@@ -3609,10 +4390,26 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         right.addWidget(self.status_label)
 
-        right_widget = QWidget()
-        right_widget.setLayout(right)
-        right_widget.setFixedWidth(320)
-        layout.addWidget(right_widget)
+        self.wp_panel = QWidget(self.central)
+        self.wp_panel.setLayout(right)
+        # Named so the background applies to the panel itself and does not
+        # cascade into the table and buttons inside it. Near-opaque rather
+        # than solid: enough of the map shows through at the edges to read as
+        # a panel lying ON the map, without costing any legibility.
+        self.wp_panel.setObjectName("wpPanel")
+        self.wp_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        panel_rgb = ", ".join(str(int(PANEL.lstrip("#")[i:i + 2], 16))
+                              for i in (0, 2, 4))
+        self.wp_panel.setStyleSheet(
+            f"#wpPanel {{ background-color: rgba({panel_rgb}, 0.97);"
+            f" border-left: 1px solid {PANEL_EDGE}; }}")
+        right.setContentsMargins(10, 10, 10, 10)
+
+        self.panel_handle = PanelHandle(self.central)
+        self.panel_handle.toggled.connect(self.toggle_waypoint_panel)
+        self.panel_handle.dragStarted.connect(self._begin_panel_resize)
+        self.panel_handle.dragMoved.connect(self._resize_panel_by)
+        self._place_panel()
 
         self.click_poll_timer = QTimer(self)
         self.click_poll_timer.timeout.connect(self._poll_map_click)
@@ -3621,9 +4418,71 @@ class MissionPlannerWindow(QMainWindow):
         # would keep querying the web view 2.5 times a second forever - for
         # clicks that cannot happen, on the flight-critical machine.
 
+    # ----- the collapsing waypoint panel ---------------------------------
+    # Wide enough that the Command column - which stretches into whatever is
+    # left - still shows the longest name in the dropdown in full.
+    # DO_GIMBAL_MANAGER_PITCHYAW is the one that sets this: a command elided
+    # to "DO_GIMBAL_MAN..." is the one thing this column cannot do, and four
+    # parameter columns take 136 px more than the three they replaced. The
+    # panel floats over the map, so the width costs map only while it is open.
+    PANEL_W = 790
+    # Below this the table is all scrollbar; above it the panel would leave
+    # no map worth looking at. The operator drags anywhere between.
+    PANEL_MIN_W = 300
+    PANEL_EDGE_KEEP = 120       # map that must stay visible beside the panel
+
+    def _begin_panel_resize(self):
+        """Remember the width the drag started from."""
+        self._resize_from = self.panel_w
+
+    def _resize_panel_by(self, travel):
+        """Pointer travel while dragging the handle. The panel is on the
+        right, so dragging LEFT makes it wider."""
+        self.panel_w = self._clamp_panel_w(self._resize_from - travel)
+        self._place_panel()
+
+    def _clamp_panel_w(self, want):
+        """Keep the panel usable, and keep some map beside it."""
+        room = self.central.width() - PANEL_HANDLE_W - self.PANEL_EDGE_KEEP
+        return int(max(self.PANEL_MIN_W, min(want, max(self.PANEL_MIN_W, room))))
+
+    def _place_panel(self):
+        """Map edge to edge, panel and its handle pinned to the right."""
+        w, h = self.central.width(), self.central.height()
+        if w <= 0 or h <= 0:
+            return
+        self.map_view.setGeometry(0, 0, w, h)
+        self.map_view.lower()
+        # Never let the panel cover the whole window on a narrow screen.
+        panel_w = self._clamp_panel_w(self.panel_w)
+        if self.wp_panel.isVisible():
+            self.wp_panel.setGeometry(w - panel_w, 0, panel_w, h)
+            self.panel_handle.setGeometry(
+                w - panel_w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+        else:
+            self.panel_handle.setGeometry(
+                w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+        self.wp_panel.raise_()
+        self.panel_handle.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_panel()
+
+    def toggle_waypoint_panel(self):
+        self.set_waypoint_panel_visible(not self.wp_panel.isVisible())
+
+    def set_waypoint_panel_visible(self, visible):
+        """Show or hide the panel. The map underneath is untouched either
+        way - it is already the full width of the window."""
+        self.wp_panel.setVisible(bool(visible))
+        self.panel_handle.set_collapsed(not visible)
+        self._place_panel()
+
     # ----- window lifecycle ----------------------------------------------
     def showEvent(self, event):
         super().showEvent(event)
+        self._place_panel()
         self.click_poll_timer.start(400)
         # Heading is pushed only when it CHANGES by a couple of degrees, so a
         # window opened between two pushes would otherwise sit at 0 until the
@@ -3666,13 +4525,33 @@ class MissionPlannerWindow(QMainWindow):
             f" border-radius: 4px; padding: 4px 6px; font-size: 12px; }}"
         )
 
+    def _combo_style(self):
+        """Sits inside a table row, so it is tighter than the main window's
+        copy - the larger font and padding there would push the row height
+        past the plain cells beside it."""
+        return (
+            f"QComboBox {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 3px;"
+            f" padding: 1px 4px; font-size: 11px; }}"
+            f"QComboBox QAbstractItemView {{ background-color: {PANEL}; color: {TEXT};"
+            f" selection-background-color: {HIT_RED}; selection-color: white;"
+            f" border: 1px solid {PANEL_EDGE}; outline: none; }}"
+        )
+
     def _table_style(self):
         return (
             f"QTableWidget {{ background-color: {PANEL}; color: {TEXT}; border: 1px solid {PANEL_EDGE};"
             f" gridline-color: {PANEL_EDGE}; font-size: 11px; }}"
             f"QHeaderView::section {{ background-color: #17140F; color: {HIT_GOLD}; border: none;"
-            f" padding: 5px; font-size: 10px; font-weight: bold; }}"
-            f"QTableWidget::item:selected {{ background-color: {HIT_RED}; }}"
+            f" padding: 4px 3px; font-size: 10px; font-weight: bold; }}"
+            # Selecting used to tint one cell; it now fills the whole row,
+            # because a row is what gets dragged. Full-strength HIT_RED across
+            # six columns drowns the muted "-" cells and the drawn trash icon,
+            # so the selected row gets a dark wash of the same hue and keeps
+            # its own text colours.
+            f"QTableWidget::item:selected {{ background-color: #4A1C1A;"
+            f" color: {TEXT}; }}"
+            f"QTableWidget {{ selection-background-color: #4A1C1A; }}"
         )
 
     def _make_button(self, text, handler):
@@ -3691,8 +4570,7 @@ class MissionPlannerWindow(QMainWindow):
     def _on_map_loaded(self, ok):
         self.map_ready = ok
         if ok and self.waypoints:
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+            self._redraw_markers()
         # if the drone position was known before the map loaded, draw and
         # center on it now (once), matching the Data map
         if ok:
@@ -3751,6 +4629,17 @@ class MissionPlannerWindow(QMainWindow):
             self.home_source_label.setText(f"{source} (not sent)")
             self.home_source_label.setStyleSheet(
                 f"color: {HIT_GOLD}; font-size: 9px; border: none;")
+        # The altitude tooltips quote home's AMSL figure, so a new home
+        # makes every one of them stale.
+        if self.waypoints:
+            self._table_updating = True
+            self.wp_table.blockSignals(True)
+            try:
+                for row, wp in enumerate(self.waypoints):
+                    self._set_alt_cell(row, wp)
+            finally:
+                self.wp_table.blockSignals(False)
+                self._table_updating = False
         if self.map_ready:
             self.map_view.page().runJavaScript(
                 f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
@@ -3902,26 +4791,151 @@ class MissionPlannerWindow(QMainWindow):
             self.status_label.setText(f"Waypoint {index + 1} moved (Write to apply)")
 
     def delete_waypoint(self, index):
-        if 0 <= index < len(self.waypoints):
-            del self.waypoints[index]
-            self._refresh_wp_table()
-            self._redraw_markers()
+        """Discard one waypoint from the plan. The vehicle's own mission is
+        untouched until Write, which is why this does not confirm - the same
+        as the map's right-click delete, and as Mission Planner."""
+        if not (0 <= index < len(self.waypoints)):
+            return
+        gone = self.waypoints.pop(index)
+        self._refresh_wp_table()
+        self._redraw_markers()
+        # Name what went, so a mis-click on a 30-row plan is visible rather
+        # than just a row count that ticked down.
+        self.status_label.setText(
+            f"Deleted {index + 1} {plan_command_label(gone['command'])} - "
+            f"{len(self.waypoints)} left (Write to apply)")
+
+    def append_waypoint(self):
+        """The + button under the command list: one more waypoint on the end.
+
+        It reuses the insert placement, so a plan grown from the button walks
+        outward from the last point instead of stacking every new waypoint on
+        the same spot. An empty plan has nothing to walk from, so it starts at
+        home or the vehicle's fix - and says so rather than guessing if it has
+        neither."""
+        if self.waypoints:
+            before = len(self.waypoints)
+            self.insert_waypoint_below(before - 1)
+            if len(self.waypoints) > before:
+                # insert_waypoint_below reports an insertion; from this button
+                # it is an append, and the operator should read it as one.
+                self.status_label.setText(
+                    f"Added waypoint {len(self.waypoints)} - drag its marker "
+                    f"to place it (Write to apply)")
+            return
+        main = getattr(self, "main_app", None)
+        if self.home is not None:
+            lat, lon = self.home["lat"], self.home["lon"]
+        elif main is not None and getattr(main, "drone_lat", None) is not None:
+            lat, lon = main.drone_lat, main.drone_lon
+        else:
             self.status_label.setText(
-                f"Waypoint deleted - {len(self.waypoints)} left (Write to apply)")
+                "No home or GPS fix yet - click the map to place the first "
+                "waypoint")
+            return
+        self.add_waypoint(lat, lon)
+        self.wp_table.selectRow(0)
+        self.status_label.setText(
+            "First waypoint added - drag its marker to place it "
+            "(Write to apply)")
+
+    def insert_waypoint_below(self, row):
+        """Add a waypoint between this row and the next.
+
+        It lands at the midpoint of the leg it splits, so an inserted point
+        sits on the path it was inserted into instead of somewhere the
+        operator has to hunt for. With no leg to halve it goes a short way on
+        from the nearest waypoint that has a position, and if the plan holds
+        no position at all there is nowhere honest to put it - saying so beats
+        inventing a coordinate."""
+        n = len(self.waypoints)
+        if not (0 <= row < n):
+            return
+        prev = next((self.waypoints[i] for i in range(row, -1, -1)
+                     if waypoint_has_position(self.waypoints[i])), None)
+        nxt = next((self.waypoints[i] for i in range(row + 1, n)
+                    if waypoint_has_position(self.waypoints[i])), None)
+        if prev is not None and nxt is not None:
+            lat = (prev["lat"] + nxt["lat"]) / 2.0
+            lon = (prev["lon"] + nxt["lon"]) / 2.0
+            alt = (float(prev["alt"]) + float(nxt["alt"])) / 2.0
+        elif prev is not None or nxt is not None:
+            near = prev if prev is not None else nxt
+            # ~55 m north: far enough to grab and drag, close enough to see.
+            lat, lon = near["lat"] + 0.0005, near["lon"]
+            alt = float(near["alt"])
+        elif self.home is not None:
+            lat, lon, alt = self.home["lat"], self.home["lon"], 20.0
+        else:
+            main = getattr(self, "main_app", None)
+            if main is not None and getattr(main, "drone_lat", None) is not None:
+                lat, lon, alt = main.drone_lat, main.drone_lon, 20.0
+            else:
+                self.status_label.setText(
+                    "Nothing to place a waypoint near - click the map to add "
+                    "the first one")
+                return
+
+        self.waypoints.insert(row + 1, {
+            "lat": round(lat, 6), "lon": round(lon, 6), "alt": round(alt, 1),
+            "command": MAV_CMD_NAV_WAYPOINT,
+            "frame": MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            "param1": 0.0, "param2": 0.0, "param3": 0.0, "param4": 0.0})
+        self._refresh_wp_table()
+        self._redraw_markers()
+        self.wp_table.selectRow(row + 1)
+        self.status_label.setText(
+            f"Waypoint inserted at {row + 2} - drag its marker to place it "
+            f"({len(self.waypoints)} total, Write to apply)")
+
+    def _move_waypoint(self, src, dest):
+        """A row was dragged. `dest` is the insertion point measured against
+        the list as it stands, BEFORE the dragged row is taken out of it."""
+        n = len(self.waypoints)
+        if not (0 <= src < n):
+            return
+        dest = max(0, min(int(dest), n))
+        if dest in (src, src + 1):
+            return                      # dropped back where it started
+        wp = self.waypoints.pop(src)
+        if dest > src:
+            dest -= 1                   # the pop shifted everything after src
+        self.waypoints.insert(dest, wp)
+        self._refresh_wp_table()
+        self._redraw_markers()
+        self.wp_table.selectRow(dest)
+        self.status_label.setText(
+            f"{plan_command_label(wp['command'])} moved from {src + 1} to "
+            f"{dest + 1} - the mission flies in this order (Write to apply)")
 
     def _redraw_markers(self):
         """Rebuild all markers from self.waypoints so numbering stays correct
-        after a delete/reorder."""
+        after a delete/reorder or a command change.
+
+        The marker's number is the TABLE ROW, not a running count of the
+        markers drawn: rows whose command carries no position are skipped, and
+        a renumbering that closed the gaps would label marker 4 as 3 while the
+        operator's table says 4."""
         if not self.map_ready:
             return
         self.map_view.page().runJavaScript("clearWaypointMarkers();")
         for idx, wp in enumerate(self.waypoints, start=1):
+            if not waypoint_on_path(wp):
+                continue
             self.map_view.page().runJavaScript(
                 f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
 
     # ----- waypoint list management ------------------------------------------
     def add_waypoint(self, lat, lon, alt=20.0):
-        self.waypoints.append({"lat": lat, "lon": lon, "alt": alt})
+        """A click on the map adds a plain nav waypoint - the operator then
+        picks any other command from the row's Command dropdown. The command,
+        frame and params are stored explicitly rather than left to defaults
+        further down, so what Write uploads is what the table shows."""
+        self.waypoints.append({
+            "lat": lat, "lon": lon, "alt": alt,
+            "command": MAV_CMD_NAV_WAYPOINT,
+            "frame": MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            "param1": 0.0, "param2": 0.0, "param3": 0.0, "param4": 0.0})
         self._refresh_wp_table()
         if self.map_ready:
             idx = len(self.waypoints)
@@ -3929,33 +4943,320 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setText(f"{len(self.waypoints)} waypoint(s)")
 
     def _refresh_wp_table(self):
+        self._table_updating = True
         self.wp_table.blockSignals(True)
-        self.wp_table.setRowCount(len(self.waypoints))
-        for i, wp in enumerate(self.waypoints):
-            idx_item = QTableWidgetItem(str(i + 1))
-            idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 0, idx_item)
-            lat_item = QTableWidgetItem(f"{wp['lat']:.6f}")
-            lat_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 1, lat_item)
-            lon_item = QTableWidgetItem(f"{wp['lon']:.6f}")
-            lon_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.wp_table.setItem(i, 2, lon_item)
-            self.wp_table.setItem(i, 3, QTableWidgetItem(str(wp["alt"])))
-        self.wp_table.blockSignals(False)
+        try:
+            self.wp_table.setRowCount(len(self.waypoints))
+            for i, wp in enumerate(self.waypoints):
+                idx_item = QTableWidgetItem(str(i + 1))
+                idx_item.setFlags(self.CELL_FLAGS)
+                idx_item.setToolTip("Drag this row to reorder the mission")
+                self.wp_table.setItem(i, self.COL_INDEX, idx_item)
+
+                self.wp_table.setCellWidget(
+                    i, self.COL_COMMAND, self._make_command_combo(i, wp))
+                self._set_param_cells(i, wp)
+                self._set_position_cells(i, wp)
+                self._set_alt_cell(i, wp)
+
+                self.wp_table.setCellWidget(
+                    i, self.COL_DELETE,
+                    self._row_button("Remove this waypoint",
+                                     HIT_RED, self.delete_waypoint, i,
+                                     glyph="\u2212"))
+        finally:
+            self.wp_table.blockSignals(False)
+            self._table_updating = False
+        self._update_param_headers()
+        self._place_add_button()
+
+    def _place_add_button(self):
+        """Park the + on the empty row beneath the last waypoint."""
+        table, btn = self.wp_table, self.add_wp_btn
+        if table._drop_slot is not None:
+            btn.hide()          # a row is being dragged over this space
+            return
+        viewport = table.viewport()
+        rows = table.rowCount()
+        if rows:
+            bottom = (table.rowViewportPosition(rows - 1)
+                      + table.rowHeight(rows - 1))
+        else:
+            bottom = 0
+        x = table.columnViewportPosition(self.COL_COMMAND) + 2
+        y = bottom + 4
+        # A full table would push it out of sight; keep it reachable at the
+        # bottom edge instead, still under the Command column.
+        y = min(y, max(0, viewport.height() - btn.height() - 4))
+        btn.move(int(x), int(y))
+        btn.raise_()
+        btn.show()
+
+    def _make_command_combo(self, row, wp):
+        """The Command dropdown for one row. The current command is selected
+        BEFORE the signal is connected, so building the table never looks like
+        the operator changed a command."""
+        combo = QComboBox()
+        combo.setStyleSheet(self._combo_style())
+        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
+        for label, value in PLAN_COMMANDS:
+            combo.addItem(label, value)
+        pos = combo.findData(cmd)
+        if pos < 0:
+            # A mission read from the vehicle can hold a command this build
+            # does not list. Show it by number rather than silently
+            # re-labelling it as the first entry in the dropdown - picking
+            # anything else then genuinely replaces it, which is the
+            # operator's call to make knowingly.
+            combo.addItem(plan_command_label(cmd), cmd)
+            pos = combo.count() - 1
+        combo.setCurrentIndex(pos)
+        combo.currentIndexChanged.connect(
+            functools.partial(self._on_wp_command_changed, row))
+        return combo
+
+    def _glyph_button(self, glyph, tip, colour):
+        """A small square button carrying one character.
+
+        The glyphs are U+2212 MINUS SIGN and U+002B PLUS SIGN, not hyphens and
+        not emoji: both are drawn full-width and centred by every standard
+        font, so the controls look the same on every machine."""
+        btn = QPushButton(glyph)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tip)
+        btn.setFixedSize(22, 20)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Hover tints rather than fills: a solid fill in the button's own
+        # colour would swallow the glyph drawn in that same colour.
+        rgb = ", ".join(str(int(colour.lstrip("#")[i:i + 2], 16))
+                        for i in (0, 2, 4))
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: transparent; color: {colour};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 3px;"
+            f" font-size: 13px; font-weight: bold; padding: 0px; }}"
+            f"QPushButton:hover {{ background-color: rgba({rgb}, 0.22);"
+            f" border-color: {colour}; }}"
+            f"QPushButton:pressed {{ background-color: rgba({rgb}, 0.40); }}"
+        )
+        return btn
+
+    def _row_button(self, tip, colour, handler, row, glyph=""):
+        """The small per-row button. The row is bound at build time, which is
+        safe because every change to the list rebuilds the table, so a button
+        never outlives the row index it was made for."""
+        btn = self._glyph_button(glyph, tip, colour)
+        # clicked() carries a checked flag; swallow it and keep the bound row.
+        btn.clicked.connect(lambda _checked=False, r=row: handler(r))
+        return btn
+
+    def _set_alt_cell(self, row, wp):
+        """Altitude above home, with the sea-level equivalent on hover.
+
+        The operator plans in metres above the launch point, which is what
+        goes up the link. But home itself is reported AMSL - 520 m at Taxila -
+        so the two numbers on this screen are in different datums. Once a home
+        altitude is known, the tooltip states both, which is the one place the
+        arithmetic can be shown without cluttering the column."""
+        item = QTableWidgetItem(str(wp["alt"]))
+        item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+        try:
+            rel = float(wp["alt"])
+        except (TypeError, ValueError):
+            rel = None
+        if rel is None:
+            tip = "Altitude in metres above home"
+        elif self.home is not None:
+            tip = (f"{rel:g} m above home\n"
+                   f"= {self.home['alt'] + rel:.1f} m AMSL "
+                   f"(home is {self.home['alt']:.2f} m AMSL)")
+        else:
+            tip = (f"{rel:g} m above home - home altitude not known yet, "
+                   "so the sea-level equivalent cannot be shown")
+        item.setToolTip(tip)
+        self.wp_table.setItem(row, self.COL_ALT, item)
+
+    def _set_param_cells(self, row, wp):
+        """param1..param4 for one row, named and enabled by its command.
+
+        A parameter the command does not use shows "-" and cannot be edited,
+        so its stored value is left exactly as loaded. That matters more than
+        it sounds: type 25 under a WAYPOINT's Acc radius, change the row to
+        VTOL_TAKEOFF, and that same param2 is a front transition heading."""
+        cmd = int(wp.get("command", MAV_CMD_NAV_WAYPOINT))
+        for i, col in enumerate(self.PARAM_COLS):
+            name, desc = plan_param_spec(cmd)[i]
+            if name is None:
+                item = QTableWidgetItem("-")
+                item.setFlags(self.CELL_FLAGS)
+                item.setForeground(QColor(TEXT_MUTED))
+                item.setToolTip(
+                    f"{plan_command_label(cmd)} does not use param{i + 1} - "
+                    "the stored value is left as loaded")
+            else:
+                item = QTableWidgetItem(
+                    f"{float(wp.get('param%d' % (i + 1), 0) or 0):g}")
+                item.setFlags(self.CELL_FLAGS | Qt.ItemFlag.ItemIsEditable)
+                item.setToolTip(f"param{i + 1} \u2013 {name}\n\n{desc}")
+            self.wp_table.setItem(row, col, item)
+
+    def _update_param_headers(self, row=None):
+        """Rename P1..P4 to the parameters of the row being worked on.
+
+        The row is read from the table's own selection rather than a
+        remembered index: a rebuild or a delete can leave a cached row
+        pointing at a different waypoint, and headers naming the wrong row's
+        parameters are worse than the generic P1..P4."""
+        if row is None:
+            selected = self.wp_table.selectionModel().selectedRows()
+            row = selected[0].row() if selected else None
+        cmd = None
+        if row is not None and 0 <= row < len(self.waypoints):
+            cmd = int(self.waypoints[row].get("command", MAV_CMD_NAV_WAYPOINT))
+        spec = plan_param_spec(cmd) if cmd is not None else [(None, None)] * 4
+        for i, col in enumerate(self.PARAM_COLS):
+            head = self.wp_table.horizontalHeaderItem(col)
+            if head is None:
+                continue
+            name, desc = spec[i]
+            if cmd is None:
+                head.setText("P%d" % (i + 1))
+                head.setToolTip(
+                    "Mission item parameter %d. Select a row and this column "
+                    "takes\nthe name that parameter has under that row's "
+                    "command." % (i + 1))
+            else:
+                head.setText(name or "\u2013")
+                head.setToolTip(
+                    f"param{i + 1} of {plan_command_label(cmd)}"
+                    + (f"\n\n{desc}" if desc else
+                       "\n\nNot used by this command."))
+        self._apply_param_focus(row)
+
+    def _apply_param_focus(self, row):
+        """Dim the parameter cells of every row the headers do NOT describe.
+
+        There is one header row for a table whose rows can each carry a
+        different command, so "Acc radius" over a takeoff row is naming the
+        selected waypoint's param2, not that row's. Holding the other rows
+        back visually says which values the headers are true of, without
+        hiding numbers the operator still needs to read."""
+        table = self.wp_table
+        # setForeground counts as an item change; without this the edit
+        # handler would re-parse every cell each time a row is selected.
+        blocked = table.blockSignals(True)
+        was_updating = self._table_updating
+        self._table_updating = True
+        try:
+            for r in range(table.rowCount()):
+                lit = row is None or r == row
+                for col in self.PARAM_COLS:
+                    item = table.item(r, col)
+                    if item is None:
+                        continue
+                    dead = item.text() == "-"
+                    item.setForeground(QColor(
+                        TEXT_MUTED if (dead or not lit) else TEXT))
+        finally:
+            self._table_updating = was_updating
+            table.blockSignals(blocked)
+
+    def _set_position_cells(self, row, wp):
+        """Lat/lon, blanked for commands that carry no position."""
+        if waypoint_has_position(wp):
+            lat_text, lon_text = f"{wp['lat']:.6f}", f"{wp['lon']:.6f}"
+            tip = ""
+        else:
+            lat_text = lon_text = "-"
+            tip = (f"{plan_command_label(int(wp.get('command', 0)))} runs "
+                   "wherever the aircraft is - it has no position")
+        for col, text in ((self.COL_LAT, lat_text), (self.COL_LON, lon_text)):
+            item = QTableWidgetItem(text)
+            item.setFlags(self.CELL_FLAGS)
+            if tip:
+                item.setToolTip(tip)
+                item.setForeground(QColor(TEXT_MUTED))
+            self.wp_table.setItem(row, col, item)
+
+    def _on_wp_command_changed(self, row, combo_index):
+        """Operator picked a command. Only this row's cells and the map are
+        touched - rebuilding the whole table here would destroy the combo box
+        that is still emitting this signal."""
+        if self._table_updating or not (0 <= row < len(self.waypoints)):
+            return
+        combo = self.wp_table.cellWidget(row, self.COL_COMMAND)
+        if combo is None:
+            return
+        cmd = combo.itemData(combo_index)
+        if cmd is None:
+            return
+        wp = self.waypoints[row]
+        was_drawn = waypoint_on_path(wp)
+        wp["command"] = int(cmd)
+
+        self._table_updating = True
+        self.wp_table.blockSignals(True)
+        try:
+            self._set_param_cells(row, wp)
+            self._set_position_cells(row, wp)
+        finally:
+            self.wp_table.blockSignals(False)
+            self._table_updating = False
+
+        # This row's parameters now mean something else. Make it the current
+        # row and rename the columns for it: headers that describe a row the
+        # operator is not looking at are how a number ends up typed into the
+        # wrong parameter. selectRow is a no-op when the row is already
+        # current, so the headers are set explicitly as well.
+        self.wp_table.selectRow(row)
+        self._update_param_headers(row)
+
+        # A command that joined or left the flight path changes what belongs
+        # on the map, so the markers and the path line are rebuilt.
+        if was_drawn != waypoint_on_path(wp):
+            self._redraw_markers()
+        # Say what a takeoff will really do here. The aircraft climbs where it
+        # stands - Write adds a waypoint at this marker so the position is
+        # still flown, instead of being skipped for the next one.
+        extra = ""
+        if int(cmd) in TAKEOFF_CMDS and waypoint_has_position(wp):
+            extra = (" - climbs on the spot, so Write adds a waypoint here "
+                     "to keep this leg")
+        self.status_label.setText(
+            f"Waypoint {row + 1} set to {plan_command_label(cmd)}{extra} "
+            "(Write to apply)")
 
     def _on_wp_table_edited(self, item):
-        if item.column() == 3:
-            row = item.row()
+        if self._table_updating:
+            return
+        row, col = item.row(), item.column()
+        if not (0 <= row < len(self.waypoints)):
+            return
+        if col == self.COL_ALT:
             try:
                 self.waypoints[row]["alt"] = float(item.text())
-            except (ValueError, IndexError):
+            except ValueError:
                 pass
+        elif col in self.PARAM_COLS:
+            key = "param%d" % (self.PARAM_COLS.index(col) + 1)
+            try:
+                self.waypoints[row][key] = float(item.text())
+            except ValueError:
+                # Put the stored value back rather than leave the cell
+                # showing a number the mission does not actually carry.
+                self._table_updating = True
+                self.wp_table.blockSignals(True)
+                try:
+                    self._set_param_cells(row, self.waypoints[row])
+                finally:
+                    self.wp_table.blockSignals(False)
+                    self._table_updating = False
 
     def _on_wp_selected(self):
         rows = self.wp_table.selectionModel().selectedRows()
         if rows:
             self._selected_row = rows[0].row()
+            # The four param columns belong to whichever row is in hand.
+            self._update_param_headers(self._selected_row)
 
     def clear_waypoints(self):
         """Empty the plan on THIS screen only. The mission already written to
@@ -4019,9 +5320,23 @@ class MissionPlannerWindow(QMainWindow):
         if not self.waypoints:
             self.status_label.setText("Add at least one waypoint first")
             return
+        # A TAKEOFF item only climbs: ArduPilot ignores its lat/lon, so a
+        # takeoff placed on waypoint 1 would fly the aircraft from home
+        # straight to waypoint 2. The engine adds the missing leg on upload;
+        # run the SAME expansion here just to count it, so the confirmation
+        # names the list that actually goes up rather than the plan before it.
+        to_upload = expand_takeoff_legs(self.waypoints)
+        added = len(to_upload) - len(self.waypoints)
+        # One line, not a lecture. An operator reads this with a hand on the
+        # aircraft; the reason a takeoff needs its own leg is on the Plan
+        # status line when the command is picked, and in the user guide.
+        note = ""
+        if added:
+            note = (f"\n\nIncludes {added} added under TAKEOFF, "
+                    "so the takeoff point is flown.")
         reply = QMessageBox.question(
             self, "Confirm Write",
-            f"Write {len(self.waypoints)} waypoint(s) to the vehicle?\n\n"
+            f"Write {len(to_upload)} waypoint(s) to the vehicle?{note}\n\n"
             f"This replaces any mission currently on the vehicle.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
@@ -4043,14 +5358,14 @@ class MissionPlannerWindow(QMainWindow):
 
     def on_mission_status(self, text):
         self.status_label.setText(text)
+        # The status line is inside the panel; if that is collapsed the
+        # message would never be seen. The handle carries it instead.
+        self.panel_handle.flag_unread(text)
 
     def on_mission_downloaded(self, waypoints):
         self.waypoints = waypoints
         self._refresh_wp_table()
-        if self.map_ready:
-            self.map_view.page().runJavaScript("clearWaypointMarkers();")
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
+        self._redraw_markers()
         self._sync_to_data_map()
         self.status_label.setText(f"{len(waypoints)} waypoint(s) read from vehicle")
 
@@ -4113,11 +5428,8 @@ class MissionPlannerWindow(QMainWindow):
 
         self.waypoints = waypoints
         self._refresh_wp_table()
+        self._redraw_markers()
         if self.map_ready:
-            self.map_view.page().runJavaScript("clearWaypointMarkers();")
-            for idx, wp in enumerate(self.waypoints, start=1):
-                self.map_view.page().runJavaScript(
-                    f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
             self._fit_map_to_waypoints()
         msg = f"Loaded {len(self.waypoints)} waypoint(s) from {fmt} file"
         if skipped:
@@ -4130,10 +5442,13 @@ class MissionPlannerWindow(QMainWindow):
     def _fit_map_to_waypoints(self):
         """Zoom the plan map to the mission just loaded - a file from another
         site otherwise lands off-screen and looks like it failed to load."""
-        if not (self.map_ready and self.waypoints):
+        if not self.map_ready:
             return
-        lats = [w["lat"] for w in self.waypoints]
-        lons = [w["lon"] for w in self.waypoints]
+        drawn = [w for w in self.waypoints if waypoint_on_path(w)]
+        if not drawn:
+            return
+        lats = [w["lat"] for w in drawn]
+        lons = [w["lon"] for w in drawn]
         self.map_view.page().runJavaScript(
             f"if (window.map) map.fitBounds(["
             f"[{min(lats)},{min(lons)}],[{max(lats)},{max(lons)}]],"
@@ -4160,27 +5475,26 @@ class MissionPlannerWindow(QMainWindow):
             raise ValueError("JSON must be a list of waypoints or a .plan object")
         raise ValueError("unrecognised format - expected JSON or 'QGC WPL 110'")
 
-    # MAV_CMD values that carry a real lat/lon the map can draw.
-    _NAV_CMDS = {16, 17, 18, 19, 21, 22, 31, 82, 85}   # WAYPOINT/LOITER*/LAND/TAKEOFF/SPLINE
-    _CMD_NAMES = {16: "WAYPOINT", 17: "LOITER_UNLIM", 18: "LOITER_TURNS",
-                  19: "LOITER_TIME", 20: "RTL", 21: "LAND", 22: "TAKEOFF",
-                  82: "SPLINE_WAYPOINT", 85: "PAYLOAD_PLACE",
-                  31: "LOITER_TO_ALT", 189: "DO_LAND_START",
-                  177: "DO_JUMP", 178: "DO_CHANGE_SPEED"}
-
     @classmethod
     def _keep(cls, item, skipped, index_label):
-        """A mission item is keepable if it has a position to fly to. Items
-        without one (RTL, DO_JUMP, DO_CHANGE_SPEED) are dropped rather than
-        uploaded at 0,0 - which is a real place in the Gulf of Guinea, and
-        exactly the sort of waypoint that should never reach an aircraft."""
-        cmd = int(item.get("command", 16))
+        """Decide whether a loaded mission item can be represented here.
+
+        This used to drop every item without a position, because the table had
+        no way to show what an RTL or a DO_CHANGE_SPEED was and the map would
+        have drawn it at 0,0 - a real place in the Gulf of Guinea, and exactly
+        the sort of waypoint that must never reach an aircraft. The Command
+        column now names them and the map skips them, so they are kept: a
+        plan whose RTL was silently deleted on load is the more dangerous of
+        the two failures, and it is the operator's own command coming back.
+
+        A POSITIONAL command still has to have a usable position - one at 0,0
+        or out of range is a broken item whatever the file claims."""
+        cmd = int(item.get("command", MAV_CMD_NAV_WAYPOINT))
         lat, lon = float(item["lat"]), float(item["lon"])
-        if cmd not in cls._NAV_CMDS:
-            skipped.append(f"#{index_label} {cls._CMD_NAMES.get(cmd, f'cmd {cmd}')}")
-            return False
+        if cmd not in PLAN_POSITIONAL_CMDS:
+            return True
         if lat == 0 and lon == 0:
-            skipped.append(f"#{index_label} at 0,0")
+            skipped.append(f"#{index_label} {plan_command_label(cmd)} at 0,0")
             return False
         if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
             skipped.append(f"#{index_label} out of range ({lat},{lon})")
@@ -4591,17 +5905,180 @@ class AreaDownloadDialog(QDialog):
         _label, zmin, zmax = AREA_DOWNLOAD_PRESETS[self.group.checkedId()]
         return zmin, zmax
 
+class ParamOptionDialog(QDialog):
+    """Pick a parameter's value from the settings ArduPilot names for it.
 
+    Two shapes, because the metadata has two. An enumerated parameter ("v")
+    gets radio buttons - exactly one setting is true at a time. A bitmask
+    ("b") gets checkboxes and the value is the sum of the ticked bits; those
+    are the parameters an operator cannot work out in their head, and they
+    are most of the reason this dialog exists.
+
+    It stages, it never writes. OK puts a number into the row's Value cell and
+    the existing edit path takes it from there, so a dialog pick and a typed
+    number reach the aircraft by exactly one route under one set of rules."""
+
+    def __init__(self, name, meta, current, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(name)
+        self.setWindowIcon(app_icon())
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {PANEL}; }}"
+            f"QLabel {{ color: {TEXT}; font-size: 11px; }}"
+            f"QRadioButton, QCheckBox {{ color: {TEXT}; font-size: 12px;"
+            f" padding: 3px 2px; }}"
+            f"QScrollArea {{ border: 1px solid {PANEL_EDGE};"
+            f" border-radius: 4px; background-color: {BG}; }}")
+        self.choices = _option_pairs(meta.get("v"))
+        self.bits = _option_pairs(meta.get("b"))
+        self._current = float(current)
+        self._value = float(current)
+        self._boxes = []
+        self._unknown_bits = 0
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(8)
+
+        head = QLabel(name)
+        head.setStyleSheet(
+            f"color: {HIT_GOLD}; font-size: 14px; font-weight: bold;")
+        outer.addWidget(head)
+
+        units = meta.get("u")
+        now = QLabel("Currently "
+                     + GroundControlStation._fmt_param(current)
+                     + (f" {units}" if units else ""))
+        now.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        outer.addWidget(now)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(8, 6, 8, 6)
+        body_lay.setSpacing(2)
+        if self.choices:
+            self._build_choices(body_lay)
+        else:
+            self._build_bits(body_lay)
+
+        # Some enums run to a hundred entries (SERVOn_FUNCTION), so the list
+        # scrolls rather than growing a dialog taller than the screen.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, stretch=1)
+
+        self.preview = QLabel("")
+        self.preview.setWordWrap(True)
+        self.preview.setStyleSheet(
+            f"color: {TEXT}; font-size: 11px; font-weight: bold;")
+        outer.addWidget(self.preview)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Revert")
+        cancel.clicked.connect(self.reject)
+        stage = QPushButton("OK")
+        stage.setDefault(True)
+        stage.clicked.connect(self.accept)
+        for b in (cancel, stage):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background-color: {HIT_RED}; color: white;"
+                f" border: none; border-radius: 4px; padding: 6px 16px;"
+                f" font-size: 12px; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}")
+            buttons.addWidget(b)
+        outer.addLayout(buttons)
+
+        fit_to_screen(self, 430, 460, ref=parent)
+        self._refresh_preview()
+
+    def _build_choices(self, lay):
+        self.group = QButtonGroup(self)
+        matched = False
+        for i, (choice, label) in enumerate(self.choices):
+            btn = QRadioButton(
+                param_option_label(_option_number(choice), label))
+            if abs(choice - self._current) < 1e-9:
+                btn.setChecked(True)
+                matched = True
+            self.group.addButton(btn, i)
+            lay.addWidget(btn)
+        if not matched:
+            # The aircraft holds something the metadata does not list. Offer to
+            # keep it, rather than forcing the operator to move the vehicle
+            # onto a neighbouring setting they never chose just to close this.
+            keep = QRadioButton(
+                f"{GroundControlStation._fmt_param(self._current)}: keep the "
+                "vehicle's current value (not a listed setting)")
+            keep.setChecked(True)
+            self.group.addButton(keep, -2)
+            lay.insertWidget(0, keep)
+        self.group.idToggled.connect(lambda *_: self._refresh_preview())
+        lay.addStretch(1)
+
+    def _build_bits(self, lay):
+        mask, known = int(self._current), 0
+        for bit, label in self.bits:
+            bit = int(bit)
+            known |= 1 << bit
+            box = QCheckBox(f"{bit}: {label}")
+            box.setChecked(bool(mask & (1 << bit)))
+            box.toggled.connect(lambda *_: self._refresh_preview())
+            self._boxes.append((bit, box))
+            lay.addWidget(box)
+        self._unknown_bits = mask & ~known
+        if self._unknown_bits:
+            # Bits the vehicle has set that this metadata has no name for.
+            # Carried through untouched: clearing a bit nobody asked about
+            # would change how the aircraft behaves with nothing on screen
+            # to say it happened.
+            note = QLabel(f"+{self._unknown_bits} from bits this build has no "
+                          "name for - left exactly as they are")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+            lay.addWidget(note)
+        lay.addStretch(1)
+
+    def _refresh_preview(self):
+        if self.choices:
+            btn = self.group.checkedButton()
+            index = self.group.id(btn) if btn is not None else -1
+            self._value = (self._current if index < 0
+                           else self.choices[index][0])
+        else:
+            mask = self._unknown_bits
+            terms = []
+            for bit, box in self._boxes:
+                if box.isChecked():
+                    mask |= 1 << bit
+                    terms.append(str(1 << bit))
+            self._value = float(mask)
+            shown = GroundControlStation._fmt_param(self._value)
+            was = GroundControlStation._fmt_param(self._current)
+            # Spell the sum out here rather than on every row: this is the one
+            # place a box can be ticked and the total seen changing with it.
+            sum_text = (f"Value: {shown} = {' + '.join(terms)}"
+                        if len(terms) > 1 else f"Value: {shown}")
+            self.preview.setText(
+                sum_text + ("  (unchanged)" if shown == was
+                            else f"   (was {was})"))
+            return
+
+    def value(self):
+        return self._value
 
 class GroundControlStation(QMainWindow):
+    # Parameter tab columns. Options is last, and is the only one that can
+    # hold a widget rather than text.
+    PCOL_NAME, PCOL_VALUE, PCOL_ONVEH, PCOL_OPTIONS = range(4)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("HIT - Ground Control Station")
         self.setWindowIcon(app_icon())
-        self.resize(1300, 820)
-        self.pod_thread = None
-        self.pod_features = None
-        self.thermal_thread = None
+        fit_to_screen(self, 1300, 820)
         self.mav_thread = None
         self.map_ready = False
         self.current_layer = "street"
@@ -4631,6 +6108,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_fix = None      # fix type text, for the pre-arm check
         self.last_ekf_ok = None       # None = not reported yet, not "fine"
         self.last_known_params = {}     # what the VEHICLE last confirmed
+        
+        self._param_settle = None
         # Edits staged in the table but not yet written to the flight
         # controller, {name: new_value}. Kept on the window rather than the
         # tab so a pending edit survives the Parameter tool window being
@@ -5032,6 +6511,13 @@ class GroundControlStation(QMainWindow):
             f"QHeaderView::section {{ background-color: #17140F; color: {HIT_GOLD}; border: none;"
             f" padding: 5px; font-size: 10px; font-weight: bold; }}"
             f"QTableWidget::item:selected {{ background-color: {HIT_RED}; }}"
+            f"QTableWidget QComboBox {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" padding: 2px 4px; font-size: 11px; }}"
+            f"QTableWidget QComboBox QAbstractItemView {{ background-color: {PANEL};"
+            f" color: {TEXT}; selection-background-color: {HIT_RED};"
+            f" selection-color: white; border: 1px solid {PANEL_EDGE};"
+            f" outline: none; }}"
         )
 
     def _on_conn_type_changed(self, index):
@@ -5347,6 +6833,20 @@ class GroundControlStation(QMainWindow):
         # The window may be minimised on the taskbar or buried behind the main
         # window; either way the tab button brings it back.
         present_window(win)
+        if index == 2:
+            self._auto_load_parameters()
+
+    def _auto_load_parameters(self):
+        """Pull the vehicle's parameters the first time the Parameter window is
+        opened on a live link, so the operator does not have to find Refresh to
+        see an empty table's contents. Skipped once anything is cached or
+        staged: reopening the window must never restart a download that has
+        already run, nor discard typed-but-unwritten edits."""
+        if self.mav_thread is None:
+            return
+        if self.last_known_params or self.pending_params:
+            return
+        self.refresh_parameters()
 
     def toggle_arm(self):
         """One button for both actions: what it does depends on the
@@ -5540,7 +7040,7 @@ class GroundControlStation(QMainWindow):
         # _log_records) is deliberately kept, so both windows repopulate in
         # full the next time they are opened.
         for attr in ("param_table", "param_count_label", "param_filter_edit",
-                     "param_write_btn", "param_revert_btn",
+                     "param_write_btn", "param_revert_btn", "param_progress",
                      "param_pending_label",
                      "log_view", "log_filter_combo", "log_autoscroll_chk"):
             if hasattr(self, attr):
@@ -5676,6 +7176,11 @@ class GroundControlStation(QMainWindow):
             return
         self.map_view.page().runJavaScript("clearMissionWaypoints();")
         for idx, wp in enumerate(wps, start=1):
+            # Same rule as the Plan map: only commands the aircraft flies to
+            # are drawn. RTL and the DO_* family either carry no position at
+            # all or carry one the vehicle never goes to.
+            if not waypoint_on_path(wp):
+                continue
             self.map_view.page().runJavaScript(
                 f"addMissionWaypoint({idx}, {wp['lat']}, {wp['lon']});")
 
@@ -6317,21 +7822,31 @@ class GroundControlStation(QMainWindow):
         # only button here that alters the aircraft, so it does not sit in a
         # row of harmless ones.
         top = QHBoxLayout()
-        top.addWidget(self._make_button("Refresh Parameters", self.refresh_parameters))
+        top.addWidget(self._make_button("Refresh", self.refresh_parameters))
         top.addWidget(self._make_button("Load from File", self.load_parameters_from_file))
         top.addWidget(self._make_button("Save to File", self.save_parameters_to_file))
         self.param_count_label = QLabel("0 parameters loaded")
         self.param_count_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 10px;")
         top.addWidget(self.param_count_label)
+        self.param_progress = QProgressBar()
+        self.param_progress.setFixedWidth(220)
+        self.param_progress.setVisible(False)
+        self.param_progress.setStyleSheet(
+            f"QProgressBar {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" font-size: 10px; text-align: center; }}"
+            f"QProgressBar::chunk {{ background-color: {HIT_GOLD};"
+            f" border-radius: 3px; }}")
+        top.addWidget(self.param_progress)
         top.addStretch()
         layout.addLayout(top)
 
         write_row = QHBoxLayout()
         self.param_write_btn = self._make_button(
-            "Write Changes to Vehicle", self.write_pending_parameters)
+            "Write to Vehicle", self.write_pending_parameters)
         write_row.addWidget(self.param_write_btn)
         self.param_revert_btn = self._make_button(
-            "Revert Changes", self.revert_pending_parameters)
+            "Revert", self.revert_pending_parameters)
         write_row.addWidget(self.param_revert_btn)
         self.param_pending_label = QLabel("")
         self.param_pending_label.setStyleSheet(
@@ -6350,9 +7865,13 @@ class GroundControlStation(QMainWindow):
         layout.addWidget(self.param_filter_edit)
 
         hint = QLabel(
-            "Double-click a value to edit it. Edits are staged (shown in gold) "
-            "and only reach the aircraft when you press Write Changes to Vehicle. "
-            "'On Vehicle' is the value the flight controller confirmed it holds.")
+            "Click the gold text in the Options column to choose a setting - "
+            "including ticking individual bits on a bitmask. The marked "
+            "entry is the one in force; hover the cell to read the full list. "
+            "Double-click a value to type it instead. Edits are staged (shown "
+            "in gold) and only reach the aircraft when you press Write "
+            "Changes to Vehicle. 'On Vehicle' is the value the flight "
+            "controller confirmed it holds.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -6361,14 +7880,27 @@ class GroundControlStation(QMainWindow):
         # value the aircraft holds: "Value" is what will be written, "On
         # Vehicle" is what the FC last confirmed. They differ exactly while
         # an edit is pending.
-        self.param_table = QTableWidget(0, 3)
+        self.param_table = QTableWidget(0, 4)
         self.param_table.setHorizontalHeaderLabels(
-            ["Parameter", "Value", "On Vehicle"])
-        self.param_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.param_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.param_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            ["Parameter", "Value", "On Vehicle", "Options"])
+        head = self.param_table.horizontalHeader()
+        head.setSectionResizeMode(self.PCOL_NAME,
+                                  QHeaderView.ResizeMode.Interactive)
+        self.param_table.setColumnWidth(self.PCOL_NAME, 200)
+        head.setSectionResizeMode(self.PCOL_VALUE,
+                                  QHeaderView.ResizeMode.Fixed)
+        self.param_table.setColumnWidth(self.PCOL_VALUE, 90)
+        head.setSectionResizeMode(self.PCOL_ONVEH,
+                                  QHeaderView.ResizeMode.Fixed)
+        self.param_table.setColumnWidth(self.PCOL_ONVEH, 90)
+        # Options stretches: enum labels are the long text here
+        # ("3: Enable EKF3", "4: Sagetech MX Series").
+        head.setSectionResizeMode(self.PCOL_OPTIONS,
+                                  QHeaderView.ResizeMode.Stretch)
         self.param_table.setStyleSheet(self._table_style())
         self.param_table.itemChanged.connect(self._on_param_table_edited)
+        self.param_table.cellClicked.connect(
+            self._on_param_cell_double_clicked)
         layout.addWidget(self.param_table, stretch=1)
         # show any parameters already received before this window was opened
         self.param_rows = {}
@@ -6404,6 +7936,15 @@ class GroundControlStation(QMainWindow):
         self.param_table.setRowCount(0)
         self.param_table.blockSignals(False)
         self.param_rows = {}
+        self.param_count_label.setText("0 parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            # 0..0 is Qt's busy state: the FC has not told us how many
+            # parameters it holds yet, and inventing a total would be a lie
+            # about how much is left.
+            self.param_progress.setFormat("Requesting...")
+            self.param_progress.setRange(0, 0)
+            self.param_progress.setVisible(True)
         self.mav_thread.queue_param_refresh()
         self.statusBar().showMessage("Requesting parameters from vehicle...")
 
@@ -6416,6 +7957,29 @@ class GroundControlStation(QMainWindow):
         self.pending_params.pop(name, None)
         self._show_param_row(name, value)
 
+    def on_param_batch(self, items, received, total):
+        """A chunk of a full refresh. Each value still goes through
+        on_param_received, so a batched load and a single read-back reach the
+        table by exactly one route - only the progress reporting is different."""
+        for name, value in items:
+            self.on_param_received(name, value)
+        if hasattr(self, "param_table"):
+            # The settle timer only updates the counters. Repaint here so the
+            # rows are on screen even if that timer never runs.
+            self.param_table.viewport().update()
+            self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            if total > 0:
+                self.param_progress.setFormat("%v / %m parameters")
+                self.param_progress.setRange(0, total)
+                self.param_progress.setValue(min(received, total))
+            self.param_progress.setVisible(True)
+        self.statusBar().showMessage(
+            f"Loading parameters: {received}"
+            + (f" of {total}" if total else "") + "...")
+        
     def _show_param_row(self, name, value):
         """Draw one parameter into the table. Split out from
         on_param_received because rebuilding the tab re-draws every cached
@@ -6426,26 +7990,63 @@ class GroundControlStation(QMainWindow):
         if not hasattr(self, "param_table"):
             return
         self.param_table.blockSignals(True)
-        if name in self.param_rows:
+        fresh = name not in self.param_rows
+        if not fresh:
             row = self.param_rows[name]
         else:
             row = self.param_table.rowCount()
             self.param_table.insertRow(row)
             name_item = QTableWidgetItem(name)
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.param_table.setItem(row, 0, name_item)
+            self.param_table.setItem(row, self.PCOL_NAME, name_item)
             self.param_rows[name] = row
-        self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(value)))
+        self.param_table.setItem(row, self.PCOL_VALUE,
+                                 QTableWidgetItem(self._fmt_param(value)))
         on_veh = QTableWidgetItem(self._fmt_param(value))
         on_veh.setFlags(Qt.ItemFlag.ItemIsEnabled)   # never hand-editable
-        self.param_table.setItem(row, 2, on_veh)
+        self.param_table.setItem(row, self.PCOL_ONVEH, on_veh)
         self.param_table.blockSignals(False)
+        if fresh:
+            # Built once, when the row appears. A parameter's options never
+            # change, so there is nothing to redo when a new value arrives.
+            self._build_options_cell(row, name)
         self._paint_param_row(name)
-        self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
-        self._update_pending_label()
         # a row arriving while a filter is active must respect that filter
-        self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        if self.param_filter_edit.text().strip():
+            self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        self._defer_param_ui_settle()
+        # a row arriving while a filter is active must respect that filter
+        if self.param_filter_edit.text().strip():
+            self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        self._defer_param_ui_settle()
 
+    def _defer_param_ui_settle(self):
+        """Re-count the rows, re-evaluate Write and hide the progress bar once
+        the burst stops, instead of on each of 800+ arrivals - every one of
+        those figures is stale a millisecond later.
+
+        It deliberately does NOT freeze the table. An earlier version wrapped
+        the burst in setUpdatesEnabled(False)/(True), which bought very little
+        on top of the batching in mavlink_thread and made a timer that never
+        fired indistinguishable from a failed load: the rows were all present
+        and invisible. On the screen an operator reads before flight, a table
+        that lies about being empty is worse than one that repaints too often.
+        """
+        if self._param_settle is None:
+            self._param_settle = QTimer(self)
+            self._param_settle.setSingleShot(True)
+            self._param_settle.timeout.connect(self._settle_param_ui)
+        self._param_settle.start(250)
+
+    def _settle_param_ui(self):
+        if not hasattr(self, "param_table"):
+            return          # window was torn down mid-burst (theme rebuild)
+        if hasattr(self, "param_progress"):
+            self.param_progress.setVisible(False)
+        self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+        self._update_pending_label()
+        self._apply_param_filter(self.param_filter_edit.text())
     @staticmethod
     def _fmt_param(value):
         """Trim MAVLink's float noise without hiding real precision: 1.0 reads
@@ -6455,7 +8056,68 @@ class GroundControlStation(QMainWindow):
             return text if text not in ("", "-") else "0"
         except (TypeError, ValueError):
             return str(value)
+    def _build_options_cell(self, row, name):
+        """Fill one row's Options cell.
 
+        No widget in the cell: a parameter with named settings gets a gold,
+        double-clickable line of text that opens ParamOptionDialog, and
+        everything else gets the plain numeric range or nothing at all. This
+        used to put a QComboBox in every such row - up to 800 live widgets on
+        a copter, each parsing its own stylesheet, and a combo could not
+        express a bitmask in the first place."""
+        meta = param_options(name)
+        units = meta.get("u")
+        options = param_option_list(meta)
+        if options is not None:
+            text = options
+            tip = f"{options}\n\n{name}: click to choose"
+            colour = QColor(HIT_GOLD)
+        else:
+            rng = meta.get("r")
+            colour = QColor(TEXT_MUTED)
+            if rng and len(rng) >= 2:
+                text = f"{rng[0]}  {rng[1]}" + (f"  {units}" if units else "")
+                tip = (f"{name} accepts {rng[0]} to {rng[1]}"
+                       + (f" {units}" if units else ""))
+            else:
+                text, tip = "", ""
+        item = QTableWidgetItem(text)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)    # chosen, never typed into
+        item.setForeground(colour)
+        if tip:
+            item.setToolTip(tip)
+        self.param_table.blockSignals(True)
+        self.param_table.setItem(row, self.PCOL_OPTIONS, item)
+        self.param_table.blockSignals(False)
+
+    def _on_param_cell_double_clicked(self, row, col):
+        """Double-click in the Options column opens the settings dialog.
+
+        Only the Options column: the Value cell next to it is a normal
+        double-click-to-edit, and an operator who wants to type 7 must still
+        be able to."""
+        if col != self.PCOL_OPTIONS:
+            return
+        name_item = self.param_table.item(row, self.PCOL_NAME)
+        if name_item is None:
+            return
+        name = name_item.text()
+        meta = param_options(name)
+        if not (_option_pairs(meta.get("v")) or _option_pairs(meta.get("b"))):
+            return          # range-only or unknown: there is nothing to pick
+        # The staged value if one is pending, so reopening the dialog shows
+        # the edit the operator made rather than reverting them to the vehicle.
+        current = self.pending_params.get(
+            name, self.last_known_params.get(name, 0))
+        dialog = ParamOptionDialog(name, meta, float(current), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        # Deliberately NOT inside blockSignals: itemChanged is what stages the
+        # edit, paints the row gold and enables Write Changes to Vehicle.
+        self.param_table.setItem(
+            row, self.PCOL_VALUE,
+            QTableWidgetItem(self._fmt_param(dialog.value())))
+        
     def _paint_param_row(self, name):
         """Gold + bold marks a row whose Value differs from the vehicle's.
         The colour is the only thing separating 'I typed this' from 'the
@@ -6469,8 +8131,9 @@ class GroundControlStation(QMainWindow):
         self.param_table.blockSignals(True)
         if pending:
             self.param_table.setItem(
-                row, 1, QTableWidgetItem(self._fmt_param(self.pending_params[name])))
-        for col in (0, 1, 2):
+                row, self.PCOL_VALUE,
+                QTableWidgetItem(self._fmt_param(self.pending_params[name])))
+        for col in (self.PCOL_NAME, self.PCOL_VALUE, self.PCOL_ONVEH):
             item = self.param_table.item(row, col)
             if item is None:
                 continue
@@ -6497,7 +8160,7 @@ class GroundControlStation(QMainWindow):
         rows = ([only_row] if only_row is not None
                 else range(self.param_table.rowCount()))
         for row in rows:
-            item = self.param_table.item(row, 0)
+            item = self.param_table.item(row, self.PCOL_NAME)
             if item is None:
                 continue
             self.param_table.setRowHidden(
@@ -6508,10 +8171,10 @@ class GroundControlStation(QMainWindow):
         explicit act (Write Changes to Vehicle), so a mistyped digit or a
         stray keystroke in a table of 800 rows cannot silently re-tune the
         flight controller."""
-        if item.column() != 1:
+        if item.column() != self.PCOL_VALUE:
             return
         row = item.row()
-        name_item = self.param_table.item(row, 0)
+        name_item = self.param_table.item(row, self.PCOL_NAME)
         if name_item is None:
             return
         name = name_item.text()
@@ -6523,8 +8186,9 @@ class GroundControlStation(QMainWindow):
             # Put the last good value back, or the table would keep showing
             # text that will never be written anywhere.
             self.param_table.blockSignals(True)
-            self.param_table.setItem(row, 1, QTableWidgetItem(self._fmt_param(
-                self.pending_params.get(name, self.last_known_params.get(name, 0)))))
+            self.param_table.setItem(row, self.PCOL_VALUE, QTableWidgetItem(
+                self._fmt_param(self.pending_params.get(
+                    name, self.last_known_params.get(name, 0)))))
             self.param_table.blockSignals(False)
             return
         on_vehicle = self.last_known_params.get(name)
@@ -6785,14 +8449,13 @@ class GroundControlStation(QMainWindow):
             if hasattr(self.mav_thread, "mission_cleared"):
                 self.mav_thread.mission_cleared.connect(self.on_mission_cleared)
             self.mav_thread.param_received.connect(self.on_param_received)
-            # Optional backend capability, as above: batch parameter write.
+            if hasattr(self.mav_thread, "param_batch"):
+                self.mav_thread.param_batch.connect(self.on_param_batch)
             if hasattr(self.mav_thread, "param_write_progress"):
                 self.mav_thread.param_write_progress.connect(
                     self.on_param_write_progress)
                 self.mav_thread.param_write_done.connect(
                     self.on_param_write_done)
-            # Optional backend capability: connect it only if this build's
-            # mavlink_thread actually emits HOME_POSITION.
             if hasattr(self.mav_thread, "home_position"):
                 self.mav_thread.home_position.connect(self.on_home_position)
             else:

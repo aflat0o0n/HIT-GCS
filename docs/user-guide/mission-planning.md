@@ -6,6 +6,28 @@ The **Plan** tab opens the **Mission Planning window** (`MissionPlannerWindow`),
 dedicated editor for building, editing, and transferring waypoint missions. It has its
 own map, so you can keep the Data tab's live view open behind it.
 
+## The waypoint panel
+
+The waypoint table and the mission controls are docked down the **right** side, floating
+**over** the map rather than taking space from it. The map is the full width of the
+window at all times, so collapsing the panel reveals what was underneath instead of
+resizing and re-centring the view — nothing on screen jumps.
+
+The slim strip beside the panel is both its handle and its edge:
+
+- **Click** it to collapse the panel (`toggle_waypoint_panel`) and to bring it back. It
+  only moves when you click it — nothing auto-hides while you are planning.
+- **Drag** it to resize the panel. Left is wider, right is narrower, between 300 px and
+  whatever leaves a strip of map beside it. The width is yours for the session, and
+  collapsing and reopening comes back to it.
+
+A drag is told from a click by distance, so a shaky hand on the collapse button does not
+resize the panel by four pixels.
+
+While the panel is collapsed the strip shows what is behind it, and a gold dot if a
+status message arrived meanwhile (the status line lives inside the panel); the dot
+clears and the message is on the status line when you open it again.
+
 ---
 
 ## Building a mission
@@ -13,7 +35,10 @@ own map, so you can keep the Data tab's live view open behind it.
 ### Add waypoints
 
 - **Click the map** to drop a waypoint at that point (`add_waypoint`, default altitude
-  20 m).
+  20 m), or press the small **+** that floats on the empty row under the last
+  waypoint, in the Command column, to add one on the end (`append_waypoint`). It
+  follows the grid — down as rows are added, sideways if a column changes width — and
+  steps aside while a row is being dragged.
 - Waypoints appear in an **editable table** (`_refresh_wp_table`) with sequence,
   latitude, longitude, and altitude columns.
 
@@ -25,6 +50,62 @@ own map, so you can keep the Data tab's live view open behind it.
 - **Select** a table row to highlight the matching marker (`_on_wp_selected`).
 - **Delete** a waypoint (`delete_waypoint`) or **Clear** the whole plan
   (`clear_waypoints`).
+- **Drag a row** by its number, latitude or longitude cell to change the order the
+  mission flies (`_move_waypoint`). A gold line shows where the row will land — it drops
+  *between* rows, never onto one, so nothing is ever replaced. The command, altitude and
+  parameters travel with the row. `tools/waypoint_drag_check.py` exercises this with a
+  real mouse.
+
+### The P1–P4 columns
+
+A mission item carries four bare floats, and what they mean depends entirely on the
+command. The four columns after **Command** are named for the parameters of the
+**row you have selected**, the way Mission Planner does it:
+
+| Command | P1 | P2 | P3 | P4 |
+| --- | --- | --- | --- | --- |
+| `WAYPOINT` | Delay | Acc radius | Pass by | Yaw angle |
+| `VTOL_TAKEOFF` | – | Trans hdg | – | Yaw angle |
+| `LAND` | Abort alt | Prec land | – | Yaw angle |
+| `LOITER_TURNS` | Turns | – | Radius | Xtrack |
+| `DELAY` | Delay | Hour | Minute | Second |
+| `DO_JUMP` | WP num | Repeat | – | – |
+| `SCRIPT_TIME` | Cmd # | Timeout | arg1 | arg2 |
+
+Select a row, or change its command, and the headers follow it — changing a command
+also selects that row, so the headers and the highlighted row always describe the same
+waypoint. With nothing selected the columns read `P1`–`P4`.
+
+A **`–` header, and a `-` in the cell**, means the command does not use that parameter.
+Those cells cannot be typed into and the stored value is left exactly as loaded, so a
+number entered under one command can never reach the aircraft as something else under
+another — `param2` is an acceptance radius on a `WAYPOINT`, a front transition heading
+on a `VTOL_TAKEOFF` and the hour of the day on a `DELAY`.
+
+Which parameters a command uses, and the full text on each cell's tooltip, come from the
+pymavlink dialect at runtime — the same source the Command dropdown is built from. Only
+the short column names are held in the GCS, because a header has room for two words and
+the dialect's descriptions are sentences.
+
+> The header row names one row's parameters. Other rows keep their own values in place
+> underneath it, so a figure in the `Acc radius` column may be a transition heading on a
+> takeoff row; its own tooltip always names the right thing.
+
+### Takeoff waypoints
+
+Set a row's **Command** to `TAKEOFF` (or `VTOL_TAKEOFF`) and the aircraft climbs to that
+row's altitude — but it climbs **where it stands**: ArduPilot ignores a takeoff item's
+latitude and longitude. On its own that means a plan whose waypoint 1 is a takeoff lifts
+off at home and then flies straight to waypoint 2, skipping the spot waypoint 1 was
+placed on.
+
+**Write** handles this for you. Each takeoff that has a position on the map is uploaded
+followed by an ordinary waypoint at that same position and altitude, so the aircraft
+climbs, flies to waypoint 1, and carries on to waypoint 2 — the route drawn on the map.
+The confirmation dialog counts these added waypoints before you commit, and the status
+line reports them after the upload; **Read** shows them, because they are genuinely on
+the vehicle. Nothing is added to a takeoff that has no position, and a plan that already
+has a waypoint under its takeoff is uploaded unchanged.
 
 ---
 
