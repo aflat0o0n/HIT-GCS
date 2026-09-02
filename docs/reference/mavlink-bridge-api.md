@@ -54,6 +54,24 @@ vehicle's acknowledgement, returning a result dict (see below).
 | `mission_upload(waypoints, kind="mission", on_progress=None) -> dict` | Verified upload with per-waypoint progress. |
 | `mission_clear(kind="mission") -> dict` | Clear items on the vehicle. |
 | `mission_start() -> dict` | Begin the AUTO mission. |
+| `expand_takeoff_legs(waypoints) -> list` | Module function: adds the navigation leg a positioned takeoff needs. |
+
+### Takeoff items get their leg added
+
+ArduPilot's `NAV_TAKEOFF` / `NAV_VTOL_TAKEOFF` use only the **altitude** of their
+mission item — the firmware climbs where the aircraft stands and ignores the item's
+lat/lon. A plan whose first waypoint is a takeoff would therefore climb at home and fly
+straight to waypoint 2, never visiting the position the takeoff was placed on.
+
+`mission_upload(kind="mission")` runs `expand_takeoff_legs` over the list first: every
+takeoff that carries a real lat/lon is followed by a `NAV_WAYPOINT` at that same
+position, altitude and frame, so the drawn route is the flown route. The added item's
+params are zeroed (a takeoff's `param1` is minimum pitch; a waypoint's is hold time).
+
+The expansion is idempotent — a takeoff already followed by a leg to its own position is
+left alone, so re-uploading a plan, or one read back off the vehicle, never stacks
+duplicates. A takeoff with no position (lat/lon `0`) is left alone too. Fence and rally
+uploads are never touched. The result dict reports `takeoff_legs_added`.
 
 ## Parameters
 
