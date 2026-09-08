@@ -522,6 +522,66 @@ def waypoint_on_path(wp):
     return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
 
 
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance between two coordinates, in metres.
+
+    Ground distance, not slant range: the climb over a leg is a rounding
+    error against its length at any range a mission covers, and ground
+    distance is what an operator is checking the number against.
+    """
+    radius = 6371008.8                  # IUGG mean Earth radius
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = p2 - p1
+    dlam = math.radians(lon2 - lon1)
+    a = (math.sin(dphi / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dlam / 2) ** 2)
+    return 2 * radius * math.asin(min(1.0, math.sqrt(a)))
+
+
+def mission_path_points(waypoints, home=None):
+    """The coordinates the aircraft actually flies through, in order.
+
+    Only items it flies TO are counted (`waypoint_on_path`) - a DO_ or
+    CONDITION_ command carries no position and adds no distance. 0/0 is
+    dropped as well: it is the "never placed" value a positioned row holds
+    before anything is put on the map, and treating Null Island as a real
+    waypoint would add several thousand kilometres to the total.
+
+    Home leads the list when it is known, because the leg out to the first
+    waypoint is flown - leaving it out understates a mission that starts
+    some way from the launch point.
+    """
+    points = []
+    for wp in waypoints:
+        if not waypoint_on_path(wp):
+            continue
+        lat, lon = wp.get("lat"), wp.get("lon")
+        if lat is None or lon is None:
+            continue
+        lat, lon = float(lat), float(lon)
+        if lat == 0.0 and lon == 0.0:
+            continue
+        points.append((lat, lon))
+    if home is not None and points:
+        points.insert(0, (float(home["lat"]), float(home["lon"])))
+    return points
+
+
+def mission_length_m(waypoints, home=None):
+    """Total ground distance flown through the plan.
+
+    Returns (metres, legs, started_from_home). The return leg after the last
+    waypoint is NOT included - what RTL costs depends on the mode the
+    aircraft ends in, which the plan does not fix.
+    """
+    points = mission_path_points(waypoints, home)
+    total = sum(haversine_m(points[i][0], points[i][1],
+                            points[i + 1][0], points[i + 1][1])
+                for i in range(len(points) - 1))
+    from_home = home is not None and bool(points)
+    return total, max(0, len(points) - 1), from_home
+
+
 # ---------------------------------------------------------------------------
 # Parameter metadata (the Parameter screen's Options column)
 # ---------------------------------------------------------------------------
@@ -1241,7 +1301,8 @@ PLAN_MAP_HTML_TEMPLATE = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="http://127.0.0.1:__PORT__/leaflet/leaflet.css" />
   <script src="http://127.0.0.1:__PORT__/leaflet/leaflet.js"></script>
-  <style> html, body, #map { height: 100%; margin: 0; background: #16130F; }
+  <style>
+    html, body, #map { height: 100%; margin: 0; background: #16130F; }
     /* The bottom-right corner runs as a ROW rather than Leaflet's
        default vertical stack: SAVE, then SAT, then zoom at the far
        right. Leaflet floats controls and clears them, so both have
@@ -1250,6 +1311,13 @@ PLAN_MAP_HTML_TEMPLATE = """
       align-items: flex-end; }
     .leaflet-bottom.leaflet-right .leaflet-control { float: none;
       clear: none; margin: 0 0 10px 8px; }
+    /* The HOME row and the mission list lie OVER this map, so anything
+       Leaflet pins to an edge ends up under the chrome unless it is
+       pushed clear. The bottom matters most: SAVE, SAT and zoom are all
+       in that corner, and the list covers it. --chrome-bottom is set from
+       _place_panel() because the list's height is the operator's to drag. */
+    .leaflet-top { margin-top: 38px; }
+    .leaflet-bottom { margin-bottom: var(--chrome-bottom, 30px); }
   </style>
 </head>
 <body>
@@ -4215,30 +4283,34 @@ class ToolWindow(QMainWindow):
         _refresh_main_tabs(self.main_app)
 
 
-# Width of the strip that collapses the waypoint panel. Narrow enough that
-# the map keeps the space, wide enough to be an easy mouse target.
+# Thickness of the strip that collapses the mission list. Slim enough that
+# the map keeps the space, thick enough to be an easy mouse target.
 PANEL_HANDLE_W = 20
+# One height for every control on the Plan screen's two toolbars, so each row
+# reads as a row rather than as a stack of differently sized buttons.
+BAR_H = 24
 
 
 class PanelHandle(QPushButton):
-    """The slim strip between the waypoint panel and the Plan map.
+    """The strip between the map and the mission list along the bottom.
 
-    Clicking it collapses the panel so the map has the whole window, and
-    clicks it back. It is always visible - a panel that can be hidden needs
-    a way back that is on screen, not in a menu - and when collapsed it says
-    what is behind it rather than leaving a bare arrow.
+    Click it and the list drops away so the map has the whole window; click
+    again and it comes back. Drag it and the list changes height. It is always
+    visible - a panel that can be hidden needs a way back that is on screen,
+    not in a menu - and when collapsed it says what is behind it rather than
+    leaving a bare arrow.
 
-    The status line lives inside the panel, so a message that arrives while
-    the panel is collapsed would go unseen. Rather than pop the panel open
-    under the operator's hands, the strip shows a dot and carries the text in
-    its tooltip until the panel is opened again."""
+    The status line lives inside the list, so a message that arrives while it
+    is hidden would go unseen. Rather than pop the list open under the
+    operator's hands, the strip shows a dot and carries the text in its
+    tooltip until the list is opened again."""
 
     LABEL = "MISSION WAYPOINTS"
 
-    # Drag the strip to resize the panel; click it to collapse. The two are
-    # told apart by distance: anything under this many pixels of travel was
-    # a click, which is also what stops a shaky hand resizing the panel by
-    # four pixels every time the operator means to hide it.
+    # Drag the strip to resize, click it to collapse. The two are told apart
+    # by distance: anything under this many pixels of travel was a click,
+    # which is what stops a shaky hand resizing the list by four pixels every
+    # time the operator means to hide it.
     DRAG_SLOP = 4
 
     dragStarted = pyqtSignal()
@@ -4247,17 +4319,23 @@ class PanelHandle(QPushButton):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._press_x = None
+        self._press_y = None
         self._dragging = False
-        self.setCursor(Qt.CursorShape.SizeHorCursor)
-        self.setFixedWidth(PANEL_HANDLE_W)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed,
-                           QSizePolicy.Policy.Expanding)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setFixedHeight(PANEL_HANDLE_W)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFlat(True)
         self._collapsed = False
         self._hover = False
         self._unread = False
+        # Press and release are handled below and never reach QAbstractButton,
+        # so a real mouse click emits `toggled` and nothing else. This is for
+        # the other ways a button can be activated - a script, a test, an
+        # accessibility tool - which go through click() and would otherwise
+        # do nothing at all.
+        self.clicked.connect(lambda _checked=False: self.toggled.emit())
         self._refresh_tip()
 
     # ----- state -----
@@ -4265,40 +4343,40 @@ class PanelHandle(QPushButton):
         self._collapsed = bool(collapsed)
         if not self._collapsed:
             self._unread = False
-        # Nothing to drag when the panel is away, so the cursor stops
+        # Nothing to drag when the list is away, so the cursor stops
         # offering it.
         self.setCursor(Qt.CursorShape.PointingHandCursor if self._collapsed
-                       else Qt.CursorShape.SizeHorCursor)
+                       else Qt.CursorShape.SizeVerCursor)
         self._refresh_tip()
         self.update()
 
     def flag_unread(self, text):
-        """A status message arrived while the panel was hidden."""
+        """A status message arrived while the list was hidden."""
         if not self._collapsed:
             return
         self._unread = True
-        self.setToolTip(f"{self.LABEL.title()}: {text}\n\nClick to show the panel")
+        self.setToolTip(f"{self.LABEL.title()}: {text}\n\nClick to show the list")
         self.update()
 
     def _refresh_tip(self):
-        self.setToolTip("Show the waypoint panel" if self._collapsed
-                        else "Drag to resize the panel, click to hide it and "
+        self.setToolTip("Show the mission list" if self._collapsed
+                        else "Drag to resize the list, click to hide it and "
                              "give the map the whole window")
 
     # ----- click to collapse, drag to resize -----
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._press_x = event.globalPosition().toPoint().x()
+            self._press_y = event.globalPosition().toPoint().y()
             self._dragging = False
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._press_x is None or self._collapsed:
+        if self._press_y is None or self._collapsed:
             super().mouseMoveEvent(event)
             return
-        travel = event.globalPosition().toPoint().x() - self._press_x
+        travel = event.globalPosition().toPoint().y() - self._press_y
         if not self._dragging and abs(travel) > self.DRAG_SLOP:
             self._dragging = True
             self.dragStarted.emit()
@@ -4307,14 +4385,14 @@ class PanelHandle(QPushButton):
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if self._press_x is None:
+        if self._press_y is None:
             super().mouseReleaseEvent(event)
             return
         was_drag = self._dragging
-        self._press_x = None
+        self._press_y = None
         self._dragging = False
         event.accept()
-        # A drag that ends over the strip must not also collapse the panel.
+        # A drag that ends over the strip must not also collapse the list.
         if not was_drag and self.rect().contains(event.position().toPoint()):
             self.toggled.emit()
 
@@ -4335,36 +4413,32 @@ class PanelHandle(QPushButton):
         w, h = self.width(), self.height()
         painter.fillRect(0, 0, w, h, QColor(PANEL))
         painter.setPen(QPen(QColor(PANEL_EDGE), 1))
-        painter.drawLine(0, 0, 0, h)
-        painter.drawLine(w - 1, 0, w - 1, h)
+        painter.drawLine(0, 0, w, 0)
+        painter.drawLine(0, h - 1, w, h - 1)
 
         ink = QColor(HIT_GOLD) if self._hover else QColor(TEXT_MUTED)
         painter.setPen(QPen(ink, 2, cap=Qt.PenCapStyle.RoundCap,
                             join=Qt.PenJoinStyle.RoundJoin))
-        # Chevron points the way the panel will travel: right to send it off
-        # the edge, left to pull it back over the map.
-        cx, cy, arm = w / 2.0, 16.0, 3.5
-        tip = cx - arm if self._collapsed else cx + arm
-        back = cx + arm if self._collapsed else cx - arm
-        painter.drawLine(QPointF(back, cy - arm), QPointF(tip, cy))
-        painter.drawLine(QPointF(tip, cy), QPointF(back, cy + arm))
+        # Chevron points the way the list will travel: down to send it off
+        # the bottom edge, up to pull it back over the map.
+        cx, cy, arm = 16.0, h / 2.0, 3.5
+        tip = cy - arm if self._collapsed else cy + arm
+        back = cy + arm if self._collapsed else cy - arm
+        painter.drawLine(QPointF(cx - arm, back), QPointF(cx, tip))
+        painter.drawLine(QPointF(cx, tip), QPointF(cx + arm, back))
 
-        if self._collapsed:
-            painter.save()
-            painter.translate(w / 2.0, h / 2.0)
-            painter.rotate(-90)
-            font = painter.font()
-            font.setPointSize(8)
-            font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(ink)
-            painter.drawText(QRectF(-h / 2.0, -w / 2.0, h, w),
-                             int(Qt.AlignmentFlag.AlignCenter), self.LABEL)
-            painter.restore()
-            if self._unread:
-                painter.setBrush(QColor(HIT_GOLD))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(w / 2.0, h - 14.0), 3.5, 3.5)
+        font = painter.font()
+        font.setPointSize(8)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(ink)
+        painter.drawText(QRectF(cx + 12, 0, w - cx - 26, h),
+                         int(Qt.AlignmentFlag.AlignVCenter
+                             | Qt.AlignmentFlag.AlignLeft), self.LABEL)
+        if self._unread:
+            painter.setBrush(QColor(HIT_GOLD))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(w - 14.0, h / 2.0), 3.5, 3.5)
         painter.end()
 
 
@@ -4508,10 +4582,18 @@ class MissionPlannerWindow(QMainWindow):
     # row's own parameter names (see _update_param_headers), the way Mission
     # Planner does it, because a mission item's four floats mean different
     # things under different commands.
-    WP_COLUMNS = [("#", 26), ("Command", None),
-                  ("P1", 66), ("P2", 66), ("P3", 66), ("P4", 66),
-                  ("Latitude", 72), ("Longitude", 72), ("Alt rel (m)", 66),
-                  ("Del", 34)]
+    # None means "share whatever is left over". The grid is as wide as the
+    # window now, and handing all of that to Command produced a 950 px
+    # dropdown next to 66 px value columns. Command instead takes exactly
+    # what the longest name in it needs (measured in __init__) and the spare
+    # width goes to the columns whose numbers the operator actually reads.
+    WP_COLUMNS = [("#", 26), ("Command", 0),
+                  ("P1", None), ("P2", None), ("P3", None), ("P4", None),
+                  ("Latitude", None), ("Longitude", None),
+                  ("Alt rel (m)", None), ("Del", 34)]
+    # Left for the dropdown arrow and the cell's own padding, on top of the
+    # measured text width.
+    COMMAND_CHROME = 46
     (COL_INDEX, COL_COMMAND, COL_P1, COL_P2, COL_P3, COL_P4,
      COL_LAT, COL_LON, COL_ALT, COL_DELETE) = range(10)
     PARAM_COLS = (COL_P1, COL_P2, COL_P3, COL_P4)
@@ -4544,10 +4626,14 @@ class MissionPlannerWindow(QMainWindow):
         # Which row the param columns are named for. None until a row is
         # selected, which is also the state the table opens in.
         self._selected_row = None
-        # The panel's width is the operator's to set by dragging the handle;
-        # PANEL_W is only where it starts.
-        self.panel_w = self.PANEL_W
-        self._resize_from = self.PANEL_W
+        # Guards _on_wp_table_edited against the writes _refresh_wp_table
+        # makes while rebuilding, and against a param cell being rewritten
+        # from inside a Command change.
+        self._table_updating = False
+        # The list's height is the operator's to set by dragging the handle;
+        # PANEL_H is only where it starts.
+        self.panel_h = self.PANEL_H
+        self._resize_from = self.PANEL_H
         self.home = None                # {"lat":.., "lon":.., "alt":..} or None
         self.map_ready = False
 
@@ -4565,23 +4651,122 @@ class MissionPlannerWindow(QMainWindow):
         self.map_view.setHtml(build_plan_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
 
-        right = QVBoxLayout()
-        heading = QLabel("MISSION WAYPOINTS")
-        heading.setStyleSheet(f"color: {HIT_RED}; font-size: 12px; font-weight: bold; letter-spacing: 1px;")
-        right.addWidget(heading)
+        # ---- HOME, one row across the top -----------------------------
+        # Mission Planner keeps home on its own line above the map; so does
+        # this now. It was a boxed block inside the side panel, which is part
+        # of what made that panel tall enough to swallow the map.
+        panel_rgb = ", ".join(str(int(PANEL.lstrip("#")[i:i + 2], 16))
+                              for i in (0, 2, 4))
+        self.home_bar = QWidget(self.central)
+        self.home_bar.setObjectName("homeBar")
+        self.home_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.home_bar.setStyleSheet(
+            f"#homeBar {{ background-color: rgba({panel_rgb}, 0.97);"
+            f" border-bottom: 1px solid {PANEL_EDGE}; }}")
+        home_row = QHBoxLayout(self.home_bar)
+        home_row.setContentsMargins(10, 5, 10, 5)
+        home_row.setSpacing(6)
 
-        hint = QLabel("Click the map to add a waypoint, or \u002b under the "
-                      "table. Set its command in the Command column, "
-                      "\u2212 removes it, and rows can be dragged to reorder "
-                      "the mission.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
-        right.addWidget(hint)
+        home_title = QLabel("HOME")
+        home_title.setStyleSheet(
+            "color: #37C871; font-size: 11px; font-weight: bold;"
+            " letter-spacing: 1px; border: none;")
+        home_row.addWidget(home_title)
+        self.home_source_label = QLabel("not set")
+        self.home_source_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 9px; border: none;")
+        home_row.addWidget(self.home_source_label)
+        home_row.addSpacing(8)
 
-        # Guards _on_wp_table_edited against the writes _refresh_wp_table
-        # makes while rebuilding, and against a Delay cell being rewritten
-        # from inside a Command change.
-        self._table_updating = False
+        def _bar_button(text, slot):
+            """Every control on these two rows is the same height, and only
+            as wide as its own label - the full-width stacked buttons are
+            what the side panel needed, not what a row needs."""
+            btn = self._make_button(text, slot)
+            btn.setFixedHeight(BAR_H)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Preferred,
+                              QSizePolicy.Policy.Fixed)
+            return btn
+
+        def _bar_field(label, placeholder, width, tip=""):
+            lbl = self._field_label(label)
+            lbl.setStyleSheet(
+                f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+            if tip:
+                lbl.setToolTip(tip)
+            home_row.addWidget(lbl)
+            edit = QLineEdit()
+            edit.setStyleSheet(self._edit_style())
+            edit.setPlaceholderText(placeholder)
+            edit.setFixedWidth(width)
+            edit.setFixedHeight(BAR_H)
+            home_row.addWidget(edit)
+            return edit
+
+        self.home_lat_edit = _bar_field("Lat", "--", 92)
+        self.home_lon_edit = _bar_field("Lon", "--", 92)
+        # Labelled AMSL permanently, not just as placeholder text: the
+        # placeholder disappears the moment a home is read from the vehicle,
+        # which is exactly when the number (520.09 at Taxila) starts sitting
+        # next to waypoint altitudes of 50 in the grid below it.
+        self.home_alt_edit = _bar_field(
+            "Alt AMSL", "m AMSL", 76,
+            "Home altitude above MEAN SEA LEVEL. Waypoint altitudes in the "
+            "grid are measured from here, not from this number.")
+        home_row.addSpacing(6)
+        self.home_pick_btn = _bar_button("Pick", self.toggle_home_pick)
+        home_row.addWidget(self.home_pick_btn)
+        home_row.addWidget(_bar_button("Drone Pos", self.home_from_drone))
+        home_row.addWidget(_bar_button("Set on Vehicle",
+                                       self.send_home_to_vehicle))
+        home_row.addSpacing(14)
+        # How far the plan flies, sitting next to the home it is measured
+        # from - the first leg is home to waypoint 1, so the two numbers
+        # belong on the same row.
+        self.mission_len_label = QLabel()
+        self.mission_len_label.setObjectName("missionLen")
+        self.mission_len_label.setStyleSheet(
+            f"#missionLen {{ color: {HIT_GOLD}; font-size: 11px;"
+            f" font-weight: bold; border: none; }}")
+        home_row.addWidget(self.mission_len_label)
+        home_row.addStretch()
+
+        # ---- the mission list, across the bottom ------------------------
+        self.wp_panel = QWidget(self.central)
+        self.wp_panel.setObjectName("wpPanel")
+        self.wp_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        # Near-opaque rather than solid: enough of the map shows through at
+        # the edges to read as something lying ON it, without costing any
+        # legibility.
+        self.wp_panel.setStyleSheet(
+            f"#wpPanel {{ background-color: rgba({panel_rgb}, 0.97);"
+            f" border-top: 1px solid {PANEL_EDGE}; }}")
+        dock = QVBoxLayout(self.wp_panel)
+        dock.setContentsMargins(8, 6, 8, 4)
+        dock.setSpacing(5)
+
+        # Every mission action on ONE row above the grid, the way Mission
+        # Planner has them, instead of four stacked rows of full-width
+        # buttons down the side.
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        for text, slot in (("Clear All", self.clear_waypoints),
+                           ("Clear on Vehicle", self.clear_mission_on_vehicle),
+                           ("Read", self.read_mission),
+                           ("Write", self.write_mission)):
+            tools.addWidget(_bar_button(text, slot))
+        tools.addSpacing(10)
+        self.file_path_edit = QLineEdit()
+        self.file_path_edit.setPlaceholderText(
+            "mission.json / .waypoints / .plan")
+        self.file_path_edit.setStyleSheet(self._edit_style())
+        self.file_path_edit.setFixedHeight(BAR_H)
+        tools.addWidget(self.file_path_edit, stretch=1)
+        tools.addWidget(_bar_button("...", self.browse_file))
+        tools.addWidget(_bar_button("Load Mission", self.load_mission_file))
+        tools.addWidget(_bar_button("Save Mission", self.save_mission_file))
+        dock.addLayout(tools)
 
         self.wp_table = WaypointTable(0, len(self.WP_COLUMNS))
         self.wp_table.setHorizontalHeaderLabels(
@@ -4590,17 +4775,30 @@ class MissionPlannerWindow(QMainWindow):
         if alt_head is not None:
             alt_head.setToolTip(
                 "Altitude in metres ABOVE HOME, not above sea level\n"
-                "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME panel below "
-                "shows home's own altitude, which is AMSL.")
+                "(MAV_FRAME_GLOBAL_RELATIVE_ALT). The HOME row along the "
+                "top of the window shows home's own altitude, which is "
+                "AMSL.")
         self._update_param_headers()
         header = self.wp_table.horizontalHeader()
+        # Command is sized to the longest name the dropdown can show -
+        # DO_GIMBAL_MANAGER_PITCHYAW - so no command is ever elided, and not
+        # one pixel wider than that.
+        command_w = self.COMMAND_CHROME + max(
+            self.wp_table.fontMetrics().horizontalAdvance(label)
+            for label, _ in PLAN_COMMANDS)
         for col, (_, width) in enumerate(self.WP_COLUMNS):
             if width is None:
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
             else:
                 header.setSectionResizeMode(
                     col, QHeaderView.ResizeMode.Fixed)
-                self.wp_table.setColumnWidth(col, width)
+                self.wp_table.setColumnWidth(
+                    col, command_w if col == self.COL_COMMAND else width)
+        # Headers left-aligned like the values under them. Centred headings
+        # over columns this wide left "Latitude" floating above a number
+        # that starts 60 px to its left.
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft
+                                   | Qt.AlignmentFlag.AlignVCenter)
         self.wp_table.verticalHeader().setVisible(False)
         self.wp_table.setStyleSheet(self._table_style())
         # Drag a row to reorder the mission. Whole rows, one at a time: a
@@ -4628,7 +4826,7 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.itemChanged.connect(self._on_wp_table_edited)
         self.wp_table.itemSelectionChanged.connect(self._on_wp_selected)
         self.wp_table.rowMoved.connect(self._move_waypoint)
-        right.addWidget(self.wp_table, stretch=1)
+        dock.addWidget(self.wp_table, stretch=1)
 
         # One click, one more waypoint on the end of the mission. The map is
         # still the natural way to place a point, but a plan can be grown
@@ -4652,140 +4850,12 @@ class MissionPlannerWindow(QMainWindow):
         self.wp_table.viewportChanged.connect(self._place_add_button)
         self._place_add_button()
 
-        # ---- Home position (compact) --------------------------------------
-        home_frame = QFrame()
-        home_frame.setStyleSheet(
-            f"background-color: {PANEL}; border: 1px solid {PANEL_EDGE}; border-radius: 6px;")
-        home_v = QVBoxLayout(home_frame)
-        home_v.setContentsMargins(8, 6, 8, 6)
-        home_v.setSpacing(4)
-
-        home_head = QHBoxLayout()
-        home_head.setSpacing(6)
-        home_title = QLabel("HOME")
-        home_title.setStyleSheet(
-            f"color: #37C871; font-size: 11px; font-weight: bold;"
-            f" letter-spacing: 1px; border: none;")
-        home_head.addWidget(home_title)
-        self.home_source_label = QLabel("not set")
-        self.home_source_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 9px; border: none;")
-        home_head.addWidget(self.home_source_label)
-        home_head.addStretch()
-        home_v.addLayout(home_head)
-
-        # Lat / Lon / Alt on one line, each field compact
-        fields = QHBoxLayout()
-        fields.setSpacing(4)
-
-        def _compact(placeholder, width):
-            e = QLineEdit()
-            e.setStyleSheet(self._edit_style())
-            e.setPlaceholderText(placeholder)
-            e.setFixedWidth(width)
-            e.setFixedHeight(26)
-            return e
-
-        lat_lbl = self._field_label("Lat"); lat_lbl.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
-        fields.addWidget(lat_lbl)
-        # 78 px was not enough for a 7-decimal coordinate ("33.6749999"),
-        # which is what the vehicle's home always is. The width for it
-        # comes back off the altitude field, which only ever holds
-        # something like "520.09" - the row as a whole must still fit the
-        # 320 px panel.
-        self.home_lat_edit = _compact("--", 88)
-        fields.addWidget(self.home_lat_edit)
-        lon_lbl = self._field_label("Lon"); lon_lbl.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
-        fields.addWidget(lon_lbl)
-        self.home_lon_edit = _compact("--", 88)
-        fields.addWidget(self.home_lon_edit)
-        # Labelled AMSL permanently, not just as placeholder text: the
-        # placeholder disappears the moment a home is read from the vehicle,
-        # which is exactly when the number (520.09 at Taxila) starts sitting
-        # next to waypoint altitudes of 50 in the table above it.
-        alt_lbl = self._field_label("Alt AMSL"); alt_lbl.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
-        alt_lbl.setToolTip(
-            "Home altitude above MEAN SEA LEVEL. Waypoint altitudes in the "
-            "table are measured from here, not from this number.")
-        fields.addWidget(alt_lbl)
-        self.home_alt_edit = _compact("m AMSL", 60)
-        fields.addWidget(self.home_alt_edit)
-        fields.addStretch()
-        home_v.addLayout(fields)
-
-        # three actions on one compact row
-        home_btns = QHBoxLayout()
-        home_btns.setSpacing(4)
-        self.home_pick_btn = self._make_button("Pick", self.toggle_home_pick)
-        self.home_pick_btn.setFixedHeight(26)
-        home_btns.addWidget(self.home_pick_btn)
-        drone_btn = self._make_button("Drone Pos", self.home_from_drone)
-        drone_btn.setFixedHeight(26)
-        home_btns.addWidget(drone_btn)
-        set_home_btn = self._make_button("Set on Vehicle", self.send_home_to_vehicle)
-        set_home_btn.setFixedHeight(26)
-        home_btns.addWidget(set_home_btn)
-        home_v.addLayout(home_btns)
-
-        right.addWidget(home_frame)
-
-        # Selected waypoint's altitude is edited directly in the table's
-        # Altitude column; no separate detail panel is needed.
-
-        # Two different erases, side by side and labelled as such: "Clear All"
-        # only empties this plan, while "Clear on Vehicle" wipes the mission
-        # stored in the flight controller - which is what the Data map shows.
-        clear_row = QHBoxLayout()
-        clear_row.addWidget(self._make_button("Clear All", self.clear_waypoints))
-        clear_row.addWidget(
-            self._make_button("Clear on Vehicle", self.clear_mission_on_vehicle))
-        right.addLayout(clear_row)
-
-        # Vehicle mission Read/Write
-        rw_row = QHBoxLayout()
-        rw_row.addWidget(self._make_button("Read", self.read_mission))
-        rw_row.addWidget(self._make_button("Write", self.write_mission))
-        right.addLayout(rw_row)
-
-        # File Load/Save
-        file_row = QHBoxLayout()
-        self.file_path_edit = QLineEdit()
-        self.file_path_edit.setPlaceholderText(
-            "mission.json / .waypoints / .plan")
-        self.file_path_edit.setStyleSheet(self._edit_style())
-        browse_btn = self._make_button("...", self.browse_file)
-        browse_btn.setFixedWidth(30)
-        file_row.addWidget(self.file_path_edit, stretch=1)
-        file_row.addWidget(browse_btn)
-        right.addLayout(file_row)
-
-        load_save_row = QHBoxLayout()
-        load_save_row.addWidget(self._make_button("Load Mission", self.load_mission_file))
-        load_save_row.addWidget(self._make_button("Save Mission", self.save_mission_file))
-        right.addLayout(load_save_row)
-
         self.status_label = QLabel("No waypoints yet")
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
-        right.addWidget(self.status_label)
+        self.status_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
+        dock.addWidget(self.status_label)
 
-        self.wp_panel = QWidget(self.central)
-        self.wp_panel.setLayout(right)
-        # Named so the background applies to the panel itself and does not
-        # cascade into the table and buttons inside it. Near-opaque rather
-        # than solid: enough of the map shows through at the edges to read as
-        # a panel lying ON the map, without costing any legibility.
-        self.wp_panel.setObjectName("wpPanel")
-        self.wp_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        panel_rgb = ", ".join(str(int(PANEL.lstrip("#")[i:i + 2], 16))
-                              for i in (0, 2, 4))
-        self.wp_panel.setStyleSheet(
-            f"#wpPanel {{ background-color: rgba({panel_rgb}, 0.97);"
-            f" border-left: 1px solid {PANEL_EDGE}; }}")
-        right.setContentsMargins(10, 10, 10, 10)
+        self._update_mission_length()
 
         self.panel_handle = PanelHandle(self.central)
         self.panel_handle.toggled.connect(self.toggle_waypoint_panel)
@@ -4800,52 +4870,73 @@ class MissionPlannerWindow(QMainWindow):
         # would keep querying the web view 2.5 times a second forever - for
         # clicks that cannot happen, on the flight-critical machine.
 
-    # ----- the collapsing waypoint panel ---------------------------------
-    # Wide enough that the Command column - which stretches into whatever is
-    # left - still shows the longest name in the dropdown in full.
-    # DO_GIMBAL_MANAGER_PITCHYAW is the one that sets this: a command elided
-    # to "DO_GIMBAL_MAN..." is the one thing this column cannot do, and four
-    # parameter columns take 136 px more than the three they replaced. The
-    # panel floats over the map, so the width costs map only while it is open.
-    PANEL_W = 790
-    # Below this the table is all scrollbar; above it the panel would leave
-    # no map worth looking at. The operator drags anywhere between.
-    PANEL_MIN_W = 300
-    PANEL_EDGE_KEEP = 120       # map that must stay visible beside the panel
+    # ----- the collapsing mission list -----------------------------------
+    # How tall the mission list opens: its toolbar plus about six rows. The
+    # side panel it replaces was 790 px WIDE and took that out of the map for
+    # its whole height; this takes a slice off the bottom instead, which is
+    # where Mission Planner puts the grid.
+    PANEL_H = 250
+    PANEL_MIN_H = 110           # the toolbar and one row of the grid
+    MAP_KEEP_H = 160            # map that must stay visible above the list
 
     def _begin_panel_resize(self):
-        """Remember the width the drag started from."""
-        self._resize_from = self.panel_w
+        """Remember the height the drag started from."""
+        self._resize_from = self.panel_h
 
     def _resize_panel_by(self, travel):
-        """Pointer travel while dragging the handle. The panel is on the
-        right, so dragging LEFT makes it wider."""
-        self.panel_w = self._clamp_panel_w(self._resize_from - travel)
+        """Pointer travel while dragging the handle. The list sits along the
+        bottom, so dragging UP makes it taller."""
+        self.panel_h = self._clamp_panel_h(self._resize_from - travel)
         self._place_panel()
 
-    def _clamp_panel_w(self, want):
-        """Keep the panel usable, and keep some map beside it."""
-        room = self.central.width() - PANEL_HANDLE_W - self.PANEL_EDGE_KEEP
-        return int(max(self.PANEL_MIN_W, min(want, max(self.PANEL_MIN_W, room))))
+    def _clamp_panel_h(self, want):
+        """Keep the list usable, and keep a working map above it."""
+        room = (self.central.height() - PANEL_HANDLE_W - self.MAP_KEEP_H
+                - self.home_bar.height())
+        return int(max(self.PANEL_MIN_H,
+                       min(want, max(self.PANEL_MIN_H, room))))
 
     def _place_panel(self):
-        """Map edge to edge, panel and its handle pinned to the right."""
+        """Map edge to edge, home along the top, the mission list along the
+        bottom - Mission Planner's arrangement. Both lie OVER the map, so
+        showing, hiding or resizing the list never moves the view under it."""
         w, h = self.central.width(), self.central.height()
         if w <= 0 or h <= 0:
             return
         self.map_view.setGeometry(0, 0, w, h)
         self.map_view.lower()
-        # Never let the panel cover the whole window on a narrow screen.
-        panel_w = self._clamp_panel_w(self.panel_w)
+
+        bar_h = self.home_bar.sizeHint().height()
+        self.home_bar.setGeometry(0, 0, w, bar_h)
+        self.home_bar.raise_()
+
+        panel_h = self._clamp_panel_h(self.panel_h)
         if self.wp_panel.isVisible():
-            self.wp_panel.setGeometry(w - panel_w, 0, panel_w, h)
+            self.wp_panel.setGeometry(0, h - panel_h, w, panel_h)
             self.panel_handle.setGeometry(
-                w - panel_w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+                0, h - panel_h - PANEL_HANDLE_W, w, PANEL_HANDLE_W)
         else:
             self.panel_handle.setGeometry(
-                w - PANEL_HANDLE_W, 0, PANEL_HANDLE_W, h)
+                0, h - PANEL_HANDLE_W, w, PANEL_HANDLE_W)
         self.wp_panel.raise_()
         self.panel_handle.raise_()
+        self._set_map_chrome_inset(
+            h - self.panel_handle.y() if self.wp_panel.isVisible()
+            else PANEL_HANDLE_W)
+
+    def _set_map_chrome_inset(self, bottom):
+        """Tell the map how much of its bottom edge the chrome covers.
+
+        SAVE, SAT and zoom are all pinned to the map's bottom-right corner,
+        which is exactly where the mission list lies - without this they end
+        up underneath it and cannot be clicked at all. Sent as a CSS variable
+        rather than baked into the stylesheet because the list's height is
+        the operator's to drag."""
+        if not self.map_ready:
+            return                  # _on_map_loaded sets it once the map is up
+        self.map_view.page().runJavaScript(
+            "document.documentElement.style.setProperty("
+            "'--chrome-bottom', '%dpx');" % (int(bottom) + 10))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -4951,6 +5042,9 @@ class MissionPlannerWindow(QMainWindow):
     # ----- map interaction --------------------------------------------------
     def _on_map_loaded(self, ok):
         self.map_ready = ok
+        if ok:
+            # _place_panel ran long before there was a page to tell.
+            self._place_panel()
         if ok and self.waypoints:
             self._redraw_markers()
         # if the drone position was known before the map loaded, draw and
@@ -5022,6 +5116,8 @@ class MissionPlannerWindow(QMainWindow):
             finally:
                 self.wp_table.blockSignals(False)
                 self._table_updating = False
+        # Home is the start of the first leg, so moving it changes the total.
+        self._update_mission_length()
         if self.map_ready:
             self.map_view.page().runJavaScript(
                 f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
@@ -5351,6 +5447,41 @@ class MissionPlannerWindow(QMainWindow):
             self._table_updating = False
         self._update_param_headers()
         self._place_add_button()
+        self._update_mission_length()
+
+    def _update_mission_length(self):
+        """Refresh the total-distance readout on the home row.
+
+        Called from _refresh_wp_table, so every path that rebuilds the plan -
+        a map click, the +, a delete, a drag reorder, Load, Read - updates it
+        without having to remember to. The two paths that do NOT rebuild call
+        it themselves: show_home, because moving home moves the first leg,
+        and _on_wp_command_changed, because a row joining or leaving the
+        flight path adds or removes a leg.
+        """
+        label = getattr(self, "mission_len_label", None)
+        if label is None:
+            return                      # still being built
+        metres, legs, from_home = mission_length_m(self.waypoints, self.home)
+        if not legs:
+            label.setText("Mission  \u2013")
+            label.setToolTip(
+                "Total ground distance of the mission. It appears once the "
+                "plan has two points to measure between - a home and one "
+                "waypoint is enough.")
+            return
+        label.setText("Mission  %.2f km" % (metres / 1000.0))
+        start = ("home" if from_home
+                 else "waypoint 1 (home is not known yet, so the leg out to "
+                      "it is not counted)")
+        label.setToolTip(
+            "%.2f km (%s m) over %d leg%s, measured from %s.\n\n"
+            "Ground distance along the flight path: great-circle between "
+            "consecutive items the aircraft flies to. Items with no position "
+            "of their own - DO_ and CONDITION_ commands - add nothing. The "
+            "return leg after the last waypoint is not included."
+            % (metres / 1000.0, format(int(round(metres)), ","), legs,
+               "" if legs == 1 else "s", start))
 
     def _place_add_button(self):
         """Park the + on the empty row beneath the last waypoint."""
@@ -5593,9 +5724,12 @@ class MissionPlannerWindow(QMainWindow):
         self._update_param_headers(row)
 
         # A command that joined or left the flight path changes what belongs
-        # on the map, so the markers and the path line are rebuilt.
+        # on the map, so the markers and the path line are rebuilt - and the
+        # total distance with them. This handler deliberately does not
+        # rebuild the table, so neither happens on its own here.
         if was_drawn != waypoint_on_path(wp):
             self._redraw_markers()
+            self._update_mission_length()
         # Say what a takeoff will really do here. The aircraft climbs where it
         # stands - Write adds a waypoint at this marker so the position is
         # still flown, instead of being skipped for the next one.
