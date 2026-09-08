@@ -261,24 +261,28 @@ update can never leave the Plan screen with a half-updated home.
 
 ## 6. `GCS_Project/gcs_frontend_pyqt6.py` — the GUI (the main file)
 
-Single module, ~4761 lines. Layout of the file, in order:
+Single module, ~8550 lines. Layout of the file, in order:
 
 | Region | Contents |
 | --- | --- |
-| 52–152 | Configuration constants + **colour theme** + ArduPilot mode tables + safety thresholds |
-| 155–173 | `LocalTileServer` |
-| 190–657 | Map HTML/JS templates and their builders |
-| 665 | `from mavlink_thread import MavlinkThread` (deliberate mid-file import) |
-| 678–1010 | `AttitudeIndicator` — the HUD, all QPainter |
-| 1013–1410 | Camera stack: GStreamer helpers, `GstProcessReader`, `CameraProbeThread`, `CameraThread` |
-| 1414–1575 | Overlay boxes and `CameraView` |
-| 1577–1908 | Floating-panel system: `FloatGlass`, `FloatingPanel`, `MapOverlayContainer` |
-| 1910–1968 | Window helpers: `app_icon`, `SUBWINDOW_FLAGS`, `present_window`, `_refresh_main_tabs` |
-| 1973–2031 | `ToolWindow` — hosts Parameter / Log as independent windows |
-| 2035–2665 | `MissionPlannerWindow` — the Plan screen |
-| 2667–2836 | Tile sources, terrain elevation, `TileDownloadThread` |
-| 2839–4699 | `GroundControlStation` — the main window (the bulk of the file) |
-| 4702–4760 | `_install_crash_guard`, `_set_windows_app_id`, `main()` |
+| 81–330 | Configuration constants + **colour theme** + ArduPilot mode tables + safety thresholds |
+| 328–555 | `_build_plan_commands()`, `plan_param_spec()` and the rest of the plan-command metadata |
+| 558–1105 | Tile plumbing: `TileValidator`, `TileCache`, `LocalTileServer` |
+| 1108–1365 | Map HTML/JS templates and their builders (`build_map_html`, `build_plan_map_html`) |
+| 1371 | `from mavlink_thread import ...` (deliberate mid-file import) |
+| 1385–1755 | `AttitudeIndicator` — the HUD, all QPainter |
+| 1759–2240 | Camera stack: GStreamer helpers, `GstProcessReader`, `CameraProbeThread`, `CameraThread` |
+| 2242–3125 | Overlay boxes, `CameraSourceForm`, `GimbalPad`, `PodOverlay`, `CameraView` |
+| 3126–3550 | Floating-panel system: `HorizonView`, `FloatGlass`, `FloatingPanel`, `MapOverlayContainer` |
+| 3552–3658 | Window helpers: `app_icon`, `SUBWINDOW_FLAGS`, `fit_to_screen`, `present_window`, `_refresh_main_tabs` |
+| 3660–3728 | `ToolWindow` — hosts Parameter / Log as independent windows |
+| 3730–4004 | `PanelHandle` (the collapse/resize strip) and `WaypointTable` (drag-to-reorder grid) |
+| 4006–5548 | `MissionPlannerWindow` — the Plan screen |
+| 5550–5788 | Terrain elevation, tile maths, `TileDownloadThread`, `AreaDownloadDialog` |
+| 5790–8492 | `GroundControlStation` — the main window (the bulk of the file) |
+| 8494–8553 | `_install_crash_guard`, `_set_windows_app_id`, `main()` |
+
+Line numbers drift with every change; the class and function names are what to search for.
 
 ### 6.1 Configuration constants (top of file)
 
@@ -510,17 +514,38 @@ Log text is HTML-escaped before rendering. `_save_log()` writes a timestamped .t
 
 ### 6.9 Mission planning (`MissionPlannerWindow`)
 
-Left: the Plan map. Right (510 px fixed): waypoint table (`#`, **Command**, **Delay**,
-Latitude, Longitude, Alt, **Del** — Command, Delay and Alt are editable; lat/lon are set on
-the map), an **+ Add Waypoint** button directly under it, a compact HOME frame (Lat/Lon/Alt
-+ Pick / Drone Pos / Set on Vehicle), then the button rows:
+Mission Planner's arrangement: the map fills the window (`map_view`, geometry-managed,
+lowered), and two bars float **over** it. Nothing here is in a Qt layout — `_place_panel()`
+sets all four geometries, so showing, hiding or resizing a bar never moves the map under it.
 
-| Row | Buttons |
-| --- | --- |
-| clear | **Clear All** (plan only) · **Clear on Vehicle** (MISSION_CLEAR_ALL) |
-| vehicle | **Read** · **Write** |
-| file | path + browse |
-| file | **Load Mission** · **Save Mission** (JSON `[{lat,lon,alt,command,frame,param1..4}, ...]`) |
+| Widget | Where | Holds |
+| --- | --- | --- |
+| `home_bar` (`#homeBar`) | one row across the top, `sizeHint().height()` | HOME + source label, Lat / Lon / **Alt AMSL**, **Pick** · **Drone Pos** · **Set on Vehicle**, and the **Mission x.xx km** total (`mission_len_label`) pushed to the far right of the bar - the top-right corner of the screen |
+| `map_view` | the whole window, behind both bars | the Plan map |
+| `panel_handle` (`PanelHandle`) | `PANEL_HANDLE_W = 20` strip above the list | click to collapse, drag to resize, unread dot |
+| `wp_panel` (`#wpPanel`) | across the bottom, `panel_h` tall | one toolbar row, the waypoint grid, the status line |
+
+The toolbar row inside `wp_panel`, left to right: **Clear All** (plan only) · **Clear on
+Vehicle** (MISSION_CLEAR_ALL) · **Read** · **Write** · the mission file path · **...** ·
+**Load Mission** · **Save Mission** (JSON `[{lat,lon,alt,command,frame,param1..4}, ...]`).
+Every control on both bars is `BAR_H` tall and only as wide as its own label.
+
+The grid is `WP_COLUMNS`: `#`, **Command**, **P1**–**P4**, Latitude, Longitude,
+**Alt rel (m)**, **Del**. Command is fixed at the width of the longest name in its
+dropdown (measured with `QFontMetrics` in `__init__`, plus `COMMAND_CHROME`); the value
+columns share whatever is left. P1–P4 are renamed and enabled per the selected row's
+command (`PLAN_PARAM_NAMES` / `plan_param_spec`, documented in
+[the user guide](docs/user-guide/mission-planning.md#the-p1p4-columns)). A floating **+**
+sits on the empty row under the last waypoint, in the Command column, and follows the
+grid.
+
+Mission length is module-level and GUI-free: `haversine_m()` → `mission_path_points()`
+→ `mission_length_m(waypoints, home)`, returning `(metres, legs, started_from_home)`.
+Only `waypoint_on_path()` items count, 0/0 is treated as "never placed", home leads the
+list when known, and the return leg is excluded. `_update_mission_length()` renders it;
+it is called from `_refresh_wp_table()` (every rebuild path) plus `show_home()` and
+`_on_wp_command_changed()`, the two paths that deliberately do not rebuild the table.
+Covered by [`tools/mission_length_check.py`](tools/mission_length_check.py).
 
 Waypoint dict shape everywhere: `{"lat", "lon", "alt", "command", "frame", "param1".."param4"}`
 (alt defaults to 20.0 m relative; a click on the map adds `command` = `MAV_CMD_NAV_WAYPOINT`,
@@ -737,8 +762,11 @@ theme colour. Gold darkens in Day mode for contrast on white.
   and mode buttons, 9 px status pills. Panel headings are `HIT_RED`, bold, uppercase,
   `letter-spacing: 1px`.
 - Geometry: 8 px panel radius, 4–6 px control radius, 8 px layout spacing, 10 px content
-  margins, 32 px control height in the header, 150 px fixed side panels, 320 px Plan
-  sidebar.
+  margins, 32 px control height in the header, 150 px fixed side panels. The Plan screen
+  is laid out in rows over the map instead: `BAR_H = 24` for every control on its two
+  toolbars, `PANEL_HANDLE_W = 20` for the strip, and the mission list opens
+  `MissionPlannerWindow.PANEL_H = 250` tall (draggable, never closer than
+  `MAP_KEEP_H = 160` to the home row).
 - `UI_SCALE = 1.2` exists as a global scale hint.
 
 ### 7.4 Adding or changing a colour

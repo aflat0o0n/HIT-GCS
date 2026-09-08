@@ -149,16 +149,25 @@ expansion disabled the aircraft's closest approach to waypoint 1 is ~342 m;
 with the engine as shipped it is ~37 m, which is ArduPlane cutting the corner
 at `WP_RADIUS`. Each run writes a `flight_<mode>.json` with the full track.
 
-The bench equivalent, needing no SITL at all, is
-[`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py).
+The bench equivalents, needing no SITL at all, are
+[`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py) and
+[`tools/mission_length_check.py`](../../tools/mission_length_check.py) — the latter
+checks the Plan screen's distance arithmetic against a second derivation (the spherical
+law of cosines) rather than against numbers the same code produced earlier.
 
 ### The whole Plan screen, then a flight
 
 [`tools/plan_screen_acceptance.py`](../../tools/plan_screen_acceptance.py) is the
-end-to-end one: it drives the panel, the floating **+**, a drag reorder (real X11 mouse
-events via `xdotool`), the takeoff command, the Acc rad / Pass by columns, the altitude
-labelling, Write and Read — then arms in AUTO through the app's own controls and checks
-the vehicle flew to every item.
+end-to-end one: it drives the home row and the bottom mission list (collapse and
+drag-to-resize, both with real X11 mouse events via `xdotool`), the floating **+**, a
+drag reorder, the takeoff command, the P1–P4 columns, the altitude labelling, Write and
+Read — then arms in AUTO through the app's own controls and checks the vehicle flew to
+every item.
+
+Everything a widget's own mouse handlers implement is driven with the real pointer, not
+with `QTest` or `QWidget.click()`: `PanelHandle` tells a click from a resize drag inside
+`mousePressEvent`/`mouseReleaseEvent`, which `click()` never runs, and `QDrag.exec()`
+grabs the pointer so synthetic drag events never arrive at all.
 
 ```bash
 sudo apt-get install xdotool

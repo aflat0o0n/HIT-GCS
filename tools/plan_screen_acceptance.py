@@ -6,9 +6,11 @@ real ArduPlane SITL, and every assertion is on state read back out of the
 widgets, the vehicle, or an independent MAVLink listener - never on what the
 code was expected to do:
 
-  A/B  the waypoint panel docks right, floats over the map, and collapses
-       without the map resizing; a status message while it is hidden raises
-       the handle's unread dot
+  A/B  home sits in one row across the top and the mission list docks along
+       the bottom, both floating over a map that never resizes - collapsing
+       or dragging the list taller leaves the map exactly where it was; a
+       status message arriving while the list is hidden raises the handle's
+       unread dot
   C    a real mission file loads into the table and onto the map
   D    the floating + button sits under the last row in the Command column
        and follows the grid as rows are added
@@ -97,6 +99,27 @@ def settle(sec):
 
 def xdo(*a):
     subprocess.run(["xdotool"] + [str(x) for x in a], check=False)
+
+
+def real_click(widget):
+    """Click a widget with the X server's own pointer.
+
+    QAbstractButton.click() emits `clicked` without ever running
+    mousePressEvent/mouseReleaseEvent, so on a widget that implements its
+    behaviour in those handlers - PanelHandle does, to tell a click apart
+    from a resize drag - it tests nothing. This drives the real pointer, so
+    what is exercised is the path an operator's mouse takes.
+    """
+    centre = widget.mapToGlobal(widget.rect().center())
+
+    def worker():
+        time.sleep(0.3)
+        xdo("mousemove", centre.x(), centre.y())
+        time.sleep(0.25)
+        xdo("click", 1)
+
+    threading.Thread(target=worker, daemon=True).start()
+    settle(2.5)
 
 
 def shot(widget, name):
@@ -231,37 +254,65 @@ def run(win, obs):
     plan.activateWindow()
     settle(7.0)
 
-    # ================= A. panel docks right and floats =================
+    # ============ A. home on top, mission list along the bottom ========
     say("A - panel placement")
+    ch = plan.central.height()
     cw = plan.central.width()
-    map_open = plan.map_view.width()
-    check("Panel", "map spans the whole window", plan.map_view.width(), cw)
-    check("Panel", "map starts at the left edge", plan.map_view.x(), 0)
-    check_true("Panel", "panel is docked on the right",
-               plan.wp_panel.x() + plan.wp_panel.width() >= cw - 1)
-    check_true("Panel", "handle sits beside the panel",
-               plan.panel_handle.x() < plan.wp_panel.x())
-    shot(plan, "a1_panel_right.png")
+    map_open = plan.map_view.height()
+    check("Panel", "map fills the whole window",
+          (plan.map_view.width(), plan.map_view.height()), (cw, ch))
+    check("Panel", "map starts at the top left",
+          (plan.map_view.x(), plan.map_view.y()), (0, 0))
+    check("Panel", "home bar spans the top of the window",
+          (plan.home_bar.x(), plan.home_bar.y(), plan.home_bar.width()),
+          (0, 0, cw))
+    check_true("Panel", "mission list is docked along the bottom",
+               plan.wp_panel.x() == 0
+               and plan.wp_panel.width() == cw
+               and plan.wp_panel.y() + plan.wp_panel.height() >= ch - 1)
+    check_true("Panel", "handle sits directly above the list",
+               plan.panel_handle.y() + plan.panel_handle.height()
+               <= plan.wp_panel.y())
+    check_true("Panel", "home bar and list leave a working map between them",
+               plan.wp_panel.y() - plan.home_bar.height() >= plan.MAP_KEEP_H)
+    shot(plan, "a1_panel_bottom.png")
 
     # ================= B. collapse hides it, map unchanged =============
     say("B - collapse and reopen")
-    plan.panel_handle.click()
-    settle(1.5)
+    real_click(plan.panel_handle)
     check("Panel", "panel hidden after click", plan.wp_panel.isVisible(), False)
-    check("Panel", "map width unchanged when collapsed",
-          plan.map_view.width(), map_open)
-    check_true("Panel", "handle moved to the window edge",
-               plan.panel_handle.x() + plan.panel_handle.width() >= cw - 1)
+    check("Panel", "map height unchanged when collapsed",
+          plan.map_view.height(), map_open)
+    check_true("Panel", "handle moved to the bottom edge",
+               plan.panel_handle.y() + plan.panel_handle.height() >= ch - 1)
     shot(plan, "b1_collapsed.png")
     plan.on_mission_status("test message while hidden")
     settle(0.6)
     check("Panel", "status while hidden raises the unread dot",
           plan.panel_handle._unread, True)
-    plan.panel_handle.click()
-    settle(1.5)
+    real_click(plan.panel_handle)
     check("Panel", "panel back after second click", plan.wp_panel.isVisible(), True)
     check("Panel", "unread dot cleared on reopen", plan.panel_handle._unread, False)
-    check("Panel", "map width still unchanged", plan.map_view.width(), map_open)
+    check("Panel", "map height still unchanged", plan.map_view.height(), map_open)
+
+    # Drag the handle: the list changes height, the map underneath does not.
+    plan._begin_panel_resize()
+    plan._resize_panel_by(-180)
+    settle(0.8)
+    check("Panel", "dragging up makes the list taller",
+          plan.wp_panel.height(), plan._clamp_panel_h(plan.PANEL_H + 180))
+    check("Panel", "resizing never moves the map",
+          plan.map_view.height(), map_open)
+    # And it cannot be dragged past the map the operator has to fly over.
+    plan._begin_panel_resize()
+    plan._resize_panel_by(-10000)
+    settle(0.8)
+    check_true("Panel", "the list cannot swallow the map",
+               plan.central.height() - plan.wp_panel.height()
+               - plan.home_bar.height() >= plan.MAP_KEEP_H)
+    plan.panel_h = plan.PANEL_H
+    plan._place_panel()
+    settle(0.8)
 
     # ================= C. real waypoints from file =====================
     say("C - load the Taxila circuit")
