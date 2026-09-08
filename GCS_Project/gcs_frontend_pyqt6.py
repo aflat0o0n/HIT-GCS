@@ -4720,17 +4720,22 @@ class MissionPlannerWindow(QMainWindow):
         home_row.addWidget(_bar_button("Drone Pos", self.home_from_drone))
         home_row.addWidget(_bar_button("Set on Vehicle",
                                        self.send_home_to_vehicle))
-        home_row.addSpacing(14)
-        # How far the plan flies, sitting next to the home it is measured
-        # from - the first leg is home to waypoint 1, so the two numbers
-        # belong on the same row.
+        # The home controls end here; everything after the stretch is pushed
+        # to the far right of the bar.
+        home_row.addStretch()
+        # How far the plan flies, parked in the top-right corner of the
+        # screen. It is a readout, not a control, so it does not belong in
+        # the run of home fields and buttons on the left - out at the right
+        # edge it is the one number on the bar that never moves as those
+        # controls change width, which is what makes it quick to find.
         self.mission_len_label = QLabel()
         self.mission_len_label.setObjectName("missionLen")
         self.mission_len_label.setStyleSheet(
             f"#missionLen {{ color: {HIT_GOLD}; font-size: 11px;"
             f" font-weight: bold; border: none; }}")
+        self.mission_len_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         home_row.addWidget(self.mission_len_label)
-        home_row.addStretch()
 
         # ---- the mission list, across the bottom ------------------------
         self.wp_panel = QWidget(self.central)

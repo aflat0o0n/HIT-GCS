@@ -520,7 +520,7 @@ sets all four geometries, so showing, hiding or resizing a bar never moves the m
 
 | Widget | Where | Holds |
 | --- | --- | --- |
-| `home_bar` (`#homeBar`) | one row across the top, `sizeHint().height()` | HOME + source label, Lat / Lon / **Alt AMSL**, **Pick** · **Drone Pos** · **Set on Vehicle**, then the **Mission x.xx km** total (`mission_len_label`) |
+| `home_bar` (`#homeBar`) | one row across the top, `sizeHint().height()` | HOME + source label, Lat / Lon / **Alt AMSL**, **Pick** · **Drone Pos** · **Set on Vehicle**, and the **Mission x.xx km** total (`mission_len_label`) pushed to the far right of the bar - the top-right corner of the screen |
 | `map_view` | the whole window, behind both bars | the Plan map |
 | `panel_handle` (`PanelHandle`) | `PANEL_HANDLE_W = 20` strip above the list | click to collapse, drag to resize, unread dot |
 | `wp_panel` (`#wpPanel`) | across the bottom, `panel_h` tall | one toolbar row, the waypoint grid, the status line |
