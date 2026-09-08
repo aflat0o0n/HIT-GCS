@@ -194,20 +194,27 @@ PANEL          = "#1E1B1A"
 PANEL_EDGE     = "#3A302E"
 TEXT           = "#F0EDE8"
 TEXT_MUTED     = "#9A938C"
+# Link-up green. Deliberately desaturated: it has to read as green at
+# a glance on a dark bar without competing with the red on Arm.
+LINK_GREEN     = "#3FA85F"
+# Leaflet's top-left control column used to hold zoom, SAVE and SAT, and
+# overlays at the map's left edge had to start below it. Those controls
+# now sit bottom-right, so this is just breathing room - kept as a named
+# constant because it is the hook to raise again if anything returns to
+# that corner.
+LEAFLET_TOPLEFT_STACK_H = 12
 
-# Two swappable palettes - Night = the colors above, Day = bright/light
+# The one palette. A Day (light) theme used to sit beside this and swap in
+# at runtime, but a ground station is read outdoors through a hood or
+# indoors in a darkened room, never off a bright white panel - and the swap
+# forced every widget to be rebuilt mid-flight to pick up new colours.
+# Dark only now; these names stay because the whole file styles itself
+# from them.
 NIGHT_THEME = {
     "red": "#A81818", "red_hover": "#C41E1E", "gold": "#D4B02E",
     "bg": "#12100F", "panel": "#1E1B1A", "panel_edge": "#3A302E",
     "text": "#F0EDE8", "text_muted": "#9A938C",
 }
-DAY_THEME = {
-    "red": "#A81818", "red_hover": "#C41E1E", "gold": "#9C7A1E",
-    "bg": "#F5F2EC", "panel": "#FFFFFF", "panel_edge": "#D8D2C8",
-    "text": "#1A1815", "text_muted": "#6B655F",
-}
-
-
 def apply_theme_palette(palette):
     """Swap the active color palette. Any widget built AFTER this call
     (f-strings evaluate at call time) will use the new colors."""
@@ -236,10 +243,19 @@ PLANE_MODES = {
 FLIGHT_MODE_NUMBERS = {name: num for num, name in PLANE_MODES.items()}
 
 # VTOL-focused mode buttons shown in the Flight Modes panel
-MODE_LIST = ["QSTABILIZE", "MANUAL", "GUIDED", "CRUISE", "AUTO"]
+# Ordered as the operator descends through them: the three VTOL modes
+# first (hover-capable, lowest workload), then the fixed-wing ones.
+# QHover holds altitude only; QLoiter also holds POSITION, so it is the
+# one to reach for when the operator needs both hands free.
+MODE_LIST = ["QSTABILIZE", "QHOVER", "QLOITER",
+             "MANUAL", "GUIDED", "CRUISE", "AUTO"]
 MODE_DISPLAY_NAMES = {
     "QSTABILIZE": "QStabilize", "QHOVER": "QHover", "QLOITER": "QLoiter",
     "QRTL": "QRTL", "QLAND": "QLand", "CRUISE": "Cruise", "AUTO": "Auto",
+    # Without these two, MODE_LIST falls back to the raw MAVLink name
+    # and the column reads "QStabilize / QHover / QLoiter / MANUAL /
+    # GUIDED / Cruise / Auto" - two of seven shouting for no reason.
+    "MANUAL": "Manual", "GUIDED": "Guided",
 }
 
 # MAV_VTOL_STATE enum: 0=undefined, 1=transition to fixed-wing,
@@ -916,31 +932,33 @@ DRONE_GLYPH_JS = """
 MAP_TOOLS_JS = """
     var dlSeq = 0, dlBounds = null;
     var DownloadControl = L.Control.extend({
-        options: { position: 'topleft' },
+        options: { position: 'bottomright' },
         onAdd: function () {
+            // 34x34, matching the SAT icon above and the Actions/Modes
+            // toggles elsewhere on the map - one consistent square-icon
+            // size for every button that floats over it.
             var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
-            wrap.style.marginTop = '8px';
-            wrap.style.border = '2px solid #D4B02E';
-            wrap.style.borderRadius = '4px';
+            wrap.style.marginTop = '4px';
+            wrap.style.border = '1px solid #D4B02E';
+            wrap.style.borderRadius = '6px';
             wrap.style.overflow = 'hidden';
             var link = L.DomUtil.create('a', '', wrap);
             link.href = '#';
             link.title = 'Download the visible area for offline use';
-            link.style.width = '46px';
-            link.style.height = '38px';
+            link.style.width = '34px';
+            link.style.height = '34px';
             link.style.display = 'flex';
-            link.style.flexDirection = 'column';
             link.style.alignItems = 'center';
             link.style.justifyContent = 'center';
-            link.style.background = '#1E1B1A';
-            link.style.color = '#D4B02E';
-            link.style.fontWeight = 'bold';
-            link.style.fontSize = '10px';
-            link.style.lineHeight = '12px';
+            link.style.background = 'rgba(30,27,26,0.92)';
             link.style.textDecoration = 'none';
             link.innerHTML =
-                '<span style="font-size:15px;line-height:15px;">\\u2913</span>' +
-                '<span>SAVE</span>';
+                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
+                'stroke="#D4B02E" stroke-width="2" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' +
+                '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
+                '<polyline points="7 10 12 15 17 10"/>' +
+                '<line x1="12" y1="15" x2="12" y2="3"/></svg>';
             L.DomEvent.on(link, 'click', function (e) {
                 L.DomEvent.stop(e);
                 var b = map.getBounds();
@@ -953,6 +971,10 @@ MAP_TOOLS_JS = """
         }
     });
     map.addControl(new DownloadControl());
+    // Reposition zoom AFTER every other bottom-right control exists.
+    // setPosition detaches and re-appends, so whichever call runs last
+    // ends up rightmost in the flex row.
+    map.zoomControl.setPosition('bottomright');
     function getDownloadRequest() {
         return JSON.stringify({seq: dlSeq, bounds: dlBounds});
     }
@@ -979,7 +1001,16 @@ DATA_MAP_HTML_TEMPLATE = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="http://127.0.0.1:__PORT__/leaflet/leaflet.css" />
   <script src="http://127.0.0.1:__PORT__/leaflet/leaflet.js"></script>
-  <style> html, body, #map { height: 100%; margin: 0; background: #16130F; } </style>
+  <style> html, body, #map { height: 100%; margin: 0; background: #16130F; }
+    /* The bottom-right corner runs as a ROW rather than Leaflet's
+       default vertical stack: SAVE, then SAT, then zoom at the far
+       right. Leaflet floats controls and clears them, so both have
+       to be undone for flex to take effect. */
+    .leaflet-bottom.leaflet-right { display: flex; flex-direction: row;
+      align-items: flex-end; }
+    .leaflet-bottom.leaflet-right .leaflet-control { float: none;
+      clear: none; margin: 0 0 10px 8px; }
+  </style>
 </head>
 <body>
   <div id="map"></div>
@@ -1005,34 +1036,44 @@ DATA_MAP_HTML_TEMPLATE = """
        CSS) so it is clearly visible: a labelled gold-bordered button
        showing the view you will GET when you click it. */
     var LayerControl = L.Control.extend({
-        options: { position: 'topleft' },
+        options: { position: 'bottomright' },
         onAdd: function () {
+            // 34x34: matched to the Actions/Modes toggle icons on the map
+            // overlay, so every square icon button on screen is the same
+            // size. That means no room for the old SAT/MAP text label -
+            // the icon itself now swaps (a satellite dish going TO
+            // satellite view, a grid going TO street view) and the target
+            // is named in the tooltip instead.
             var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
-            wrap.style.marginTop = '8px';
-            wrap.style.border = '2px solid #D4B02E';
-            wrap.style.borderRadius = '4px';
+            wrap.style.border = '1px solid #D4B02E';
+            wrap.style.borderRadius = '6px';
             wrap.style.overflow = 'hidden';
             var link = L.DomUtil.create('a', '', wrap);
             link.href = '#';
-            link.title = 'Toggle satellite / street view';
-            link.style.width = '46px';
-            link.style.height = '38px';
+            link.style.width = '34px';
+            link.style.height = '34px';
             link.style.display = 'flex';
-            link.style.flexDirection = 'column';
             link.style.alignItems = 'center';
             link.style.justifyContent = 'center';
-            link.style.background = '#1E1B1A';
-            link.style.color = '#D4B02E';
-            link.style.fontWeight = 'bold';
-            link.style.fontSize = '10px';
-            link.style.lineHeight = '12px';
+            link.style.background = 'rgba(30,27,26,0.92)';
             link.style.textDecoration = 'none';
+            var SAT_ICON =
+                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
+                'stroke="#D4B02E" stroke-width="2" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' +
+                '<path d="M12 2 2 7l10 5 10-5-10-5z"/>' +
+                '<path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>';
+            var STREET_ICON =
+                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
+                'stroke="#D4B02E" stroke-width="2" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' +
+                '<path d="M4 19V9l8-5 8 5v10"/><path d="M4 19h16"/>' +
+                '<path d="M9 19v-6h6v6"/></svg>';
             window.__syncLayerBtn = function () {
-                var goingTo = (activeLayer === 'street') ? 'SAT' : 'MAP';
-                link.innerHTML =
-                    '<span style="font-size:15px;line-height:15px;">'
-                    + (activeLayer === 'street' ? '\\u25A6' : '\\u25A4')
-                    + '</span><span>' + goingTo + '</span>';
+                var goingToSat = (activeLayer === 'street');
+                link.innerHTML = goingToSat ? SAT_ICON : STREET_ICON;
+                link.title = goingToSat ? 'Switch to satellite view'
+                                        : 'Switch to street view';
             };
             window.__syncLayerBtn();
             L.DomEvent.on(link, 'click', function (e) {
@@ -1104,6 +1145,43 @@ __DRONE_GLYPH_FN__
         missionLine.setLatLngs([]);
     }
 
+    // --- "Go to this position" target ------------------------------------
+    // A map pin, not the numbered disc mission waypoints use - a goto is
+    // NOT part of the mission, it is one GUIDED command the numbered
+    // sequence knows nothing about, and needed a shape that does not read
+    // as belonging to that list.
+    //
+    // The path is the Lucide "MapPin" glyph - a cubic-bezier teardrop
+    // rather than the hand-built one this used before, which was larger
+    // than it needed to be and had a visibly uneven curve where the arcs
+    // met the body. Gold, to match SAT/SAVE and the rest of the theme's
+    // "look here" colour, with a dark centre hole standing in for the
+    // waypoint markers' number.
+    //
+    // iconAnchor is the pin's TIP, not its centre - a pin points at the
+    // coordinate from below, so the tip is what has to sit exactly on
+    // (lat, lon). Getting this wrong is the classic pin bug: the marker
+    // looks like it is floating above the actual target.
+    var GOTO_PIN_SVG =
+        '<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">' +
+        '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" ' +
+        'fill="#D4B02E" stroke="#8A6F1A" stroke-width="1"/>' +
+        '<circle cx="12" cy="10" r="3.4" fill="#12100F"/>' +
+        '</svg>';
+    var gotoMarker = null;
+    function setGotoMarker(lat, lon) {
+        var icon = L.divIcon({
+            html: GOTO_PIN_SVG, className: '',
+            iconSize: [24, 24], iconAnchor: [12, 23]
+        });
+        if (gotoMarker) { gotoMarker.setLatLng([lat, lon]); gotoMarker.setIcon(icon); }
+        else { gotoMarker = L.marker([lat, lon], {icon: icon}).addTo(map); }
+        gotoMarker.bindTooltip('Go to here', {direction: 'top', offset: [0, -20]});
+    }
+    function clearGotoMarker() {
+        if (gotoMarker) { map.removeLayer(gotoMarker); gotoMarker = null; }
+    }
+
     // --- Right-click context menu: "Go to this position" ---
     var contextMenu = document.createElement('div');
     contextMenu.style.cssText = 'position:absolute; display:none; background:#1E1B1A;' +
@@ -1133,6 +1211,11 @@ __DRONE_GLYPH_FN__
             gotoSeq += 1;
             gotoLat = contextLatLng.lat;
             gotoLon = contextLatLng.lng;
+            // Drop the marker immediately rather than waiting for Python's
+            // 300 ms poll: the operator asked for a point on the map and
+            // should see it acknowledged on the click, not a third of a
+            // second later.
+            setGotoMarker(gotoLat, gotoLon);
         }
         contextMenu.style.display = 'none';
     });
@@ -1158,7 +1241,16 @@ PLAN_MAP_HTML_TEMPLATE = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="http://127.0.0.1:__PORT__/leaflet/leaflet.css" />
   <script src="http://127.0.0.1:__PORT__/leaflet/leaflet.js"></script>
-  <style> html, body, #map { height: 100%; margin: 0; background: #16130F; } </style>
+  <style> html, body, #map { height: 100%; margin: 0; background: #16130F; }
+    /* The bottom-right corner runs as a ROW rather than Leaflet's
+       default vertical stack: SAVE, then SAT, then zoom at the far
+       right. Leaflet floats controls and clears them, so both have
+       to be undone for flex to take effect. */
+    .leaflet-bottom.leaflet-right { display: flex; flex-direction: row;
+      align-items: flex-end; }
+    .leaflet-bottom.leaflet-right .leaflet-control { float: none;
+      clear: none; margin: 0 0 10px 8px; }
+  </style>
 </head>
 <body>
   <div id="map"></div>
@@ -1181,34 +1273,44 @@ PLAN_MAP_HTML_TEMPLATE = """
     /* Same satellite/street toggle as the Data map - planning a mission
        over satellite imagery is often easier than over street tiles. */
     var LayerControl = L.Control.extend({
-        options: { position: 'topleft' },
+        options: { position: 'bottomright' },
         onAdd: function () {
+            // 34x34: matched to the Actions/Modes toggle icons on the map
+            // overlay, so every square icon button on screen is the same
+            // size. That means no room for the old SAT/MAP text label -
+            // the icon itself now swaps (a satellite dish going TO
+            // satellite view, a grid going TO street view) and the target
+            // is named in the tooltip instead.
             var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
-            wrap.style.marginTop = '8px';
-            wrap.style.border = '2px solid #D4B02E';
-            wrap.style.borderRadius = '4px';
+            wrap.style.border = '1px solid #D4B02E';
+            wrap.style.borderRadius = '6px';
             wrap.style.overflow = 'hidden';
             var link = L.DomUtil.create('a', '', wrap);
             link.href = '#';
-            link.title = 'Toggle satellite / street view';
-            link.style.width = '46px';
-            link.style.height = '38px';
+            link.style.width = '34px';
+            link.style.height = '34px';
             link.style.display = 'flex';
-            link.style.flexDirection = 'column';
             link.style.alignItems = 'center';
             link.style.justifyContent = 'center';
-            link.style.background = '#1E1B1A';
-            link.style.color = '#D4B02E';
-            link.style.fontWeight = 'bold';
-            link.style.fontSize = '10px';
-            link.style.lineHeight = '12px';
+            link.style.background = 'rgba(30,27,26,0.92)';
             link.style.textDecoration = 'none';
+            var SAT_ICON =
+                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
+                'stroke="#D4B02E" stroke-width="2" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' +
+                '<path d="M12 2 2 7l10 5 10-5-10-5z"/>' +
+                '<path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>';
+            var STREET_ICON =
+                '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
+                'stroke="#D4B02E" stroke-width="2" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' +
+                '<path d="M4 19V9l8-5 8 5v10"/><path d="M4 19h16"/>' +
+                '<path d="M9 19v-6h6v6"/></svg>';
             window.__syncLayerBtn = function () {
-                var goingTo = (activeLayer === 'street') ? 'SAT' : 'MAP';
-                link.innerHTML =
-                    '<span style="font-size:15px;line-height:15px;">'
-                    + (activeLayer === 'street' ? '\\u25A6' : '\\u25A4')
-                    + '</span><span>' + goingTo + '</span>';
+                var goingToSat = (activeLayer === 'street');
+                link.innerHTML = goingToSat ? SAT_ICON : STREET_ICON;
+                link.title = goingToSat ? 'Switch to satellite view'
+                                        : 'Switch to street view';
             };
             window.__syncLayerBtn();
             L.DomEvent.on(link, 'click', function (e) {
@@ -1531,7 +1633,15 @@ class AttitudeIndicator(QWidget):
 
         compass_h = 13
         bottom_h = 12
-        tape_w = 22
+        # 22 -> 36. At 22 px, "AS 25.0" rendered wider than the column and
+        # its leading "A" bled past the widget's own left edge - past x=0 -
+        # where Qt's default paint clip cut it off outright, not just
+        # crowded it. Measured with QFontMetrics against worst-case
+        # strings ("AS 199.9" at 33 px, a 4-digit altitude like "1245.3"
+        # at 34 px) rather than guessed: 36 px clears both with a little
+        # margin instead of clearing only the specific value in the bug
+        # report and clipping again at the next digit.
+        tape_w = 36
         horizon_rect = QRectF(0, compass_h, w, h - compass_h - bottom_h)
         cx = horizon_rect.center().x()
         cy = horizon_rect.center().y()
@@ -1687,15 +1797,16 @@ class AttitudeIndicator(QWidget):
 
         vtol_label = VTOL_STATE_LABELS.get(self.vtol_state, "")
         if vtol_label:
-            if self.vtol_state == 3:
-                vtol_color = QColor(80, 190, 220)     # VTOL/hover - cyan
-            elif self.vtol_state == 4:
-                vtol_color = QColor(90, 200, 110)     # fixed-wing - green
-            else:
-                vtol_color = QColor(230, 160, 40)     # transitioning - amber
-            painter.setPen(QPen(vtol_color))
-            painter.setFont(QFont("Arial", 6, QFont.Weight.Bold))
-            painter.drawText(QRectF(4, 0, w / 2, compass_h),
+            # One colour for all three status labels (this one, GUIDED,
+            # and the RTK/fix readout below) rather than a colour per VTOL
+            # state as before - three different colour codings across one
+            # small instrument was part of why nothing stood out. Gold is
+            # the theme's own "pay attention" colour everywhere else in
+            # the app (tab underline, open-pane icons), so it does that
+            # job here too.
+            painter.setPen(QPen(QColor(HIT_GOLD)))
+            painter.setFont(QFont("Arial", 9, QFont.Weight.Bold))
+            painter.drawText(QRectF(4, 0, w * 0.7, compass_h),
                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, vtol_label)
 
         # --- Wind indicator (top-right of compass strip): speed + direction arrow ---
@@ -1720,12 +1831,16 @@ class AttitudeIndicator(QWidget):
         painter.drawRect(QRectF(0, compass_h, tape_w, horizon_rect.height()))
         painter.setPen(QPen(self.LINE_COLOR))
         painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
-        painter.drawText(QRectF(0, cy - 9, tape_w, 14), Qt.AlignmentFlag.AlignCenter, f"{self.speed:.1f}")
+        # Three rows, each given its own band. They used to be laid out
+        # at cy-9/h14, cy+4/h12 and cy+15/h12 - every box ran a pixel into
+        # the next, so the groundspeed digits, the unit and the airspeed
+        # readout all touched. Bands now abut instead of overlapping.
+        painter.drawText(QRectF(0, cy - 14, tape_w, 14), Qt.AlignmentFlag.AlignCenter, f"{self.speed:.1f}")
         painter.setFont(QFont("Arial", 6))
-        painter.drawText(QRectF(0, cy + 4, tape_w, 12), Qt.AlignmentFlag.AlignCenter, "m/s")
+        painter.drawText(QRectF(0, cy + 1, tape_w, 9), Qt.AlignmentFlag.AlignCenter, "m/s")
         painter.setPen(QPen(self.MARKER_COLOR))
         painter.setFont(QFont("Arial", 6, QFont.Weight.Bold))
-        painter.drawText(QRectF(0, cy + 15, tape_w, 12), Qt.AlignmentFlag.AlignCenter, f"AS {self.airspeed:.1f}")
+        painter.drawText(QRectF(0, cy + 11, tape_w, 11), Qt.AlignmentFlag.AlignCenter, f"AS {self.airspeed:.1f}")
 
         # --- Altitude tape (right): real relative altitude ---
         painter.setPen(Qt.PenStyle.NoPen)
@@ -1769,8 +1884,12 @@ class AttitudeIndicator(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(self.TAPE_BG))
         painter.drawRect(QRectF(0, h - bottom_h, w, bottom_h))
-        painter.setPen(QPen(self.LINE_COLOR))
-        painter.setFont(QFont("Arial", 6))
+        # Flight mode and GPS fix quality are two of the first things an
+        # operator checks before arming, and both were 6 pt in the plain
+        # tape colour - close to unreadable at the size this strip renders
+        # at. Bumped a size, bold, and gold to match the VTOL label above.
+        painter.setPen(QPen(QColor(HIT_GOLD)))
+        painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
         painter.drawText(QRectF(4, h - bottom_h, w / 2, bottom_h),
                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.mode or "--")
         batt_text = f"{self.battery}%" if self.battery is not None else "--"
@@ -1788,9 +1907,18 @@ class AttitudeIndicator(QWidget):
                          else QRectF(0, 0, w - 1, h - 1))
 
         if not self.has_attitude:
-            painter.setPen(QPen(QColor(154, 147, 140)))
+            # Drawn last, but text alone is transparent - the pitch ladder
+            # and the horizon line showed straight through the letters and
+            # made the message unreadable. Lay an opaque plate down first.
             painter.setFont(QFont("Arial", 8))
-            painter.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "No attitude data")
+            msg = "No attitude data"
+            tw = painter.fontMetrics().horizontalAdvance(msg)
+            plate = QRectF((w - tw) / 2 - 10, h / 2 - 11, tw + 20, 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(18, 16, 15, 225)))
+            painter.drawRoundedRect(plate, 4, 4)
+            painter.setPen(QPen(QColor(154, 147, 140)))
+            painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, msg)
 
         painter.end()
 
@@ -2276,6 +2404,135 @@ def _apply_overlay_refit(box):
     replace = getattr(box, "on_resized", None)
     if replace is not None:
         replace()
+
+
+def _vector_icon(kind, color=None, size=18):
+    """Draw the small glyphs used on the map-overlay buttons.
+
+    Painted rather than loaded, because shipping PNGs means an assets
+    folder that can go missing on another machine, and drawn rather than
+    typed as unicode, because glyph coverage for arrows and house shapes
+    varies between the fonts installed on Windows and Linux - a missing
+    glyph renders as a replacement box on the one control that launches
+    or lands the aircraft.
+
+    Every icon is drawn on a baseline where relevant, so takeoff and land
+    read as movement relative to the ground rather than as bare arrows.
+    """
+    color = color or TEXT
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.6)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    s = size
+
+    if kind in ("takeoff", "land"):
+        up = kind == "takeoff"
+        # ground line
+        p.drawLine(int(s * 0.15), int(s * 0.84),
+                   int(s * 0.85), int(s * 0.84))
+        # shaft
+        y0, y1 = (s * 0.70, s * 0.18) if up else (s * 0.18, s * 0.70)
+        p.drawLine(int(s * 0.5), int(y0), int(s * 0.5), int(y1))
+        # head, pointing the way the aircraft is going
+        head = QPolygonF([
+            QPointF(s * 0.5, y1 + (-s * 0.02 if up else s * 0.02)),
+            QPointF(s * 0.5 - s * 0.17, y1 + (s * 0.20 if up else -s * 0.20)),
+            QPointF(s * 0.5 + s * 0.17, y1 + (s * 0.20 if up else -s * 0.20)),
+        ])
+        p.setBrush(QBrush(QColor(color)))
+        p.drawPolygon(head)
+
+    elif kind == "home":
+        # roof + walls: return-to-launch reads as a place, not a heading
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        roof = QPolygonF([
+            QPointF(s * 0.12, s * 0.50), QPointF(s * 0.5, s * 0.16),
+            QPointF(s * 0.88, s * 0.50)])
+        p.drawPolyline(roof)
+        p.drawRect(QRectF(s * 0.26, s * 0.50, s * 0.48, s * 0.34))
+
+    elif kind == "modes":
+        # A labelled plate with a finger tapping it: "pick a mode".
+        # Modelled on the flat-icon convention rather than on sliders,
+        # which read as continuous settings rather than a choice from a
+        # list. The word itself cannot survive at this size, so the plate
+        # carries three short bars standing in for the label - the
+        # silhouette is what has to be recognisable, not the text.
+        pen.setWidthF(max(1.1, s * 0.075))
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # the plate
+        plate = QRectF(s * 0.06, s * 0.03, s * 0.88, s * 0.30)
+        p.drawRoundedRect(plate, s * 0.09, s * 0.09)
+        bar = QPen(QColor(color))
+        bar.setWidthF(max(1.0, s * 0.065))
+        bar.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(bar)
+        by = plate.center().y()
+        for x0, x1 in ((0.20, 0.31), (0.38, 0.55), (0.62, 0.79)):
+            p.drawLine(QPointF(s * x0, by), QPointF(s * x1, by))
+
+        # two contact arcs, as in the reference
+        arc = QPen(QColor(color))
+        arc.setWidthF(max(1.0, s * 0.07))
+        arc.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(arc)
+        for r in (0.24, 0.13):
+            p.drawArc(QRectF(s * (0.5 - r), s * (0.62 - r),
+                             s * r * 2, s * r * 2),
+                      25 * 16, 130 * 16)
+
+        # the tapping finger: a capsule for the digit on a rounded palm
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(color)))
+        p.drawRoundedRect(QRectF(s * 0.43, s * 0.58, s * 0.14, s * 0.24),
+                          s * 0.07, s * 0.07)
+        p.drawRoundedRect(QRectF(s * 0.33, s * 0.74, s * 0.34, s * 0.24),
+                          s * 0.11, s * 0.11)
+
+    elif kind == "actions":
+        # lightning bolt: things that happen NOW, as against the modes
+        # sliders which are states you sit in
+        p.setBrush(QBrush(QColor(color)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([
+            QPointF(s * 0.58, s * 0.10), QPointF(s * 0.26, s * 0.55),
+            QPointF(s * 0.46, s * 0.55), QPointF(s * 0.40, s * 0.90),
+            QPointF(s * 0.74, s * 0.44), QPointF(s * 0.53, s * 0.44)]))
+
+    elif kind == "close":
+        p.drawLine(int(s * 0.26), int(s * 0.26),
+                   int(s * 0.74), int(s * 0.74))
+        p.drawLine(int(s * 0.74), int(s * 0.26),
+                   int(s * 0.26), int(s * 0.74))
+
+    p.end()
+    return QIcon(pm)
+
+
+def _fmt_distance(metres):
+    """Distances for the flight box, switching to km past 1000 m.
+
+    The point is width, not elegance: GridOverlayBox re-lays itself out
+    whenever a value outgrows the cell it was drawn in, so a raw metre
+    count climbing 940 -> 12480 would visibly resize and re-centre the
+    whole strip mid-flight. Three or four characters at every range keeps
+    it still.
+    """
+    if metres is None or not isinstance(metres, (int, float)):
+        return "--"
+    # Compare the ROUNDED value: 999.6 would otherwise print as the
+    # four-digit "1000 m" instead of crossing over to "1.00 km".
+    if round(metres) >= 1000:
+        return f"{metres / 1000:.2f} km"
+    return f"{metres:.0f} m"
 
 
 class GridOverlayBox(QFrame):
@@ -3431,8 +3688,17 @@ class FloatingPanel(QWidget):
         self._press_global = None
         self._start_geo = None
         self._moved = False
-        self.setToolTip("Drag middle to move \u2022 drag any edge or "
-                        "corner to resize \u2022 scroll to scale")
+        # Deliberately NOT a native QToolTip. A tooltip is drawn by the OS,
+        # above every widget including this one's own content, at a
+        # position Qt chooses near the cursor - so it can and did land
+        # directly over the speed readout, with no way for this file to
+        # move it or draw around it. That is a structural problem with
+        # native tooltips over live telemetry, not a one-off placement
+        # bug, so the fix is not showing one here at all. The resize/move/
+        # scale affordance is still discoverable: the cursor already
+        # changes shape per edge (see _CURSORS below), and the corner
+        # itself is marked with the wedge-and-diagonals FloatGlass paints
+        # (see FloatGlass.paintEvent).
 
     # ---- content management (container swaps camera/map in and out) ----
     def set_content(self, widget, reserve_bottom=0):
@@ -3571,7 +3837,8 @@ class MapOverlayContainer(QWidget):
     the camera/map thumbnail (without dragging) swaps the two views.
     The Lat/Lon/Alt/Battery box keeps floating along the bottom edge."""
 
-    def __init__(self, map_view, camera_view, horizon_widget, info_box):
+    def __init__(self, map_view, camera_view, horizon_widget, info_box,
+                 flight_box=None):
         super().__init__()
         self.map_view = map_view
         self.camera_view = camera_view
@@ -3581,6 +3848,12 @@ class MapOverlayContainer(QWidget):
         # re-anchored to the bottom edge, or it grows off-centre and down
         # over the edge of the map.
         self.info_box.on_resized = self._place_overlay_boxes
+        # Flight numbers along the top edge. Optional so the container can
+        # still be built with the position box alone.
+        self.flight_box = flight_box
+        if self.flight_box is not None:
+            self.flight_box.setParent(self)
+            self.flight_box.on_resized = self._place_overlay_boxes
 
         self.camera_is_main = False   # start: map big, camera floating
 
@@ -3597,6 +3870,99 @@ class MapOverlayContainer(QWidget):
                                            min_w=150, min_h=150 + strip_h)
         self.horizon_panel.set_content(horizon_widget, reserve_bottom=strip_h)
         self._panels_placed = False
+        # Set by attach_control_panels(); until then the container works
+        # exactly as before.
+        self.actions_panel = None
+        self.actions_toggle = None
+        self.modes_panel = None
+        self.modes_toggle = None
+
+    def attach_control_panels(self, actions_panel, actions_toggle,
+                              modes_panel, modes_toggle):
+        """Take ownership of the vehicle-command overlays: Arm and the two
+        collapsible panes.
+
+        Actions opens by default and Modes starts collapsed. Takeoff,
+        QLand and QRTL are wanted in a hurry; a mode change is a
+        considered choice, and seven rows is a lot of bottom-left corner
+        to cover permanently when that corner is where terrain on approach
+        appears.
+        """
+        self.actions_panel = actions_panel
+        self.actions_toggle = actions_toggle
+        self.modes_panel = modes_panel
+        self.modes_toggle = modes_toggle
+        for widget in (actions_panel, actions_toggle,
+                       modes_panel, modes_toggle):
+            widget.setParent(self)
+            widget.show()
+        modes_panel.hide()
+        self.place_control_panels()
+
+    def _control_insets(self):
+        """Room the MAIN view needs at the left edge before our overlays
+        may be placed there.
+
+        Both screenshots showed the same failure from two directions. Over
+        the map, Leaflet stacks zoom, SAVE and SAT down the top-left as
+        'topleft' controls, and the Actions icon landed on top of them.
+        Over the camera, the connection status prints at 4,4 and a 30 px
+        control strip runs along the bottom, so the Actions icon covered
+        the status and the Modes icon covered Disconnect Camera and REC.
+
+        The insets therefore depend on WHICH view is currently main, and
+        this is recomputed on every swap because _apply() calls
+        place_control_panels().
+        """
+        if self.camera_is_main:
+            # status text at 4,4 above; control strip below
+            return 34, getattr(self.camera_view, "STRIP_H", 30) + 8
+        # Leaflet's topleft column: zoom + SAVE + SAT, stacked from 10 px
+        return LEAFLET_TOPLEFT_STACK_H, 0
+
+    def place_control_panels(self):
+        """Top-left stack, in order down from the corner: Arm, the actions
+        icon, then the actions pane. Bottom-left: the modes icon with its
+        pane stacked upward from it.
+
+        Both panes are measured with sizeHint() rather than height(): a
+        hidden widget reports a height of zero, which would stack the
+        modes pane off the bottom edge the first time it opens.
+        """
+        if self.actions_panel is None:
+            return
+        m = 10
+        gap = 6
+        top_inset, bottom_inset = self._control_insets()
+
+        # Both icons keep a FIXED position and their panes fly out to the
+        # right of them. Stacking a pane above or below its icon moved the
+        # icon every time it opened, so the button an operator had just
+        # aimed at was somewhere else by the time the pane appeared - and
+        # the seven-row modes pane climbed most of the left edge. Sideways,
+        # the two icons never move and the panes open into empty map.
+        self.actions_toggle.move(m, m + top_inset)
+        self.actions_toggle.raise_()
+
+        self.actions_panel.adjustSize()
+        self.actions_panel.move(m + self.actions_toggle.width() + gap,
+                                self.actions_toggle.y())
+        if self.actions_panel.isVisible():
+            self.actions_panel.raise_()
+
+        btn = self.modes_toggle
+        btn.move(m, self.height() - btn.height() - m - bottom_inset)
+        btn.raise_()
+
+        panel = self.modes_panel
+        panel.adjustSize()
+        # Bottom-aligned with its icon, so a tall pane grows upward into
+        # the map instead of off the bottom edge.
+        ph = panel.sizeHint().height()
+        panel.move(m + btn.width() + gap,
+                   max(m, btn.y() + btn.height() - ph))
+        if panel.isVisible():
+            panel.raise_()
 
     def swap_views(self):
         self.camera_is_main = not self.camera_is_main
@@ -3620,6 +3986,10 @@ class MapOverlayContainer(QWidget):
         self.camera_view.set_fullscreen(self.camera_is_main)
         self.pip_panel.raise_()
         self.horizon_panel.raise_()
+        # Control overlays sit above the draggable panels: they are fixed
+        # furniture, and a camera thumbnail dragged over the landing
+        # button would hide it.
+        self.place_control_panels()
         # telemetry boxes stay on top of everything
         self._place_overlay_boxes()
 
@@ -3635,6 +4005,12 @@ class MapOverlayContainer(QWidget):
                            self.height() - self.info_box.height() - 10)
         self.info_box.raise_()
 
+        if getattr(self, "flight_box", None) is not None:
+            self.flight_box.adjustSize()
+            self.flight_box.move(
+                (self.width() - self.flight_box.width()) // 2, 10)
+            self.flight_box.raise_()
+
     def _clamp_panel(self, panel):
         """Keep a floating panel fully inside after the window resizes,
         honouring that panel's own minimum size."""
@@ -3648,12 +4024,18 @@ class MapOverlayContainer(QWidget):
         if not self._panels_placed and self.width() > 50:
             # first real layout: camera thumbnail top-right,
             # horizon top-left (both movable from here on)
+            # Camera thumbnail top-right, horizon directly below it. The
+            # horizon used to open at 10,10 - the top-left corner the
+            # Actions overlay now occupies - so it would have covered
+            # Takeoff, QLand and QRTL on every startup. Both stay
+            # draggable from here.
             self.pip_panel.setGeometry(self.width() - 240, 10, 230, 140)
-            self.horizon_panel.setGeometry(10, 10, 200,
+            self.horizon_panel.setGeometry(self.width() - 240, 160, 200,
                                            200 + self._horizon_strip_h)
             self._panels_placed = True
         self._clamp_panel(self.pip_panel)
         self._clamp_panel(self.horizon_panel)
+        self.place_control_panels()
         self._apply()
         if event is not None:
             super().resizeEvent(event)
@@ -6113,9 +6495,8 @@ class GroundControlStation(QMainWindow):
         # Edits staged in the table but not yet written to the flight
         # controller, {name: new_value}. Kept on the window rather than the
         # tab so a pending edit survives the Parameter tool window being
-        # closed and reopened, and survives a theme rebuild.
+        # closed and reopened.
         self.pending_params = {}
-        self.current_theme = "night"
 
         here = os.path.dirname(os.path.abspath(__file__))
         tiles_dir = os.path.join(here, "map_tiles")
@@ -6328,8 +6709,9 @@ class GroundControlStation(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        # One chrome row, not two: _build_tab_bar was folded into the
+        # header, which now carries navigation and both actions too.
         root.addWidget(self._build_header())
-        root.addWidget(self._build_tab_bar())
 
         self.main_stack = QStackedWidget()
         self.main_stack.addWidget(self._build_data_tab())
@@ -6359,51 +6741,75 @@ class GroundControlStation(QMainWindow):
 
     # ----- Header ------------------------------------------------------------
     def _build_header(self):
+        """One bar carrying everything: brand, navigation, link setup and
+        the two vehicle actions. The separate tab bar that used to sit
+        under this was folded in, so the chrome costs one row (76 px)
+        instead of two (76 + 52).
+
+        The placement of the two buttons on the right is deliberate.
+        Connect sits WITH the fields it acts on and is styled neutrally,
+        because connecting is benign and reversible. Arm sits alone past a
+        divider in the far corner, and is the only red control in the bar.
+        Previously the two were identical red rectangles side by side,
+        which is how an operator arms a vehicle they meant to connect to.
+        A corner is easy to hit on purpose - you can throw the cursor at
+        the screen edge - and hard to hit by accident, because nothing is
+        placed beside it.
+        """
         header = QWidget()
         header.setFixedHeight(76)
-        header.setStyleSheet(f"background-color: {PANEL};")
+        # The bar takes the window background, not PANEL: chrome should
+        # recede so the brightest thing on screen is telemetry.
+        header.setStyleSheet(f"background-color: {BG};")
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setContentsMargins(14, 6, 14, 6)
+        layout.setSpacing(0)
 
+        # 26 px, not 32: two stacked field rows plus their spacing have to
+        # fit inside the same 76 px the single row had to itself.
+        FIELD_H = 26
+        ACTION_H = 56          # spans both field rows
+
+        # ---- brand ---------------------------------------------------
+        # Small and in the corner. The company name and its rule are gone:
+        # a header is prime horizontal space in an operational tool, and a
+        # static string was spending it.
         logo_label = QLabel()
         pixmap = self._load_logo()
         if pixmap is not None:
-            logo_label.setPixmap(pixmap.scaledToHeight(48, Qt.TransformationMode.SmoothTransformation))
+            logo_label.setPixmap(pixmap.scaledToHeight(
+                32, Qt.TransformationMode.SmoothTransformation))
         layout.addWidget(logo_label)
+        layout.addSpacing(18)
 
-        title = QLabel("HEAVY INDUSTRIES TAXILA")
-        title.setStyleSheet(f"color: {TEXT}; font-size: 17px; font-weight: bold; margin-left: 12px;")
-        # Red rule under the company name: the accent now belongs to the
-        # title lockup instead of running the whole width of the header.
-        title_rule = QFrame()
-        title_rule.setFixedHeight(3)
-        title_rule.setStyleSheet(
-            f"background-color: {HIT_RED}; border: none; margin-left: 12px;")
-        subtitle = QLabel("Ground Control Station")
-        subtitle.setStyleSheet(f"color: {HIT_GOLD}; font-size: 11px; margin-left: 12px;")
-        text_box = QVBoxLayout()
-        text_box.setSpacing(0)
-        text_box.addWidget(title)
-        text_box.addWidget(title_rule)
-        text_box.addSpacing(3)
-        text_box.addWidget(subtitle)
-        layout.addLayout(text_box)
+        # ---- navigation ----------------------------------------------
+        # Data / Plan / Parameter / Log, moved up from the deleted tab bar.
+        self.tab_buttons = []
+        for i, name in enumerate(["Data", "Plan", "Parameter", "Log"]):
+            btn = QPushButton(name)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(64)
+            btn.setStyleSheet(self._tab_button_style(active=(i == 0)))
+            btn.clicked.connect(lambda checked, idx=i: self._switch_tab(idx))
+            layout.addWidget(btn)
+            self.tab_buttons.append(btn)
+
         layout.addStretch()
 
         # ---- connection cluster -------------------------------------
-        # A single row, all controls 32 px tall so they share a baseline.
-        # The middle slot swaps between two field sets via a QStackedWidget:
-        #   Serial -> COM + Baud        (page 0)
-        #   TCP/UDP -> IP + Port        (page 1)
-        # so only the fields that apply to the chosen Type are ever shown.
-        FIELD_H = 32
-        vcenter = Qt.AlignmentFlag.AlignVCenter
+        # Two stacked rows sharing one column:
+        #   row 1: Type
+        #   row 2: COM + Baud (Serial) or IP + Port (TCP/UDP)
+        # The second row is a QStackedWidget, so only the fields that apply
+        # to the chosen Type are ever shown.
+        conn_col = QVBoxLayout()
+        conn_col.setSpacing(4)
+        conn_col.setContentsMargins(0, 0, 0, 0)
 
-        cluster = QHBoxLayout()
-        cluster.setSpacing(6)
-        cluster.setContentsMargins(0, 0, 0, 0)
-
-        cluster.addWidget(self._field_label("Type"))
+        type_row = QHBoxLayout()
+        type_row.setSpacing(6)
+        type_row.setContentsMargins(0, 0, 0, 0)
+        type_row.addWidget(self._field_label("Type"))
         self.conn_type_combo = QComboBox()
         self.conn_type_combo.addItems(
             ["Serial (COM + Baud)", "Network (TCP)", "Network (UDP)"])
@@ -6412,7 +6818,8 @@ class GroundControlStation(QMainWindow):
         self.conn_type_combo.setStyleSheet(self._combo_style())
         self.conn_type_combo.currentIndexChanged.connect(
             self._on_conn_type_changed)
-        cluster.addWidget(self.conn_type_combo)
+        type_row.addWidget(self.conn_type_combo, stretch=1)
+        conn_col.addLayout(type_row)
 
         # --- page 0: Serial (COM + Baud) ---
         serial_page = QWidget()
@@ -6436,6 +6843,9 @@ class GroundControlStation(QMainWindow):
         self.baud_combo.setStyleSheet(self._combo_style())
         serial_row.addWidget(self._field_label("Baud"))
         serial_row.addWidget(self.baud_combo)
+        # Pack left. Without this the row spreads its fields across the
+        # whole column and COM ends up nowhere near Baud.
+        serial_row.addStretch()
 
         # --- page 1: Network (IP + Port) ---
         net_page = QWidget()
@@ -6454,6 +6864,7 @@ class GroundControlStation(QMainWindow):
         self.port_edit.setStyleSheet(self._edit_style())
         net_row.addWidget(self._field_label("Port"))
         net_row.addWidget(self.port_edit)
+        net_row.addStretch()
 
         self.conn_fields_stack = QStackedWidget()
         self.conn_fields_stack.setFixedHeight(FIELD_H)
@@ -6463,26 +6874,109 @@ class GroundControlStation(QMainWindow):
         self.conn_fields_stack.setMinimumWidth(
             max(serial_page.sizeHint().width(),
                 net_page.sizeHint().width()))
-        cluster.addWidget(self.conn_fields_stack)
+        conn_col.addWidget(self.conn_fields_stack)
 
-        # Connect + Arm now live in the tab bar (in front of the Data /
-        # Plan / Parameter buttons) - see _build_tab_bar. The header keeps
-        # only the connection SETUP fields.
+        # The column has to be a WIDGET with a fixed width, not a bare
+        # layout. Added as a layout it soaks up all the free space the
+        # stretch above hands out, and the Type combo grows to about a
+        # third of the window while IP and Port drift apart.
+        conn_widget = QWidget()
+        conn_widget.setLayout(conn_col)
+        conn_widget.setFixedWidth(318)
+        layout.addWidget(conn_widget)
+        layout.addSpacing(10)
 
-        # Street/satellite switching lives ON the map, under the zoom
-        # buttons (see the LayerControl in build_map_html), so there is
-        # only one control and it can never disagree with the map.
-        theme_label = "Day Mode" if self.current_theme == "night" else "Night Mode"
-        self.theme_toggle_btn = QPushButton(theme_label)
-        self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.theme_toggle_btn.clicked.connect(self.toggle_theme)
-        self.theme_toggle_btn.setFixedHeight(FIELD_H)
-        self.theme_toggle_btn.setStyleSheet(self._tab_button_style(active=False))
-        cluster.addWidget(self.theme_toggle_btn)
+        # ---- Connect over Arm ----------------------------------------
+        # Both are setFixedSize, and that is the point rather than a
+        # detail. Their labels change length as they work - "Connect" ->
+        # "Connecting..." -> "Disconnect", "Arm" -> "Disarm" - and with
+        # size-to-content buttons the column re-widths on every state
+        # change, so clicking one visibly shifts the other underneath the
+        # cursor. Fixed width pins both: pressing either can never move
+        # the other.
+        BTN_W = 96
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(4)
+        btn_col.setContentsMargins(0, 0, 0, 0)
 
-        layout.addLayout(cluster)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.connect_btn.clicked.connect(self.toggle_connection)
+        self.connect_btn.setFixedSize(BTN_W, FIELD_H)
+        self.connect_btn.setStyleSheet(self._neutral_button_style())
+        btn_col.addWidget(self.connect_btn)
+
+        # ONE button: arms when disarmed, disarms when armed. Label and
+        # colour always advertise the ACTION a click performs, driven by
+        # the real armed state from HEARTBEAT (_refresh_arm_button).
+        self.arm_btn = QPushButton("Arm")
+        self.arm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.arm_btn.clicked.connect(self.toggle_arm)
+        self.arm_btn.setFixedSize(BTN_W, FIELD_H)
+        btn_col.addWidget(self.arm_btn)
+        self._refresh_arm_button()
+
+        btn_widget = QWidget()
+        btn_widget.setLayout(btn_col)
+        btn_widget.setFixedSize(BTN_W, ACTION_H)
+        layout.addWidget(btn_widget)
+
         self._on_conn_type_changed(self.conn_type_combo.currentIndex())
         return header
+
+    def _refresh_connect_button(self, state):
+        """The one place that styles the Connect button, so its states
+        cannot drift apart the way they would with four call sites each
+        setting the text inline.
+
+        Green marks the STATE (link up), not the action - the label at
+        that point reads "Disconnect". That is the usual convention for a
+        status control, and it matches the Arm button beside it, which is
+        likewise coloured for the state it is in rather than for the click
+        it invites.
+
+        Outlined rather than filled. A solid green block would put a
+        second saturated colour next to Arm, and exactly one control in
+        this header should look like it commands the aircraft.
+
+        "reconnecting" gets gold, not green: the link is DOWN and being
+        re-dialled at that moment, and showing green through a dropout
+        would tell the operator their instruments are live while the
+        numbers behind them are frozen.
+        """
+        if state == "connected":
+            self.connect_btn.setText("Disconnect")
+            self.connect_btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba(63,168,95,40);"
+                f" color: {LINK_GREEN}; border: 1px solid {LINK_GREEN};"
+                f" border-radius: 4px; font-size: 12px;"
+                f" font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: rgba(63,168,95,80); }}")
+        elif state == "reconnecting":
+            self.connect_btn.setText("Disconnect")
+            self.connect_btn.setStyleSheet(
+                f"QPushButton {{ background-color: transparent;"
+                f" color: {HIT_GOLD}; border: 1px solid {HIT_GOLD};"
+                f" border-radius: 4px; font-size: 12px; }}"
+                f"QPushButton:hover {{ background-color: {PANEL}; }}")
+        elif state == "connecting":
+            self.connect_btn.setText("Connecting...")
+            self.connect_btn.setStyleSheet(self._neutral_button_style())
+        else:
+            self.connect_btn.setText("Connect")
+            self.connect_btn.setStyleSheet(self._neutral_button_style())
+
+    def _neutral_button_style(self):
+        """A button that does something reversible and harmless. Outlined,
+        never filled: filled means red now, and red means the aircraft."""
+        return (
+            f"QPushButton {{ background-color: transparent; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" font-size: 12px; }}"
+            f"QPushButton:hover {{ background-color: {PANEL};"
+            f" border: 1px solid {TEXT_MUTED}; }}"
+            f"QPushButton:pressed {{ background-color: #17140F; }}"
+        )
 
     def _field_label(self, text):
         lbl = QLabel(text)
@@ -6692,97 +7186,37 @@ class GroundControlStation(QMainWindow):
         except OSError as e:
             self.log_message(f"Could not save log: {e}", "error")
 
-    def _build_tab_bar(self):
-        """Navigation on the LEFT (Data / Plan / Parameter - these switch
-        tabs), flight ACTIONS on the RIGHT (Connect, Arm - these command
-        the vehicle). Keeping the two groups on opposite sides stops an
-        operator confusing a tab change with an arm command."""
-        bar = QWidget()
-        # Tall enough for a 32 px action button with its state readout on
-        # the line below it; the tab buttons on the left stay centred.
-        bar.setFixedHeight(52)
-        bar.setStyleSheet("background-color: #17140F;")
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(10, 3, 10, 3)
-        layout.setSpacing(6)
-
-        TAB_H = 32
-
-        # ---- LEFT: tab labels ----
-        self.tab_buttons = []
-        for i, name in enumerate(["Data", "Plan", "Parameter", "Log"]):
-            btn = QPushButton(name)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(self._tab_button_style(active=(i == 0)))
-            btn.clicked.connect(lambda checked, idx=i: self._switch_tab(idx))
-            layout.addWidget(btn)
-            self.tab_buttons.append(btn)
-
-        # push the action buttons to the far right
-        layout.addStretch()
-
-        # ---- RIGHT: flight actions ----
-        # Each action is a button with its own state readout directly
-        # underneath: the button says what a CLICK WILL DO ("Connect",
-        # "Disarm"), the line below it says what the vehicle IS right now.
-        # The readout is plain text, never a chip or an outline - anything
-        # button-shaped next to a real button invites a click on the one
-        # control here that must never be hit by accident.
-        def action_column(button, status):
-            button.setFixedSize(96, TAB_H)
-            status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            # fixed width so a longer state ("Reconnecting...") cannot
-            # widen the column and shove the buttons sideways mid-flight
-            status.setFixedWidth(96)
-            col = QWidget()
-            col_lay = QVBoxLayout(col)
-            col_lay.setContentsMargins(0, 0, 0, 0)
-            col_lay.setSpacing(1)
-            col_lay.addWidget(button)
-            col_lay.addWidget(status)
-            return col
-
-        self.connect_btn = self._make_button("Connect", self.toggle_connection)
-        self.connect_status_label = QLabel("")
-        layout.addWidget(action_column(self.connect_btn,
-                                       self.connect_status_label))
-        self._set_link_status("Disconnected")
-
-        # ONE button: arms when disarmed, disarms when armed. Label and
-        # colour always advertise the ACTION a click performs, driven by
-        # the real armed state from HEARTBEAT (_refresh_arm_button).
-        self.arm_btn = self._make_button("Arm", self.toggle_arm)
-        self.arm_status_label = QLabel("")
-        layout.addWidget(action_column(self.arm_btn, self.arm_status_label))
-        # Seed both from the live state: a Day/Night switch rebuilds this
-        # bar mid-flight, and a freshly built button reading "Arm" under a
-        # readout saying ARMED would offer to arm an armed aircraft.
-        self._set_arm_status(self.armed)
-        self._refresh_arm_button()
-
-        return bar
-
     def _tab_button_style(self, active, open_window=False):
+        """Navigation reads as plain text with a rule under the live one,
+        not as filled pills. The pills used to be red, which put the same
+        colour on a tab change and on the control that arms the aircraft;
+        red now appears exactly once in the header, on Arm.
+
+        Every state keeps a 2 px bottom border - transparent when there is
+        nothing to mark - so switching tabs never shifts the row by two
+        pixels.
+        """
         if active:
             return (
-                f"QPushButton {{ background-color: {HIT_RED}; color: white; border: none;"
-                f" padding: 5px 16px; border-radius: 4px; font-size: 12px; font-weight: bold; }}"
+                f"QPushButton {{ background-color: transparent; color: {TEXT};"
+                f" border: none; border-bottom: 2px solid {HIT_RED};"
+                f" padding: 0 14px; font-size: 12px; font-weight: bold; }}"
             )
         if open_window:
-            # This tab's window is open (possibly minimized): outlined, not
-            # filled, so it reads as "already up" without being confused with
-            # the Data view the main area is actually showing. Padding is one
-            # pixel short to absorb the border and keep the row aligned.
+            # This tab's window is open (possibly minimized): gold, so it
+            # reads as "already up" without being confused either with the
+            # Data view the main area is showing or with a vehicle command.
             return (
-                f"QPushButton {{ background-color: transparent; color: {HIT_RED};"
-                f" border: 1px solid {HIT_RED}; padding: 4px 15px; border-radius: 4px;"
-                f" font-size: 12px; font-weight: bold; }}"
-                f"QPushButton:hover {{ background-color: {PANEL}; }}"
+                f"QPushButton {{ background-color: transparent; color: {HIT_GOLD};"
+                f" border: none; border-bottom: 2px solid {HIT_GOLD};"
+                f" padding: 0 14px; font-size: 12px; }}"
+                f"QPushButton:hover {{ color: {TEXT}; }}"
             )
         return (
-            f"QPushButton {{ background-color: transparent; color: {TEXT_MUTED}; border: none;"
-            f" padding: 5px 16px; border-radius: 4px; font-size: 12px; }}"
-            f"QPushButton:hover {{ background-color: {PANEL}; color: {TEXT}; }}"
+            f"QPushButton {{ background-color: transparent; color: {TEXT_MUTED};"
+            f" border: none; border-bottom: 2px solid transparent;"
+            f" padding: 0 14px; font-size: 12px; }}"
+            f"QPushButton:hover {{ color: {TEXT}; }}"
         )
 
     def _switch_tab(self, index):
@@ -6863,8 +7297,8 @@ class GroundControlStation(QMainWindow):
         plain 9 px text on the bar itself, no chip and no border. Anything
         button-shaped beside a real button invites a click, and one of
         these buttons arms the aircraft."""
-        return (f"color: {color}; font-size: 9px; background: transparent;"
-                f" border: none;"
+        return (f"color: {color}; font-size: 11px; background: transparent;"
+                f" border: none; padding: 0 6px;"
                 f"{' font-weight: bold;' if bold else ''}")
 
     def _set_link_status(self, text, active=False):
@@ -6910,14 +7344,14 @@ class GroundControlStation(QMainWindow):
             self.arm_btn.setText("Disarm")
             self.arm_btn.setStyleSheet(
                 f"QPushButton {{ background-color: {HIT_GOLD}; color: #12100F;"
-                f" padding: 8px; border-radius: 6px; font-size: 12px;"
+                f" padding: 0px; border-radius: 4px; font-size: 12px;"
                 f" font-weight: bold; }}"
                 f"QPushButton:hover {{ background-color: #E5C43A; }}")
         else:
             self.arm_btn.setText("Arm")
             self.arm_btn.setStyleSheet(
                 f"QPushButton {{ background-color: {HIT_RED}; color: {TEXT};"
-                f" padding: 8px; border-radius: 6px; font-size: 12px;"
+                f" padding: 0px; border-radius: 4px; font-size: 12px;"
                 f" font-weight: bold; }}"
                 f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}"
                 f"QPushButton:pressed {{ background-color: #8A1414; }}")
@@ -6957,12 +7391,27 @@ class GroundControlStation(QMainWindow):
         self._last_goto_seq = seq
         self._send_goto(data["lat"], data["lon"])
 
+    def _clear_goto_marker(self):
+        """Take the green target back off the map.
+
+        The marker is dropped by the map's own click handler so the
+        operator sees the point acknowledged instantly rather than after
+        the 300 ms poll. That means it is on screen BEFORE this method has
+        decided whether the command can actually be sent - so every path
+        that declines to send has to remove it again, or the map shows a
+        target the aircraft was never told about.
+        """
+        if getattr(self, "map_ready", False):
+            self.map_view.page().runJavaScript("clearGotoMarker();")
+
     def _send_goto(self, lat, lon):
         """Command the vehicle to fly to a clicked position (GUIDED)."""
         if self.mav_thread is None:
+            self._clear_goto_marker()
             self.statusBar().showMessage("Cannot go to position: not connected")
             return
         if not self.armed:
+            self._clear_goto_marker()
             self.statusBar().showMessage("Cannot go to position: vehicle is not armed")
             return
         # goto holds the current altitude (relative). Fall back to 20 m if
@@ -6984,6 +7433,10 @@ class GroundControlStation(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
+            # Operator said no at the confirmation: take the target back
+            # off the map rather than leaving a point the aircraft is not
+            # flying to.
+            self._clear_goto_marker()
             return
         # ensure GUIDED, then send the goto
         if self.current_mode_name != "GUIDED":
@@ -7000,70 +7453,6 @@ class GroundControlStation(QMainWindow):
         self.current_layer = name
         if self.map_ready:
             self.map_view.page().runJavaScript(f"setLayer('{name}');")
-
-    def toggle_theme(self):
-        if self.current_theme == "night":
-            self.current_theme = "day"
-            apply_theme_palette(DAY_THEME)
-        else:
-            self.current_theme = "night"
-            apply_theme_palette(NIGHT_THEME)
-        self._rebuild_ui()
-
-    def _rebuild_ui(self):
-        """Rebuild the whole UI with the current color palette, without
-        losing connection, waypoints, or entered field values. The
-        connection thread (self.mav_thread) is untouched - only the visual
-        widgets are recreated, so a live connection keeps working through
-        a theme switch."""
-        # Snapshot values that live inside widgets we're about to replace
-        conn_type_idx = self.conn_type_combo.currentIndex()
-        com_text = self.com_edit.text()
-        baud_text = self.baud_combo.currentText()
-        ip_text = self.ip_edit.text()
-        port_text = self.port_edit.text()
-        map_layer = self.current_layer
-
-        # Tool windows (Parameter / Log) hold widgets styled with the old
-        # palette; close and drop them so they rebuild fresh on next open.
-        for win in getattr(self, "_tool_windows", {}).values():
-            win._force_close = True
-            win.close()
-            win.deleteLater()
-        self._tool_windows = {}
-        # deleteLater() is DEFERRED - the C++ objects survive until the next
-        # event-loop turn, so these attributes stay set and hasattr() keeps
-        # returning True for them. The next parameter or log line arriving
-        # from the MAVLink thread would then hit a destroyed widget and raise
-        # "wrapped C/C++ object of type QTableWidget has been deleted".
-        # Drop the names now. The DATA behind them (last_known_params,
-        # _log_records) is deliberately kept, so both windows repopulate in
-        # full the next time they are opened.
-        for attr in ("param_table", "param_count_label", "param_filter_edit",
-                     "param_write_btn", "param_revert_btn", "param_progress",
-                     "param_pending_label",
-                     "log_view", "log_filter_combo", "log_autoscroll_chk"):
-            if hasattr(self, attr):
-                delattr(self, attr)
-
-        self._build_central_widget()
-
-        # Restore the snapshotted values into the freshly built widgets
-        self.conn_type_combo.setCurrentIndex(conn_type_idx)
-        self.com_edit.setText(com_text)
-        self.baud_combo.setCurrentText(baud_text)
-        self.ip_edit.setText(ip_text)
-        self.port_edit.setText(port_text)
-        self.current_layer = map_layer
-
-        # Restore connection-related status (thread itself never stopped)
-        if self.mav_thread is not None:
-            self.connect_btn.setText("Disconnect")
-            self._set_link_status("Connected", active=True)
-
-        # The parameter table was just dropped above; _build_parameter_tab
-        # re-seeds itself from last_known_params when the window is reopened.
-        self.param_rows = {}
 
     # ----- Data tab --------------------------------------------------------
     def _build_data_tab(self):
@@ -7083,10 +7472,34 @@ class GroundControlStation(QMainWindow):
             ["HDOP", "Sat"],
             thresholds={"HDOP": (lambda v, lim: v > lim, MAX_HDOP_FOR_ARM),
                         "Sat": (lambda v, lim: v < lim, MIN_SATS_FOR_ARM)})
+        # Link and armed state used to be a line of text under each of the
+        # Connect and Arm buttons. The header is one row now with no space
+        # for a second line, so both readouts moved down here beside GPS
+        # quality - permanently, so a transient showMessage() can never
+        # cover them. Nothing is lost: the buttons themselves still say
+        # what a click will DO ("Disconnect", "Disarm"), and the horizon
+        # carries the loud version of the armed state.
+        self.connect_status_label = QLabel("")
+        self.arm_status_label = QLabel("")
+        self.statusBar().addPermanentWidget(self.arm_status_label)
+        self.statusBar().addPermanentWidget(self.connect_status_label)
         self.statusBar().addPermanentWidget(self.hdop_box)
-        # Lat/Lon/Alt/Battery as a 4-cell grid across the map's bottom
+        self._set_link_status(
+            "Connected" if self.mav_thread is not None else "Disconnected",
+            active=self.mav_thread is not None)
+        self._set_arm_status(self.armed)
+
+        # Position along the map's bottom edge. Battery moved OUT of this
+        # box and up into the flight box; what is left answers "where is
+        # it".
         self.info_box = GridOverlayBox(
-            ["Latitude", "Longitude", "Altitude", "Battery"], columns=4)
+            ["Latitude", "Longitude", "Altitude"], columns=3)
+        # Flight numbers along the map's TOP edge. Same widget class and
+        # the same set_value() API as the box below, so nothing else in
+        # the telemetry path needs to know there are two of them now.
+        self.flight_box = GridOverlayBox(
+            ["GS", "AS", "To WP", "To Home", "Battery", "Volts", "Current"],
+            columns=7)
 
         # Camera lives ON the map area as a floating widget carrying its
         # own controls; click it to make it fullscreen (map becomes the
@@ -7122,17 +7535,24 @@ class GroundControlStation(QMainWindow):
 
         self.map_container = MapOverlayContainer(
             self.map_view, self.camera_view, self.horizon_view,
-            self.info_box)
+            self.info_box, self.flight_box)
         map_container = self.map_container
         map_container.setMinimumHeight(300)
 
+        # Actions and Flight Modes are no longer a fixed left column that
+        # narrows the map by 158 px for the whole session; they float over
+        # it. Built AFTER the container exists so they can be parented to
+        # it directly.
+        self.actions_panel = self._build_actions_panel()
+        self.flight_modes_panel = self._build_flight_modes_panel()
+        self.actions_toggle_btn = self._build_actions_toggle()
+        self.modes_toggle_btn = self._build_modes_toggle()
+        map_container.attach_control_panels(
+            self.actions_panel, self.actions_toggle_btn,
+            self.flight_modes_panel, self.modes_toggle_btn)
+
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
-        left_column = QVBoxLayout()
-        left_column.setSpacing(8)
-        left_column.addWidget(self._build_actions_panel())
-        left_column.addWidget(self._build_flight_modes_panel())
-        top_row.addLayout(left_column)
         # map takes ALL remaining width - no right sidebar
         top_row.addWidget(map_container, stretch=1)
 
@@ -7184,9 +7604,17 @@ class GroundControlStation(QMainWindow):
             self.map_view.page().runJavaScript(
                 f"addMissionWaypoint({idx}, {wp['lat']}, {wp['lon']});")
 
-    def _panel_frame(self, title):
+    def _panel_frame(self, title, floating=False):
+        """floating=True gives the semi-transparent fill the overlay
+        panels use, so the map stays readable underneath them - the same
+        rgba the telemetry boxes use, for one look across every overlay."""
         frame = QFrame()
-        frame.setStyleSheet(f"background-color: {PANEL}; border: 1px solid {PANEL_EDGE}; border-radius: 8px;")
+        if floating:
+            frame.setStyleSheet(
+                f"QFrame {{ background-color: rgba(30,27,26,235);"
+                f" border: 1px solid {PANEL_EDGE}; border-radius: 8px; }}")
+        else:
+            frame.setStyleSheet(f"background-color: {PANEL}; border: 1px solid {PANEL_EDGE}; border-radius: 8px;")
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(10, 6, 10, 6)
         if title:
@@ -7196,12 +7624,16 @@ class GroundControlStation(QMainWindow):
         return frame, layout
 
     def _build_actions_panel(self):
-        frame, layout = self._panel_frame("ACTIONS")
-        frame.setFixedWidth(150)
+        """Floats at the map's top-left. Stays open: these three are the
+        ones wanted in a hurry, and a landing command behind a click to
+        expand a pane is a landing command arriving late."""
+        frame, layout = self._panel_frame("ACTIONS", floating=True)
+        frame.setFixedWidth(146)
 
         takeoff_row = QHBoxLayout()
         takeoff_row.setSpacing(3)
-        takeoff_btn = QPushButton("Takeoff")
+        takeoff_btn = QPushButton("  Takeoff")
+        takeoff_btn.setIcon(_vector_icon("takeoff", color=HIT_GOLD))
         takeoff_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         takeoff_btn.setStyleSheet(self._mode_button_style(active=False))
         takeoff_btn.clicked.connect(self.send_takeoff)
@@ -7213,8 +7645,11 @@ class GroundControlStation(QMainWindow):
         layout.addLayout(takeoff_row)
         layout.addSpacing(4)
 
-        for mode_name in ("QLAND", "QRTL"):
-            btn = QPushButton(MODE_DISPLAY_NAMES.get(mode_name, mode_name))
+        # Icons are keyed to what the aircraft DOES, not to the mode name:
+        # QLand descends to the ground, QRTL returns to a place.
+        for mode_name, icon in (("QLAND", "land"), ("QRTL", "home")):
+            btn = QPushButton("  " + MODE_DISPLAY_NAMES.get(mode_name, mode_name))
+            btn.setIcon(_vector_icon(icon, color=HIT_GOLD))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(self._mode_button_style(active=False))
             btn.clicked.connect(lambda checked, m=mode_name: self.set_flight_mode(m))
@@ -7225,8 +7660,12 @@ class GroundControlStation(QMainWindow):
         return frame
 
     def _build_flight_modes_panel(self):
-        frame, layout = self._panel_frame("FLIGHT MODES")
-        frame.setFixedWidth(150)
+        """Floats at the map's bottom-left, collapsed to an icon until
+        asked for. Seven modes is a tall column to leave permanently over
+        the map, and unlike the actions above, a mode change is a
+        considered choice rather than a reflex."""
+        frame, layout = self._panel_frame("FLIGHT MODES", floating=True)
+        frame.setFixedWidth(146)
         for mode_name in MODE_LIST:
             btn = QPushButton(MODE_DISPLAY_NAMES.get(mode_name, mode_name))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -7236,6 +7675,59 @@ class GroundControlStation(QMainWindow):
             self.mode_buttons.setdefault(mode_name, []).append(btn)
         layout.addStretch()
         return frame
+
+    def _build_actions_toggle(self):
+        btn = QPushButton()
+        btn.setIcon(_vector_icon("actions", color=HIT_GOLD, size=20))
+        btn.setToolTip("Actions")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(34, 34)
+        btn.setStyleSheet(self._overlay_icon_style(open_state=True))
+        btn.clicked.connect(self.toggle_actions_panel)
+        return btn
+
+    def toggle_actions_panel(self):
+        self._toggle_overlay_pane(self.actions_panel,
+                                  self.actions_toggle_btn, "actions")
+
+    def _toggle_overlay_pane(self, panel, btn, icon_name):
+        """Shared by both corner panes so they cannot behave differently.
+        The icon becomes a cross while open, and gold, matching the tab
+        style's "this is currently up" convention."""
+        showing = not panel.isVisible()
+        panel.setVisible(showing)
+        btn.setIcon(_vector_icon("close" if showing else icon_name,
+                                 color=HIT_GOLD if showing else TEXT, size=20))
+        btn.setStyleSheet(self._overlay_icon_style(open_state=showing))
+        if showing:
+            panel.raise_()
+        self.map_container.place_control_panels()
+
+    def _build_modes_toggle(self):
+        """The icon that opens the modes pane. Square, 34 px, sitting in
+        the bottom-left corner where the pane itself will appear."""
+        btn = QPushButton()
+        btn.setIcon(_vector_icon("modes", color=HIT_GOLD, size=24))
+        btn.setToolTip("Flight modes")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(34, 34)
+        btn.setStyleSheet(self._overlay_icon_style(open_state=False))
+        btn.clicked.connect(self.toggle_modes_panel)
+        return btn
+
+    def _overlay_icon_style(self, open_state):
+        """Open state is marked with the gold used elsewhere for "this
+        thing is currently up" (see the tab style), never with red."""
+        edge = HIT_GOLD if open_state else PANEL_EDGE
+        return (
+            f"QPushButton {{ background-color: rgba(30,27,26,235);"
+            f" border: 1px solid {edge}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ border: 1px solid {TEXT_MUTED}; }}"
+        )
+
+    def toggle_modes_panel(self):
+        self._toggle_overlay_pane(self.flight_modes_panel,
+                                  self.modes_toggle_btn, "modes")
 
     def _mode_button_style(self, active):
         if active:
@@ -8434,7 +8926,7 @@ class GroundControlStation(QMainWindow):
             except ValueError as e:
                 self.statusBar().showMessage(str(e))
                 return
-            self.connect_btn.setText("Connecting...")
+            self._refresh_connect_button("connecting")
             self._set_link_status("Connecting...")
             if self.map_ready:
                 self.map_view.page().runJavaScript("clearPath();")
@@ -8470,7 +8962,7 @@ class GroundControlStation(QMainWindow):
             self.statusBar().showMessage("Disconnected")
 
     def _reset_connection_ui(self):
-        self.connect_btn.setText("Connect")
+        self._refresh_connect_button("disconnected")
         self._set_link_status("Disconnected")
         self.armed = None
         self._set_arm_status(None)
@@ -8509,13 +9001,13 @@ class GroundControlStation(QMainWindow):
         # down here would orphan the thread that is busy recovering it.
         retrying = ("reconnect" in low)
         if text in ("Connected", "Reconnected"):
-            self.connect_btn.setText("Disconnect")
+            self._refresh_connect_button("connected")
             self._set_link_status("Connected", active=True)
         elif retrying:
             # Blank the instruments - the numbers on screen are from before
             # the dropout and must not be read as live - but keep the link.
             self._reset_connection_ui()
-            self.connect_btn.setText("Disconnect")
+            self._refresh_connect_button("reconnecting")
             self.connect_status_label.setText("\u25CF Reconnecting...")
             self.connect_status_label.setStyleSheet(
                 self._status_line_style(HIT_RED, bold=True))
@@ -8657,8 +9149,26 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(altitude=data["alt"])
         if "speed" in data:
             self.horizon_widget.update_field(speed=data["speed"])
+            self.flight_box.set_value("GS", f'{data["speed"]} m/s')
+        if "wp_dist" in data:
+            self.flight_box.set_value("To WP", _fmt_distance(data["wp_dist"]))
+        if "dist_home" in data:
+            self.flight_box.set_value("To Home",
+                                      _fmt_distance(data["dist_home"]))
+        if "battery_v" in data:
+            v = data["battery_v"]
+            self.flight_box.set_value(
+                "Volts", "--" if v is None else f"{v:.1f} V")
+        if "battery_a" in data:
+            a = data["battery_a"]
+            # Shown in milliamps as asked. None means the flight controller
+            # has never reported a current reading at all (no sensor
+            # fitted); printing 0 mA there would claim the aircraft draws
+            # nothing while it climbs on all four lift motors.
+            self.flight_box.set_value(
+                "Current", "--" if a is None else f"{a * 1000:.0f} mA")
         if "battery" in data:
-            self.info_box.set_value("Battery", f'{data["battery"]} %')
+            self.flight_box.set_value("Battery", f'{data["battery"]} %')
             self.last_battery = data["battery"] if isinstance(data["battery"], (int, float)) else None
             self.horizon_widget.update_field(battery=data["battery"])
         if "roll" in data and "pitch" in data:
@@ -8670,6 +9180,7 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(vtol_state=data["vtol_state"])
         if "airspeed" in data:
             self.horizon_widget.update_field(airspeed=data["airspeed"])
+            self.flight_box.set_value("AS", f'{data["airspeed"]} m/s')
         if "wind_speed" in data:
             self.horizon_widget.update_field(wind_speed=data["wind_speed"])
         if "wind_dir" in data:
