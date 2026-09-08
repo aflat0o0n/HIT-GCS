@@ -155,10 +155,16 @@ The bench equivalent, needing no SITL at all, is
 ### The whole Plan screen, then a flight
 
 [`tools/plan_screen_acceptance.py`](../../tools/plan_screen_acceptance.py) is the
-end-to-end one: it drives the panel, the floating **+**, a drag reorder (real X11 mouse
-events via `xdotool`), the takeoff command, the Acc rad / Pass by columns, the altitude
-labelling, Write and Read — then arms in AUTO through the app's own controls and checks
-the vehicle flew to every item.
+end-to-end one: it drives the home row and the bottom mission list (collapse and
+drag-to-resize, both with real X11 mouse events via `xdotool`), the floating **+**, a
+drag reorder, the takeoff command, the P1–P4 columns, the altitude labelling, Write and
+Read — then arms in AUTO through the app's own controls and checks the vehicle flew to
+every item.
+
+Everything a widget's own mouse handlers implement is driven with the real pointer, not
+with `QTest` or `QWidget.click()`: `PanelHandle` tells a click from a resize drag inside
+`mousePressEvent`/`mouseReleaseEvent`, which `click()` never runs, and `QDrag.exec()`
+grabs the pointer so synthetic drag events never arrive at all.
 
 ```bash
 sudo apt-get install xdotool

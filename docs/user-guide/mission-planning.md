@@ -6,26 +6,34 @@ The **Plan** tab opens the **Mission Planning window** (`MissionPlannerWindow`),
 dedicated editor for building, editing, and transferring waypoint missions. It has its
 own map, so you can keep the Data tab's live view open behind it.
 
-## The waypoint panel
+## The screen
 
-The waypoint table and the mission controls are docked down the **right** side, floating
-**over** the map rather than taking space from it. The map is the full width of the
-window at all times, so collapsing the panel reveals what was underneath instead of
-resizing and re-centring the view — nothing on screen jumps.
+The window is laid out the way Mission Planner lays it out — the map is the screen, and
+the chrome sits in rows along its edges:
 
-The slim strip beside the panel is both its handle and its edge:
+- **HOME**, across the top in a single row: its latitude, longitude and altitude, with
+  **Pick**, **Drone Pos** and **Set on Vehicle** beside them.
+- **The mission list**, docked across the bottom: one toolbar row — Clear All, Clear on
+  Vehicle, Read, Write, the mission file path, Load and Save — then the waypoint grid,
+  then the status line.
 
-- **Click** it to collapse the panel (`toggle_waypoint_panel`) and to bring it back. It
+Both float **over** the map rather than taking space from it. The map is the full size
+of the window at all times, so collapsing the list or dragging it taller reveals what
+was underneath instead of resizing and re-centring the view — nothing on screen jumps.
+
+The strip between the map and the list is both its handle and its edge:
+
+- **Click** it to collapse the list (`toggle_waypoint_panel`) and to bring it back. It
   only moves when you click it — nothing auto-hides while you are planning.
-- **Drag** it to resize the panel. Left is wider, right is narrower, between 300 px and
-  whatever leaves a strip of map beside it. The width is yours for the session, and
-  collapsing and reopening comes back to it.
+- **Drag** it to resize the list. Up is taller, down is shorter, between the toolbar
+  plus one row and whatever still leaves 160 px of map above it. The height is yours for
+  the session, and collapsing and reopening comes back to it.
 
 A drag is told from a click by distance, so a shaky hand on the collapse button does not
-resize the panel by four pixels.
+resize the list by four pixels.
 
-While the panel is collapsed the strip shows what is behind it, and a gold dot if a
-status message arrived meanwhile (the status line lives inside the panel); the dot
+While the list is collapsed the strip shows what is behind it, and a gold dot if a
+status message arrived meanwhile (the status line lives inside the list); the dot
 clears and the message is on the status line when you open it again.
 
 ---
