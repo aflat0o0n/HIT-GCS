@@ -520,7 +520,7 @@ sets all four geometries, so showing, hiding or resizing a bar never moves the m
 
 | Widget | Where | Holds |
 | --- | --- | --- |
-| `home_bar` (`#homeBar`) | one row across the top, `sizeHint().height()` | HOME + source label, Lat / Lon / **Alt AMSL**, **Pick** · **Drone Pos** · **Set on Vehicle** |
+| `home_bar` (`#homeBar`) | one row across the top, `sizeHint().height()` | HOME + source label, Lat / Lon / **Alt AMSL**, **Pick** · **Drone Pos** · **Set on Vehicle**, then the **Mission x.xx km** total (`mission_len_label`) |
 | `map_view` | the whole window, behind both bars | the Plan map |
 | `panel_handle` (`PanelHandle`) | `PANEL_HANDLE_W = 20` strip above the list | click to collapse, drag to resize, unread dot |
 | `wp_panel` (`#wpPanel`) | across the bottom, `panel_h` tall | one toolbar row, the waypoint grid, the status line |
@@ -538,6 +538,14 @@ command (`PLAN_PARAM_NAMES` / `plan_param_spec`, documented in
 [the user guide](docs/user-guide/mission-planning.md#the-p1p4-columns)). A floating **+**
 sits on the empty row under the last waypoint, in the Command column, and follows the
 grid.
+
+Mission length is module-level and GUI-free: `haversine_m()` → `mission_path_points()`
+→ `mission_length_m(waypoints, home)`, returning `(metres, legs, started_from_home)`.
+Only `waypoint_on_path()` items count, 0/0 is treated as "never placed", home leads the
+list when known, and the return leg is excluded. `_update_mission_length()` renders it;
+it is called from `_refresh_wp_table()` (every rebuild path) plus `show_home()` and
+`_on_wp_command_changed()`, the two paths that deliberately do not rebuild the table.
+Covered by [`tools/mission_length_check.py`](tools/mission_length_check.py).
 
 Waypoint dict shape everywhere: `{"lat", "lon", "alt", "command", "frame", "param1".."param4"}`
 (alt defaults to 20.0 m relative; a click on the map adds `command` = `MAV_CMD_NAV_WAYPOINT`,

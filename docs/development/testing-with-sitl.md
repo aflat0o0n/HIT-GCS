@@ -149,8 +149,11 @@ expansion disabled the aircraft's closest approach to waypoint 1 is ~342 m;
 with the engine as shipped it is ~37 m, which is ArduPlane cutting the corner
 at `WP_RADIUS`. Each run writes a `flight_<mode>.json` with the full track.
 
-The bench equivalent, needing no SITL at all, is
-[`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py).
+The bench equivalents, needing no SITL at all, are
+[`tools/takeoff_leg_check.py`](../../tools/takeoff_leg_check.py) and
+[`tools/mission_length_check.py`](../../tools/mission_length_check.py) — the latter
+checks the Plan screen's distance arithmetic against a second derivation (the spherical
+law of cosines) rather than against numbers the same code produced earlier.
 
 ### The whole Plan screen, then a flight
 

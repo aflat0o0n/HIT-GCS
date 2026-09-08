@@ -12,7 +12,8 @@ The window is laid out the way Mission Planner lays it out — the map is the sc
 the chrome sits in rows along its edges:
 
 - **HOME**, across the top in a single row: its latitude, longitude and altitude, with
-  **Pick**, **Drone Pos** and **Set on Vehicle** beside them.
+  **Pick**, **Drone Pos** and **Set on Vehicle** beside them, and the **total mission
+  length in kilometres** after those.
 - **The mission list**, docked across the bottom: one toolbar row — Clear All, Clear on
   Vehicle, Read, Write, the mission file path, Load and Save — then the waypoint grid,
   then the status line.
@@ -114,6 +115,29 @@ The confirmation dialog counts these added waypoints before you commit, and the 
 line reports them after the upload; **Read** shows them, because they are genuinely on
 the vehicle. Nothing is added to a takeoff that has no position, and a plan that already
 has a waypoint under its takeoff is uploaded unchanged.
+
+---
+
+## Mission length
+
+The **Mission x.xx km** readout on the home row is the total ground distance the
+aircraft flies through the plan. It updates as you build: adding, moving, deleting or
+reordering a waypoint, changing a command, moving home, or loading a mission all move
+the number.
+
+- It is measured **from home** when home is known, because the leg out to waypoint 1 is
+  flown — a mission whose first waypoint is 3 km from the launch point is 3 km longer
+  than the waypoints alone suggest. Until home is known, it starts at waypoint 1 and the
+  tooltip says so.
+- Only items the aircraft flies **to** count. `DO_` and `CONDITION_` commands carry no
+  position and add nothing, and a positioned row you have not placed yet (still 0/0)
+  is skipped rather than routed through.
+- It is **ground distance**, great-circle between consecutive items — the climb over a
+  leg is a rounding error against its length.
+- The **return leg is not included.** What RTL costs depends on where the aircraft ends
+  up, which the plan does not fix.
+
+Hover it for the figure in metres, the number of legs, and what it measured from.
 
 ---
 

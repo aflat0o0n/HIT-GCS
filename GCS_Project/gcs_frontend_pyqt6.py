@@ -522,6 +522,66 @@ def waypoint_on_path(wp):
     return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
 
 
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance between two coordinates, in metres.
+
+    Ground distance, not slant range: the climb over a leg is a rounding
+    error against its length at any range a mission covers, and ground
+    distance is what an operator is checking the number against.
+    """
+    radius = 6371008.8                  # IUGG mean Earth radius
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = p2 - p1
+    dlam = math.radians(lon2 - lon1)
+    a = (math.sin(dphi / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dlam / 2) ** 2)
+    return 2 * radius * math.asin(min(1.0, math.sqrt(a)))
+
+
+def mission_path_points(waypoints, home=None):
+    """The coordinates the aircraft actually flies through, in order.
+
+    Only items it flies TO are counted (`waypoint_on_path`) - a DO_ or
+    CONDITION_ command carries no position and adds no distance. 0/0 is
+    dropped as well: it is the "never placed" value a positioned row holds
+    before anything is put on the map, and treating Null Island as a real
+    waypoint would add several thousand kilometres to the total.
+
+    Home leads the list when it is known, because the leg out to the first
+    waypoint is flown - leaving it out understates a mission that starts
+    some way from the launch point.
+    """
+    points = []
+    for wp in waypoints:
+        if not waypoint_on_path(wp):
+            continue
+        lat, lon = wp.get("lat"), wp.get("lon")
+        if lat is None or lon is None:
+            continue
+        lat, lon = float(lat), float(lon)
+        if lat == 0.0 and lon == 0.0:
+            continue
+        points.append((lat, lon))
+    if home is not None and points:
+        points.insert(0, (float(home["lat"]), float(home["lon"])))
+    return points
+
+
+def mission_length_m(waypoints, home=None):
+    """Total ground distance flown through the plan.
+
+    Returns (metres, legs, started_from_home). The return leg after the last
+    waypoint is NOT included - what RTL costs depends on the mode the
+    aircraft ends in, which the plan does not fix.
+    """
+    points = mission_path_points(waypoints, home)
+    total = sum(haversine_m(points[i][0], points[i][1],
+                            points[i + 1][0], points[i + 1][1])
+                for i in range(len(points) - 1))
+    from_home = home is not None and bool(points)
+    return total, max(0, len(points) - 1), from_home
+
+
 # ---------------------------------------------------------------------------
 # Parameter metadata (the Parameter screen's Options column)
 # ---------------------------------------------------------------------------
@@ -4660,6 +4720,16 @@ class MissionPlannerWindow(QMainWindow):
         home_row.addWidget(_bar_button("Drone Pos", self.home_from_drone))
         home_row.addWidget(_bar_button("Set on Vehicle",
                                        self.send_home_to_vehicle))
+        home_row.addSpacing(14)
+        # How far the plan flies, sitting next to the home it is measured
+        # from - the first leg is home to waypoint 1, so the two numbers
+        # belong on the same row.
+        self.mission_len_label = QLabel()
+        self.mission_len_label.setObjectName("missionLen")
+        self.mission_len_label.setStyleSheet(
+            f"#missionLen {{ color: {HIT_GOLD}; font-size: 11px;"
+            f" font-weight: bold; border: none; }}")
+        home_row.addWidget(self.mission_len_label)
         home_row.addStretch()
 
         # ---- the mission list, across the bottom ------------------------
@@ -4784,6 +4854,8 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 10px; border: none;")
         dock.addWidget(self.status_label)
+
+        self._update_mission_length()
 
         self.panel_handle = PanelHandle(self.central)
         self.panel_handle.toggled.connect(self.toggle_waypoint_panel)
@@ -5044,6 +5116,8 @@ class MissionPlannerWindow(QMainWindow):
             finally:
                 self.wp_table.blockSignals(False)
                 self._table_updating = False
+        # Home is the start of the first leg, so moving it changes the total.
+        self._update_mission_length()
         if self.map_ready:
             self.map_view.page().runJavaScript(
                 f"setHomeMarker({self.home['lat']}, {self.home['lon']});")
@@ -5373,6 +5447,41 @@ class MissionPlannerWindow(QMainWindow):
             self._table_updating = False
         self._update_param_headers()
         self._place_add_button()
+        self._update_mission_length()
+
+    def _update_mission_length(self):
+        """Refresh the total-distance readout on the home row.
+
+        Called from _refresh_wp_table, so every path that rebuilds the plan -
+        a map click, the +, a delete, a drag reorder, Load, Read - updates it
+        without having to remember to. The two paths that do NOT rebuild call
+        it themselves: show_home, because moving home moves the first leg,
+        and _on_wp_command_changed, because a row joining or leaving the
+        flight path adds or removes a leg.
+        """
+        label = getattr(self, "mission_len_label", None)
+        if label is None:
+            return                      # still being built
+        metres, legs, from_home = mission_length_m(self.waypoints, self.home)
+        if not legs:
+            label.setText("Mission  \u2013")
+            label.setToolTip(
+                "Total ground distance of the mission. It appears once the "
+                "plan has two points to measure between - a home and one "
+                "waypoint is enough.")
+            return
+        label.setText("Mission  %.2f km" % (metres / 1000.0))
+        start = ("home" if from_home
+                 else "waypoint 1 (home is not known yet, so the leg out to "
+                      "it is not counted)")
+        label.setToolTip(
+            "%.2f km (%s m) over %d leg%s, measured from %s.\n\n"
+            "Ground distance along the flight path: great-circle between "
+            "consecutive items the aircraft flies to. Items with no position "
+            "of their own - DO_ and CONDITION_ commands - add nothing. The "
+            "return leg after the last waypoint is not included."
+            % (metres / 1000.0, format(int(round(metres)), ","), legs,
+               "" if legs == 1 else "s", start))
 
     def _place_add_button(self):
         """Park the + on the empty row beneath the last waypoint."""
@@ -5615,9 +5724,12 @@ class MissionPlannerWindow(QMainWindow):
         self._update_param_headers(row)
 
         # A command that joined or left the flight path changes what belongs
-        # on the map, so the markers and the path line are rebuilt.
+        # on the map, so the markers and the path line are rebuilt - and the
+        # total distance with them. This handler deliberately does not
+        # rebuild the table, so neither happens on its own here.
         if was_drawn != waypoint_on_path(wp):
             self._redraw_markers()
+            self._update_mission_length()
         # Say what a takeoff will really do here. The aircraft climbs where it
         # stands - Write adds a waypoint at this marker so the position is
         # still flown, instead of being skipped for the next one.
