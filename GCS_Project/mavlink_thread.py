@@ -25,6 +25,7 @@ snapshot() at 10 Hz and emit only the CHANGED fields, mapped to the exact
 dict keys the GUI's update_telemetry() already reads.
 """
 
+import math
 import queue
 import time
 
@@ -50,6 +51,37 @@ _GPS_FIX_TEXT = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix",
 # it as a name, so map back.
 _VTOL_STATE_NUM = {"undefined": 0, "transition_to_fw": 1,
                    "transition_to_mc": 2, "mc": 3, "fw": 4}
+
+# ArduPlane/QuadPlane modes in which the vehicle is navigating TO
+# something, so wp_dist from NAV_CONTROLLER_OUTPUT refers to a real
+# target. Outside these the figure is stale and must not be shown.
+#
+# QHOVER and QSTABILIZE are deliberately absent: they are pilot-flown
+# hover modes with no navigation target at all. QLOITER is absent for the
+# same reason - it holds the CURRENT position rather than flying to a
+# commanded one, so its distance-to-target is always about zero and tells
+# the operator nothing. Fixed-wing LOITER is included because it circles
+# a defined centre point, and the distance to that centre is real.
+_NAV_MODES = frozenset({"AUTO", "GUIDED", "RTL", "QRTL",
+                        "LOITER", "TAKEOFF", "LOITER_TO_QLAND"})
+
+
+def _distance_m(lat, lon, home_lat, home_lon):
+    """Great-circle metres from the vehicle to home, or None if either end
+    is unknown. Haversine rather than flat-earth: the error of the cheap
+    approximation grows with latitude, and this number is the one an
+    operator uses to decide whether there is enough battery to get back."""
+    if None in (lat, lon, home_lat, home_lon):
+        return None
+    if not (lat or lon) or not (home_lat or home_lon):
+        return None
+    r = 6371000.0
+    p1, p2 = math.radians(lat), math.radians(home_lat)
+    dp = math.radians(home_lat - lat)
+    dl = math.radians(home_lon - lon)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return round(2 * r * math.asin(min(1.0, math.sqrt(a))), 0)
 
 
 class MavlinkThread(QThread):
@@ -225,11 +257,42 @@ class MavlinkThread(QThread):
             "home_lon": snap["home_lon"],
             "home_alt": snap["home_alt"],
         }
+        # The Bridge has tracked pack voltage and current draw from
+        # SYS_STATUS all along, but only the remaining PERCENTAGE was ever
+        # forwarded. The flight box across the top of the map wants all
+        # three.
+        volts = snap.get("battery_v")
+        out["battery_v"] = None if not volts else round(volts, 2)
+
+        # ArduPilot reports current as -1 when no current sensor is
+        # fitted, and the Bridge only stores readings >= 0 - so the field
+        # simply stays at its 0.0 seed forever on those airframes.
+        # Emitting that as-is would put a confident "0 mA" on screen
+        # during a full-power VTOL climb, which is worse than an honest
+        # dash. Latch the first real reading and send None until one
+        # arrives.
+        amps = snap.get("battery_a")
+        if amps:
+            self._saw_current = True
+        out["battery_a"] = (round(amps, 3)
+                            if getattr(self, "_saw_current", False) else None)
+
+        # Distance to the active waypoint, only while a leg is actually
+        # being flown (see _NAV_MODES).
+        wp_dist = snap.get("wp_dist")
+        out["wp_dist"] = (round(wp_dist, 0)
+                          if snap["mode"] in _NAV_MODES and wp_dist else None)
+
         lat, lon, alt = snap["lat"], snap["lon"], snap["alt_rel"]
         if lat or lon:
             out["lat"] = round(lat, 6)
             out["lon"] = round(lon, 6)
             out["alt"] = round(alt, 1)
+            # Nothing anywhere computed distance to home; both ends of the
+            # line are already in this snapshot, so do it here rather than
+            # making the GUI hold a home position to subtract from.
+            out["dist_home"] = _distance_m(
+                lat, lon, snap["home_lat"], snap["home_lon"])
             amsl = snap.get("alt_amsl")
             out["alt_amsl"] = None if amsl is None else round(amsl, 1)
 
