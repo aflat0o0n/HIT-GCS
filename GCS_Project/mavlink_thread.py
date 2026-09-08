@@ -30,26 +30,16 @@ import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-import backend_link  # noqa: F401  - puts the GCS backend folder on sys.path
-# expand_takeoff_legs is re-exported for the GUI: the Plan window shows the
-# operator the same item list this thread uploads, and one definition of what
-# a takeoff expands to is the only way those two can agree.
+import backend_link  
+
 from mavlink_bridge import (Bridge, TAKEOFF_CMDS,  # noqa: F401
                             expand_takeoff_legs)
 
 HEARTBEAT_TIMEOUT_SECONDS = 5
-TELEMETRY_POLL_S = 0.1          # 10 Hz
+TELEMETRY_POLL_S = 0.1          
+PARAM_BATCH_SIZE = 50
+PARAM_BATCH_S = 0.2
 
-# A telemetry radio drops packets: a fade behind a hill, a turn that puts the
-# airframe's antenna edge-on, interference on the band. Losing 5 s of
-# heartbeats is an ordinary event at range, and it must not end the session -
-# the aircraft is still flying, and the operator should not have to find the
-# Connect button to get their instruments back. So an established link that
-# goes quiet is re-dialled here until it comes back or the operator stops it.
-#
-# Only re-dials a link that was up. A first connect that fails is still
-# reported and left alone, because that is usually a wrong port or address and
-# retrying it forever would hide the mistake.
 AUTO_RECONNECT = True
 RECONNECT_BACKOFF_S = (1, 2, 5, 10)   # then every 10 s
 
@@ -72,6 +62,7 @@ class MavlinkThread(QThread):
     # shows an empty map while the flight controller still holds a mission.
     mission_cleared = pyqtSignal(bool)
     param_received = pyqtSignal(str, float)
+    param_batch = pyqtSignal(list, int, int)
     home_position = pyqtSignal(float, float, float)
     # Batch parameter write. Each set is verified against the FC's own
     # read-back, so progress reports what the VEHICLE accepted, not what we
@@ -413,16 +404,48 @@ class MavlinkThread(QThread):
             self.mission_cleared.emit(False)
 
     def _do_param_refresh(self):
+        pending = []
+        state = {"n": 0, "last": time.monotonic(), "total": 0}
+
+        def flush(total=None):
+            """One signal per batch. Qt drains the whole posted-event queue in
+            a single pass, so 900 individual signals become 900 table updates
+            with no repaint between them - the window stops answering until
+            the last one lands."""
+            if not pending:
+                return
+            state["total"] = int(total or state["total"] or 0)
+            self.param_batch.emit(pending[:], state["n"], state["total"])
+            pending.clear()
+            state["last"] = time.monotonic()
+
         try:
             self.status.emit("Requesting parameters from vehicle...")
-            r = self.bridge.param_fetch_all(
-                on_param=lambda n, v: self.param_received.emit(n, float(v)))
+
+            def on_param(name, value, received=None, total=None):
+                # received/total default to None so this still works against a
+                # bridge whose param_fetch_all calls on_param(name, value).
+                # The rows load either way; only the progress bar loses its
+                # total and sits in its busy state instead.
+                pending.append((name, float(value)))
+                state["n"] = state["n"] + 1 if received is None else received
+                if total:
+                    state["total"] = int(total)
+                if (len(pending) >= PARAM_BATCH_SIZE
+                        or time.monotonic() - state["last"] >= PARAM_BATCH_S):
+                    flush(total)
+
+            r = self.bridge.param_fetch_all(on_param=on_param)
+            flush(r["count_expected"])
             self.status.emit(
                 f"Parameters loaded: {r['count_received']}/{r['count_expected']}"
                 + ("" if r["complete"] else " (incomplete - retry)"))
         except Exception as e:
+            # Hand over whatever did arrive: a partial table the operator can
+            # see beats an empty one plus an error. Keep the vehicle's real
+            # total, so 300 of 912 does not render as a full bar.
+            flush()
             self.status.emit(f"Failed to read parameters: {e}")
-
     def _do_param_set_many(self, values):
         """Write a batch, one verified set at a time.
 

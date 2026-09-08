@@ -936,7 +936,7 @@ class Bridge:
         if not self.connected:
             raise ConnectionError("Not connected")
         q = self._subscribe("PARAM_VALUE")
-        params, total = {}, None
+        params, total, seen_idx, gap_rounds = {}, None, set(), 0
         try:
             with self._lock:
                 self.master.mav.param_request_list_send(
@@ -944,16 +944,29 @@ class Bridge:
             deadline = time.time() + timeout_s
             while time.time() < deadline:
                 try:
-                    msg = q.get(timeout=3)
+                    msg = q.get(timeout=1)
                 except queue_mod.Empty:
-                    if total and len(params) >= total:
+                    # The FC has gone quiet. Anything still missing was dropped
+                    # on the link, so ask for those indices directly rather than
+                    # sitting out the whole timeout for a handful of packets.
+                    if total is None:
+                        continue
+                    missing = [i for i in range(total) if i not in seen_idx]
+                    if not missing or gap_rounds >= 3:
                         break
+                    gap_rounds += 1
+                    with self._lock:
+                        for i in missing[:250]:
+                            self.master.mav.param_request_read_send(
+                                self.master.target_system,
+                                self.master.target_component, b"", i)
                     continue
-                pid = msg.param_id
-                params[pid] = msg.param_value
+                params[msg.param_id] = msg.param_value
                 total = msg.param_count
+                if msg.param_index != 65535:      # 65535 = set() read-back
+                    seen_idx.add(msg.param_index)
                 if on_param:
-                    on_param(pid, msg.param_value)
+                    on_param(msg.param_id, msg.param_value, len(params), total)
                 if len(params) >= total:
                     break
             return {"count_expected": total, "count_received": len(params),

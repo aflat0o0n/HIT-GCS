@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QStackedWidget, QTableWidget, QTableWidgetItem,
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
-    QAbstractItemView, QSizePolicy,
+    QAbstractItemView, QSizePolicy, QProgressBar, QScrollArea, 
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
                           QPointF, QRect, QRectF)
@@ -554,7 +554,49 @@ def param_option_label(choice, label):
     the aircraft and what every ArduPilot document refers to."""
     return f"{choice}: {label}"
 
+def _option_number(value):
+    """0.0 reads as '0'. The value is what gets written to the aircraft, and
+    ArduPilot's own documents write these as whole numbers."""
+    return int(value) if float(value).is_integer() else value
 
+
+def _option_pairs(spec):
+    """[(value, label)] from either shape param_meta.json has carried: a list
+    of pairs, or an object keyed by value. A malformed entry costs one line in
+    the dialog rather than the whole Parameter screen."""
+    if isinstance(spec, dict):
+        spec = list(spec.items())
+    pairs = []
+    for entry in spec or ():
+        try:
+            value, label = entry
+            pairs.append((float(value), str(label)))
+        except (TypeError, ValueError):
+            continue
+    return pairs
+
+def param_option_list(meta):
+    """Every setting a parameter accepts, or None when it has none named.
+
+    Static: it lists what is on offer and never marks which is in force. The
+    Value column already says that, and a marker here only invited the reading
+    that value 0 means "the option labelled 0 is selected" - true for an enum,
+    false for a bitmask, where 0 means no bits are set at all.
+
+    Both kinds print the number the flight controller actually stores, so
+    anything on this line can be typed straight into the Value cell. For an
+    enum that is the setting's own value; for a bitmask it is the bit's
+    decimal weight, and the parameter's value is the sum of the ones wanted.
+    """
+    choices = _option_pairs(meta.get("v"))
+    if choices:
+        return "   ".join(param_option_label(_option_number(c), l)
+                          for c, l in choices)
+    bits = _option_pairs(meta.get("b"))
+    if bits:
+        return "   ".join(f"{int(bit)} : {label}"
+                          for bit, label in bits)
+    
 GPS_FIX_TYPES = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
 
 
@@ -5863,7 +5905,169 @@ class AreaDownloadDialog(QDialog):
         _label, zmin, zmax = AREA_DOWNLOAD_PRESETS[self.group.checkedId()]
         return zmin, zmax
 
+class ParamOptionDialog(QDialog):
+    """Pick a parameter's value from the settings ArduPilot names for it.
 
+    Two shapes, because the metadata has two. An enumerated parameter ("v")
+    gets radio buttons - exactly one setting is true at a time. A bitmask
+    ("b") gets checkboxes and the value is the sum of the ticked bits; those
+    are the parameters an operator cannot work out in their head, and they
+    are most of the reason this dialog exists.
+
+    It stages, it never writes. OK puts a number into the row's Value cell and
+    the existing edit path takes it from there, so a dialog pick and a typed
+    number reach the aircraft by exactly one route under one set of rules."""
+
+    def __init__(self, name, meta, current, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(name)
+        self.setWindowIcon(app_icon())
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {PANEL}; }}"
+            f"QLabel {{ color: {TEXT}; font-size: 11px; }}"
+            f"QRadioButton, QCheckBox {{ color: {TEXT}; font-size: 12px;"
+            f" padding: 3px 2px; }}"
+            f"QScrollArea {{ border: 1px solid {PANEL_EDGE};"
+            f" border-radius: 4px; background-color: {BG}; }}")
+        self.choices = _option_pairs(meta.get("v"))
+        self.bits = _option_pairs(meta.get("b"))
+        self._current = float(current)
+        self._value = float(current)
+        self._boxes = []
+        self._unknown_bits = 0
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(8)
+
+        head = QLabel(name)
+        head.setStyleSheet(
+            f"color: {HIT_GOLD}; font-size: 14px; font-weight: bold;")
+        outer.addWidget(head)
+
+        units = meta.get("u")
+        now = QLabel("Currently "
+                     + GroundControlStation._fmt_param(current)
+                     + (f" {units}" if units else ""))
+        now.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        outer.addWidget(now)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(8, 6, 8, 6)
+        body_lay.setSpacing(2)
+        if self.choices:
+            self._build_choices(body_lay)
+        else:
+            self._build_bits(body_lay)
+
+        # Some enums run to a hundred entries (SERVOn_FUNCTION), so the list
+        # scrolls rather than growing a dialog taller than the screen.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, stretch=1)
+
+        self.preview = QLabel("")
+        self.preview.setWordWrap(True)
+        self.preview.setStyleSheet(
+            f"color: {TEXT}; font-size: 11px; font-weight: bold;")
+        outer.addWidget(self.preview)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Revert")
+        cancel.clicked.connect(self.reject)
+        stage = QPushButton("OK")
+        stage.setDefault(True)
+        stage.clicked.connect(self.accept)
+        for b in (cancel, stage):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background-color: {HIT_RED}; color: white;"
+                f" border: none; border-radius: 4px; padding: 6px 16px;"
+                f" font-size: 12px; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}")
+            buttons.addWidget(b)
+        outer.addLayout(buttons)
+
+        fit_to_screen(self, 430, 460, ref=parent)
+        self._refresh_preview()
+
+    def _build_choices(self, lay):
+        self.group = QButtonGroup(self)
+        matched = False
+        for i, (choice, label) in enumerate(self.choices):
+            btn = QRadioButton(
+                param_option_label(_option_number(choice), label))
+            if abs(choice - self._current) < 1e-9:
+                btn.setChecked(True)
+                matched = True
+            self.group.addButton(btn, i)
+            lay.addWidget(btn)
+        if not matched:
+            # The aircraft holds something the metadata does not list. Offer to
+            # keep it, rather than forcing the operator to move the vehicle
+            # onto a neighbouring setting they never chose just to close this.
+            keep = QRadioButton(
+                f"{GroundControlStation._fmt_param(self._current)}: keep the "
+                "vehicle's current value (not a listed setting)")
+            keep.setChecked(True)
+            self.group.addButton(keep, -2)
+            lay.insertWidget(0, keep)
+        self.group.idToggled.connect(lambda *_: self._refresh_preview())
+        lay.addStretch(1)
+
+    def _build_bits(self, lay):
+        mask, known = int(self._current), 0
+        for bit, label in self.bits:
+            bit = int(bit)
+            known |= 1 << bit
+            box = QCheckBox(f"{bit}: {label}")
+            box.setChecked(bool(mask & (1 << bit)))
+            box.toggled.connect(lambda *_: self._refresh_preview())
+            self._boxes.append((bit, box))
+            lay.addWidget(box)
+        self._unknown_bits = mask & ~known
+        if self._unknown_bits:
+            # Bits the vehicle has set that this metadata has no name for.
+            # Carried through untouched: clearing a bit nobody asked about
+            # would change how the aircraft behaves with nothing on screen
+            # to say it happened.
+            note = QLabel(f"+{self._unknown_bits} from bits this build has no "
+                          "name for - left exactly as they are")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+            lay.addWidget(note)
+        lay.addStretch(1)
+
+    def _refresh_preview(self):
+        if self.choices:
+            btn = self.group.checkedButton()
+            index = self.group.id(btn) if btn is not None else -1
+            self._value = (self._current if index < 0
+                           else self.choices[index][0])
+        else:
+            mask = self._unknown_bits
+            terms = []
+            for bit, box in self._boxes:
+                if box.isChecked():
+                    mask |= 1 << bit
+                    terms.append(str(1 << bit))
+            self._value = float(mask)
+            shown = GroundControlStation._fmt_param(self._value)
+            was = GroundControlStation._fmt_param(self._current)
+            # Spell the sum out here rather than on every row: this is the one
+            # place a box can be ticked and the total seen changing with it.
+            sum_text = (f"Value: {shown} = {' + '.join(terms)}"
+                        if len(terms) > 1 else f"Value: {shown}")
+            self.preview.setText(
+                sum_text + ("  (unchanged)" if shown == was
+                            else f"   (was {was})"))
+            return
+
+    def value(self):
+        return self._value
 
 class GroundControlStation(QMainWindow):
     # Parameter tab columns. Options is last, and is the only one that can
@@ -5904,9 +6108,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_fix = None      # fix type text, for the pre-arm check
         self.last_ekf_ok = None       # None = not reported yet, not "fine"
         self.last_known_params = {}     # what the VEHICLE last confirmed
-        # Guards the Options dropdowns against the programmatic selection
-        # _sync_options_cell makes when a value arrives from the vehicle.
-        self._param_options_updating = False
+        
+        self._param_settle = None
         # Edits staged in the table but not yet written to the flight
         # controller, {name: new_value}. Kept on the window rather than the
         # tab so a pending edit survives the Parameter tool window being
@@ -6308,6 +6511,13 @@ class GroundControlStation(QMainWindow):
             f"QHeaderView::section {{ background-color: #17140F; color: {HIT_GOLD}; border: none;"
             f" padding: 5px; font-size: 10px; font-weight: bold; }}"
             f"QTableWidget::item:selected {{ background-color: {HIT_RED}; }}"
+            f"QTableWidget QComboBox {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" padding: 2px 4px; font-size: 11px; }}"
+            f"QTableWidget QComboBox QAbstractItemView {{ background-color: {PANEL};"
+            f" color: {TEXT}; selection-background-color: {HIT_RED};"
+            f" selection-color: white; border: 1px solid {PANEL_EDGE};"
+            f" outline: none; }}"
         )
 
     def _on_conn_type_changed(self, index):
@@ -6623,6 +6833,20 @@ class GroundControlStation(QMainWindow):
         # The window may be minimised on the taskbar or buried behind the main
         # window; either way the tab button brings it back.
         present_window(win)
+        if index == 2:
+            self._auto_load_parameters()
+
+    def _auto_load_parameters(self):
+        """Pull the vehicle's parameters the first time the Parameter window is
+        opened on a live link, so the operator does not have to find Refresh to
+        see an empty table's contents. Skipped once anything is cached or
+        staged: reopening the window must never restart a download that has
+        already run, nor discard typed-but-unwritten edits."""
+        if self.mav_thread is None:
+            return
+        if self.last_known_params or self.pending_params:
+            return
+        self.refresh_parameters()
 
     def toggle_arm(self):
         """One button for both actions: what it does depends on the
@@ -6816,7 +7040,7 @@ class GroundControlStation(QMainWindow):
         # _log_records) is deliberately kept, so both windows repopulate in
         # full the next time they are opened.
         for attr in ("param_table", "param_count_label", "param_filter_edit",
-                     "param_write_btn", "param_revert_btn",
+                     "param_write_btn", "param_revert_btn", "param_progress",
                      "param_pending_label",
                      "log_view", "log_filter_combo", "log_autoscroll_chk"):
             if hasattr(self, attr):
@@ -7598,21 +7822,31 @@ class GroundControlStation(QMainWindow):
         # only button here that alters the aircraft, so it does not sit in a
         # row of harmless ones.
         top = QHBoxLayout()
-        top.addWidget(self._make_button("Refresh Parameters", self.refresh_parameters))
+        top.addWidget(self._make_button("Refresh", self.refresh_parameters))
         top.addWidget(self._make_button("Load from File", self.load_parameters_from_file))
         top.addWidget(self._make_button("Save to File", self.save_parameters_to_file))
         self.param_count_label = QLabel("0 parameters loaded")
         self.param_count_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 10px;")
         top.addWidget(self.param_count_label)
+        self.param_progress = QProgressBar()
+        self.param_progress.setFixedWidth(220)
+        self.param_progress.setVisible(False)
+        self.param_progress.setStyleSheet(
+            f"QProgressBar {{ background-color: {PANEL}; color: {TEXT};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+            f" font-size: 10px; text-align: center; }}"
+            f"QProgressBar::chunk {{ background-color: {HIT_GOLD};"
+            f" border-radius: 3px; }}")
+        top.addWidget(self.param_progress)
         top.addStretch()
         layout.addLayout(top)
 
         write_row = QHBoxLayout()
         self.param_write_btn = self._make_button(
-            "Write Changes to Vehicle", self.write_pending_parameters)
+            "Write to Vehicle", self.write_pending_parameters)
         write_row.addWidget(self.param_write_btn)
         self.param_revert_btn = self._make_button(
-            "Revert Changes", self.revert_pending_parameters)
+            "Revert", self.revert_pending_parameters)
         write_row.addWidget(self.param_revert_btn)
         self.param_pending_label = QLabel("")
         self.param_pending_label.setStyleSheet(
@@ -7631,11 +7865,13 @@ class GroundControlStation(QMainWindow):
         layout.addWidget(self.param_filter_edit)
 
         hint = QLabel(
-            "Double-click a value to edit it, or pick from the Options "
-            "dropdown where the parameter has named settings. Edits are "
-            "staged (shown in gold) and only reach the aircraft when you "
-            "press Write Changes to Vehicle. 'On Vehicle' is the value the "
-            "flight controller confirmed it holds.")
+            "Click the gold text in the Options column to choose a setting - "
+            "including ticking individual bits on a bitmask. The marked "
+            "entry is the one in force; hover the cell to read the full list. "
+            "Double-click a value to type it instead. Edits are staged (shown "
+            "in gold) and only reach the aircraft when you press Write "
+            "Changes to Vehicle. 'On Vehicle' is the value the flight "
+            "controller confirmed it holds.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -7649,7 +7885,8 @@ class GroundControlStation(QMainWindow):
             ["Parameter", "Value", "On Vehicle", "Options"])
         head = self.param_table.horizontalHeader()
         head.setSectionResizeMode(self.PCOL_NAME,
-                                  QHeaderView.ResizeMode.ResizeToContents)
+                                  QHeaderView.ResizeMode.Interactive)
+        self.param_table.setColumnWidth(self.PCOL_NAME, 200)
         head.setSectionResizeMode(self.PCOL_VALUE,
                                   QHeaderView.ResizeMode.Fixed)
         self.param_table.setColumnWidth(self.PCOL_VALUE, 90)
@@ -7662,6 +7899,8 @@ class GroundControlStation(QMainWindow):
                                   QHeaderView.ResizeMode.Stretch)
         self.param_table.setStyleSheet(self._table_style())
         self.param_table.itemChanged.connect(self._on_param_table_edited)
+        self.param_table.cellClicked.connect(
+            self._on_param_cell_double_clicked)
         layout.addWidget(self.param_table, stretch=1)
         # show any parameters already received before this window was opened
         self.param_rows = {}
@@ -7697,6 +7936,15 @@ class GroundControlStation(QMainWindow):
         self.param_table.setRowCount(0)
         self.param_table.blockSignals(False)
         self.param_rows = {}
+        self.param_count_label.setText("0 parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            # 0..0 is Qt's busy state: the FC has not told us how many
+            # parameters it holds yet, and inventing a total would be a lie
+            # about how much is left.
+            self.param_progress.setFormat("Requesting...")
+            self.param_progress.setRange(0, 0)
+            self.param_progress.setVisible(True)
         self.mav_thread.queue_param_refresh()
         self.statusBar().showMessage("Requesting parameters from vehicle...")
 
@@ -7709,6 +7957,29 @@ class GroundControlStation(QMainWindow):
         self.pending_params.pop(name, None)
         self._show_param_row(name, value)
 
+    def on_param_batch(self, items, received, total):
+        """A chunk of a full refresh. Each value still goes through
+        on_param_received, so a batched load and a single read-back reach the
+        table by exactly one route - only the progress reporting is different."""
+        for name, value in items:
+            self.on_param_received(name, value)
+        if hasattr(self, "param_table"):
+            # The settle timer only updates the counters. Repaint here so the
+            # rows are on screen even if that timer never runs.
+            self.param_table.viewport().update()
+            self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+
+        if hasattr(self, "param_progress"):
+            if total > 0:
+                self.param_progress.setFormat("%v / %m parameters")
+                self.param_progress.setRange(0, total)
+                self.param_progress.setValue(min(received, total))
+            self.param_progress.setVisible(True)
+        self.statusBar().showMessage(
+            f"Loading parameters: {received}"
+            + (f" of {total}" if total else "") + "...")
+        
     def _show_param_row(self, name, value):
         """Draw one parameter into the table. Split out from
         on_param_received because rebuilding the tab re-draws every cached
@@ -7737,16 +8008,45 @@ class GroundControlStation(QMainWindow):
         self.param_table.blockSignals(False)
         if fresh:
             # Built once, when the row appears. A parameter's options never
-            # change, and rebuilding the dropdown on every value that arrives
-            # would throw away the widget mid-refresh 800 times over.
+            # change, so there is nothing to redo when a new value arrives.
             self._build_options_cell(row, name)
-        self._sync_options_cell(name, value)
         self._paint_param_row(name)
-        self.param_count_label.setText(f"{len(self.param_rows)} parameters loaded")
-        self._update_pending_label()
         # a row arriving while a filter is active must respect that filter
-        self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        if self.param_filter_edit.text().strip():
+            self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        self._defer_param_ui_settle()
+        # a row arriving while a filter is active must respect that filter
+        if self.param_filter_edit.text().strip():
+            self._apply_param_filter(self.param_filter_edit.text(), only_row=row)
+        self._defer_param_ui_settle()
 
+    def _defer_param_ui_settle(self):
+        """Re-count the rows, re-evaluate Write and hide the progress bar once
+        the burst stops, instead of on each of 800+ arrivals - every one of
+        those figures is stale a millisecond later.
+
+        It deliberately does NOT freeze the table. An earlier version wrapped
+        the burst in setUpdatesEnabled(False)/(True), which bought very little
+        on top of the batching in mavlink_thread and made a timer that never
+        fired indistinguishable from a failed load: the rows were all present
+        and invisible. On the screen an operator reads before flight, a table
+        that lies about being empty is worse than one that repaints too often.
+        """
+        if self._param_settle is None:
+            self._param_settle = QTimer(self)
+            self._param_settle.setSingleShot(True)
+            self._param_settle.timeout.connect(self._settle_param_ui)
+        self._param_settle.start(250)
+
+    def _settle_param_ui(self):
+        if not hasattr(self, "param_table"):
+            return          # window was torn down mid-burst (theme rebuild)
+        if hasattr(self, "param_progress"):
+            self.param_progress.setVisible(False)
+        self.param_count_label.setText(
+            f"{len(self.param_rows)} parameters loaded")
+        self._update_pending_label()
+        self._apply_param_filter(self.param_filter_edit.text())
     @staticmethod
     def _fmt_param(value):
         """Trim MAVLink's float noise without hiding real precision: 1.0 reads
@@ -7756,111 +8056,68 @@ class GroundControlStation(QMainWindow):
             return text if text not in ("", "-") else "0"
         except (TypeError, ValueError):
             return str(value)
-
     def _build_options_cell(self, row, name):
-        """Fill one row's Options cell from the parameter metadata.
+        """Fill one row's Options cell.
 
-        Matches what Mission Planner shows: a dropdown where ArduPilot names
-        the settings, the plain numeric range where it only bounds them, the
-        bit labels for a bitmask, and nothing at all for a parameter the table
-        has never heard of. A dropdown offering no choices would be furniture,
-        not a control."""
+        No widget in the cell: a parameter with named settings gets a gold,
+        double-clickable line of text that opens ParamOptionDialog, and
+        everything else gets the plain numeric range or nothing at all. This
+        used to put a QComboBox in every such row - up to 800 live widgets on
+        a copter, each parsing its own stylesheet, and a combo could not
+        express a bitmask in the first place."""
         meta = param_options(name)
-        choices = meta.get("v")
-        if choices:
-            combo = QComboBox()
-            combo.setStyleSheet(self._combo_style())
-            for choice, label in choices:
-                combo.addItem(param_option_label(choice, label), choice)
-            combo.setToolTip(
-                f"{name}: pick a setting to stage it, then Write Changes to "
-                "Vehicle")
-            combo.currentIndexChanged.connect(
-                functools.partial(self._on_param_option_picked, name))
-            self.param_table.setCellWidget(row, self.PCOL_OPTIONS, combo)
-            return
-
-        rng, bits = meta.get("r"), meta.get("b")
-        if rng:
-            text = f"{rng[0]}  {rng[1]}"
-            tip = f"{name} accepts {rng[0]} to {rng[1]}"
-            units = meta.get("u")
-            if units:
-                text += f"  {units}"
-                tip += f" {units}"
-        elif bits:
-            text = "  ".join(param_option_label(b, l) for b, l in bits)
-            tip = f"{name} is a bitmask - add the values of the bits you want"
+        units = meta.get("u")
+        options = param_option_list(meta)
+        if options is not None:
+            text = options
+            tip = f"{options}\n\n{name}: click to choose"
+            colour = QColor(HIT_GOLD)
         else:
-            text, tip = "", ""
+            rng = meta.get("r")
+            colour = QColor(TEXT_MUTED)
+            if rng and len(rng) >= 2:
+                text = f"{rng[0]}  {rng[1]}" + (f"  {units}" if units else "")
+                tip = (f"{name} accepts {rng[0]} to {rng[1]}"
+                       + (f" {units}" if units else ""))
+            else:
+                text, tip = "", ""
         item = QTableWidgetItem(text)
-        item.setFlags(Qt.ItemFlag.ItemIsEnabled)     # informational, not typed
-        item.setForeground(QColor(TEXT_MUTED))
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)    # chosen, never typed into
+        item.setForeground(colour)
         if tip:
             item.setToolTip(tip)
         self.param_table.blockSignals(True)
         self.param_table.setItem(row, self.PCOL_OPTIONS, item)
         self.param_table.blockSignals(False)
 
-    def _sync_options_cell(self, name, value):
-        """Point the dropdown at the value the row is actually showing.
+    def _on_param_cell_double_clicked(self, row, col):
+        """Double-click in the Options column opens the settings dialog.
 
-        A value the metadata does not list gets its own entry rather than
-        snapping the dropdown to a neighbouring setting: showing 'Enabled'
-        for a parameter the aircraft reports as 7 would be a plain lie about
-        the vehicle."""
-        row = self.param_rows.get(name)
-        if row is None:
+        Only the Options column: the Value cell next to it is a normal
+        double-click-to-edit, and an operator who wants to type 7 must still
+        be able to."""
+        if col != self.PCOL_OPTIONS:
             return
-        combo = self.param_table.cellWidget(row, self.PCOL_OPTIONS)
-        if not isinstance(combo, QComboBox):
+        name_item = self.param_table.item(row, self.PCOL_NAME)
+        if name_item is None:
             return
-        try:
-            fvalue = float(value)
-        except (TypeError, ValueError):
-            return
-        index = -1
-        for i in range(combo.count()):
-            try:
-                if abs(float(combo.itemData(i)) - fvalue) < 1e-9:
-                    index = i
-                    break
-            except (TypeError, ValueError):
-                continue
-        self._param_options_updating = True
-        try:
-            if index < 0:
-                shown = self._fmt_param(fvalue)
-                combo.addItem(f"{shown}: not a listed setting", shown)
-                index = combo.count() - 1
-            combo.setCurrentIndex(index)
-        finally:
-            self._param_options_updating = False
-
-    def _on_param_option_picked(self, name, index):
-        """Operator chose a setting. Write it into the Value cell and let the
-        existing edit path stage it - so a dropdown pick and a typed number
-        reach the vehicle by exactly one route, with one set of rules."""
-        if self._param_options_updating:
-            return
-        row = self.param_rows.get(name)
-        if row is None:
-            return
-        combo = self.param_table.cellWidget(row, self.PCOL_OPTIONS)
-        if not isinstance(combo, QComboBox):
-            return
-        choice = combo.itemData(index)
-        if choice is None:
-            return
-        try:
-            value = float(choice)
-        except (TypeError, ValueError):
+        name = name_item.text()
+        meta = param_options(name)
+        if not (_option_pairs(meta.get("v")) or _option_pairs(meta.get("b"))):
+            return          # range-only or unknown: there is nothing to pick
+        # The staged value if one is pending, so reopening the dialog shows
+        # the edit the operator made rather than reverting them to the vehicle.
+        current = self.pending_params.get(
+            name, self.last_known_params.get(name, 0))
+        dialog = ParamOptionDialog(name, meta, float(current), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         # Deliberately NOT inside blockSignals: itemChanged is what stages the
         # edit, paints the row gold and enables Write Changes to Vehicle.
-        self.param_table.setItem(row, self.PCOL_VALUE,
-                                 QTableWidgetItem(self._fmt_param(value)))
-
+        self.param_table.setItem(
+            row, self.PCOL_VALUE,
+            QTableWidgetItem(self._fmt_param(dialog.value())))
+        
     def _paint_param_row(self, name):
         """Gold + bold marks a row whose Value differs from the vehicle's.
         The colour is the only thing separating 'I typed this' from 'the
@@ -8192,14 +8449,13 @@ class GroundControlStation(QMainWindow):
             if hasattr(self.mav_thread, "mission_cleared"):
                 self.mav_thread.mission_cleared.connect(self.on_mission_cleared)
             self.mav_thread.param_received.connect(self.on_param_received)
-            # Optional backend capability, as above: batch parameter write.
+            if hasattr(self.mav_thread, "param_batch"):
+                self.mav_thread.param_batch.connect(self.on_param_batch)
             if hasattr(self.mav_thread, "param_write_progress"):
                 self.mav_thread.param_write_progress.connect(
                     self.on_param_write_progress)
                 self.mav_thread.param_write_done.connect(
                     self.on_param_write_done)
-            # Optional backend capability: connect it only if this build's
-            # mavlink_thread actually emits HOME_POSITION.
             if hasattr(self.mav_thread, "home_position"):
                 self.mav_thread.home_position.connect(self.on_home_position)
             else:
