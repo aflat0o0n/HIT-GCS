@@ -4114,9 +4114,7 @@ class MapOverlayContainer(QWidget):
 
 
 def app_icon():
-    """The HIT logo as a window icon, loaded once. Every top-level window sets
-    it: on Windows each of these windows owns a taskbar button, and a button
-    without an icon is just a blank square in the operator's taskbar."""
+    
     global _APP_ICON
     if _APP_ICON is None:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -6917,7 +6915,7 @@ class GroundControlStation(QMainWindow):
         pixmap = self._load_logo()
         if pixmap is not None:
             logo_label.setPixmap(pixmap.scaledToHeight(
-                32, Qt.TransformationMode.SmoothTransformation))
+                65, Qt.TransformationMode.SmoothTransformation))
         layout.addWidget(logo_label)
         layout.addSpacing(18)
 
