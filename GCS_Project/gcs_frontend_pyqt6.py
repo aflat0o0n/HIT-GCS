@@ -46,9 +46,10 @@ from PyQt6.QtWidgets import (
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
     QAbstractItemView, QSizePolicy, QProgressBar, QScrollArea, 
+    QFormLayout, QGroupBox,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
-                          QPointF, QRect, QRectF)
+                          QPointF, QRect, QRectF, QSize)
 from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from pod_features import MT11Features
@@ -76,6 +77,17 @@ try:
     from pod_calibrate_dialog import PodCalibrationDialog
 except ImportError:
     PodCalibrationDialog = None
+
+# Aerial-survey ground-target geolocation (roll/pitch/yaw of aircraft +
+# gimbal -> lat/lon marker on the map). Lives in its own module so the GCS
+# still opens if aerial_survey.py / aerial_survey_marker.py are missing.
+try:
+    from aerial_survey_marker import AerialSurveyDialog
+    AERIAL_SURVEY_AVAILABLE = True
+except ImportError as _aerial_survey_import_error:
+    AERIAL_SURVEY_AVAILABLE = False
+    _AERIAL_SURVEY_IMPORT_ERROR = str(_aerial_survey_import_error)
+    AerialSurveyDialog = None
 
 
 # Zoom range the map UI allows. There is no pre-downloaded coverage box any
@@ -1240,6 +1252,38 @@ __DRONE_GLYPH_FN__
     }
     function clearGotoMarker() {
         if (gotoMarker) { map.removeLayer(gotoMarker); gotoMarker = null; }
+    }
+
+    // --- Aerial Survey computed ground target ------------------------------
+    var aerialSurveyMarker = null;
+
+    function aerialSurveyIcon() {
+        return L.divIcon({
+            html: '<div style="width:26px;height:26px;position:relative;">' +
+                  '<div style="position:absolute;left:11px;top:0;width:4px;height:26px;' +
+                  'background:#D4B02E;"></div>' +
+                  '<div style="position:absolute;top:11px;left:0;width:26px;height:4px;' +
+                  'background:#D4B02E;"></div>' +
+                  '<div style="position:absolute;left:6px;top:6px;width:14px;height:14px;' +
+                  'border-radius:50%;border:3px solid #A81818;background:rgba(168,24,24,0.35);' +
+                  '"></div></div>',
+            className: '', iconSize: [26, 26], iconAnchor: [13, 13]
+        });
+    }
+
+    function showAerialSurveyMarker(lat, lon, popupHtml) {
+        if (aerialSurveyMarker) {
+            aerialSurveyMarker.setLatLng([lat, lon]);
+            aerialSurveyMarker.setPopupContent(popupHtml);
+        } else {
+            aerialSurveyMarker = L.marker([lat, lon], {icon: aerialSurveyIcon()}).addTo(map);
+            aerialSurveyMarker.bindPopup(popupHtml);
+        }
+        aerialSurveyMarker.openPopup();
+    }
+
+    function clearAerialSurveyMarker() {
+        if (aerialSurveyMarker) { map.removeLayer(aerialSurveyMarker); aerialSurveyMarker = null; }
     }
 
     // --- Right-click context menu: "Go to this position" ---
@@ -4131,6 +4175,32 @@ def app_icon():
 
 _APP_ICON = None
 
+
+def aerial_survey_icon(size=20):
+    """Drawn target/crosshair glyph for the Aerial Survey header button -
+    no image asset needed, matches the gold/red HIT palette."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c = size / 2.0
+    gold_pen = QPen(QColor(HIT_GOLD))
+    gold_pen.setWidthF(size * 0.09)
+    painter.setPen(gold_pen)
+    painter.drawLine(QPointF(c, size * 0.05), QPointF(c, size * 0.95))
+    painter.drawLine(QPointF(size * 0.05, c), QPointF(size * 0.95, c))
+    red_pen = QPen(QColor(HIT_RED))
+    red_pen.setWidthF(size * 0.12)
+    painter.setPen(red_pen)
+    painter.setBrush(QBrush(QColor(HIT_RED)))
+    painter.setOpacity(0.35)
+    painter.drawEllipse(QPointF(c, c), size * 0.24, size * 0.24)
+    painter.setOpacity(1.0)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(QPointF(c, c), size * 0.30, size * 0.30)
+    painter.end()
+    return QIcon(pm)
+
 # Flags shared by every sub-window (Plan / Parameter / Log). Deliberately NOT
 # Qt::Tool and deliberately UNPARENTED at construction: a tool window, or a
 # window owned by the main window, is skipped by the Windows taskbar, so it
@@ -6607,11 +6677,14 @@ class GroundControlStation(QMainWindow):
         self.drone_lat = None
         self.drone_lon = None
         self.drone_heading = None
+        self.drone_roll = None
+        self.drone_pitch = None
         self.drone_alt = None
         self.drone_alt_amsl = None
         self.home_lat = None
         self.home_lon = None
         self.home_alt = None
+        self._aerial_survey_dialog = None
         self._last_heading_sent = None      # last angle pushed into the maps
         self._last_heading_push = 0.0       # monotonic time of that push
         self._area_tile_thread = None
@@ -6649,6 +6722,23 @@ class GroundControlStation(QMainWindow):
 
 
         self._build_central_widget()
+
+    def add_aerial_survey_marker(self, lat, lon, popup_html=""):
+        """Drop/update the computed ground-target marker from the Aerial
+        Survey dialog on the Data map."""
+        if not self.map_ready:
+            return
+        self.map_view.page().runJavaScript(
+            f"showAerialSurveyMarker("
+            f"{float(lat)}, {float(lon)}, "
+            f"{json.dumps(popup_html)}"
+            f");"
+        )
+
+    def clear_aerial_survey_marker(self):
+        if not self.map_ready:
+            return
+        self.map_view.page().runJavaScript("clearAerialSurveyMarker();")
 
     # ----- offline map tiles ------------------------------------------------
     def tile_download_active(self):
@@ -6930,6 +7020,21 @@ class GroundControlStation(QMainWindow):
             btn.clicked.connect(lambda checked, idx=i: self._switch_tab(idx))
             layout.addWidget(btn)
             self.tab_buttons.append(btn)
+
+        # Aerial Survey: icon-only button (no extra tab/screen) that opens
+        # the roll/pitch/yaw -> ground-target dialog and drops a marker.
+        self.aerial_survey_btn = QPushButton()
+        self.aerial_survey_btn.setIcon(aerial_survey_icon())
+        self.aerial_survey_btn.setIconSize(QSize(18, 18))
+        self.aerial_survey_btn.setFixedSize(FIELD_H + 6, FIELD_H + 6)
+        self.aerial_survey_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.aerial_survey_btn.setStyleSheet(self._neutral_button_style())
+        self.aerial_survey_btn.setToolTip(
+            "Aerial Survey - compute a ground target from aircraft/gimbal "
+            "attitude and mark it on the map")
+        self.aerial_survey_btn.clicked.connect(self.open_aerial_survey_dialog)
+        layout.addSpacing(10)
+        layout.addWidget(self.aerial_survey_btn)
 
         layout.addStretch()
 
@@ -8439,6 +8544,24 @@ class GroundControlStation(QMainWindow):
                     self.home_lat, self.home_lon, self.home_alt, source="vehicle")
         present_window(self.mission_planner_window)
 
+    def open_aerial_survey_dialog(self):
+        """Open (or raise) the Aerial Survey dialog: enter/import aircraft
+        and gimbal roll/pitch/yaw, compute the ground target, and drop a
+        marker on the Data map - no separate tab or demo screen."""
+        if not AERIAL_SURVEY_AVAILABLE:
+            QMessageBox.warning(
+                self, "Aerial Survey unavailable",
+                "aerial_survey_marker.py / aerial_survey.py could not be "
+                f"imported:\n{_AERIAL_SURVEY_IMPORT_ERROR}\n\n"
+                "Make sure both files sit next to gcs_frontend_pyqt6.py.")
+            return
+        if self._aerial_survey_dialog is None:
+            self._aerial_survey_dialog = AerialSurveyDialog(self)
+        self._aerial_survey_dialog.refresh_live_defaults()
+        self._aerial_survey_dialog.show()
+        self._aerial_survey_dialog.raise_()
+        self._aerial_survey_dialog.activateWindow()
+
     # ----- Parameter tab: live vehicle parameters ---------------------------
     def _build_parameter_tab(self):
         tab = QWidget()
@@ -9310,6 +9433,10 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(battery=data["battery"])
         if "roll" in data and "pitch" in data:
             self.horizon_widget.update_field(roll=data["roll"], pitch=data["pitch"])
+            if isinstance(data["roll"], (int, float)):
+                self.drone_roll = data["roll"]
+            if isinstance(data["pitch"], (int, float)):
+                self.drone_pitch = data["pitch"]
         if "heading" in data:
             self.horizon_widget.update_field(heading=data["heading"])
             self._push_drone_heading(data["heading"])
