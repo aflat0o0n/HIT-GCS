@@ -228,13 +228,14 @@ A `QThread` that owns a `Bridge`, polls `snapshot()` at **10 Hz**, and emits onl
 | `mission_cleared(bool)` | True **only** when the vehicle acknowledged the erase |
 | `param_received(str, float)` | one parameter, streamed during a refresh |
 | `home_position(float, float, float)` | lat, lon, alt **AMSL** |
+| `param_get_done(list)` | end of `queue_param_get_many`: the names the vehicle did not answer for |
 
 ### Queue API (thread-safe; the GUI calls these from the UI thread)
 
 `queue_arm(bool)` · `queue_set_mode(int)` · `queue_takeoff(float)` ·
 `queue_goto(lat, lon, alt)` · `queue_set_home(lat, lon, alt)` ·
 `queue_mission_upload(list)` · `queue_mission_download()` · `queue_mission_clear()` ·
-`queue_param_refresh()` · `queue_param_set(name, value)` · `stop()`
+`queue_param_refresh()` · `queue_param_get_many(names)` · `queue_param_set(name, value)` · `stop()`
 
 Commands go into a `queue.Queue` and are executed by `_process_command_queue()` at the
 top of each 10 Hz tick, dispatched to `_do_*` handlers.
@@ -465,7 +466,7 @@ Title `HIT - Ground Control Station`, 1300×820. Structure:
 │ logo | HEAVY INDUSTRIES TAXILA / red rule / "Ground Control Station"     │
 │                          Type ▾ | [COM+Baud | IP+Port] | Day/Night       │
 ├ tab bar (44 px) ────────────────────────────────────────────────────────┤
-│ Data  Plan  Parameter  Log            ● status | Connect | Arm | ● armed │
+│ Data  Plan  Parameter  Log            ● status | Connect | Arm | Settings │
 ├ main stack ─────────────────────────────────────────────────────────────┤
 │ ┌ Actions (150) ┐  ┌ MapOverlayContainer ────────────────────────────┐   │
 │ │ Takeoff [alt] │  │  map (full width)                               │   │
@@ -489,6 +490,26 @@ COM+Baud (page 0) for IP+Port (page 1), so only relevant fields are ever visible
 Defaults: TCP `127.0.0.1:5762` (Mission Planner SITL), serial `COM3` @ 57600.
 `_build_connection_string()` returns `(port, baud)` for serial or `("tcp:ip:port", None)`
 for network.
+
+**Settings** (`settings_btn`) is the last widget in the header, past Arm, in the far
+right corner. `open_settings()` builds a fresh `SettingsOverlay` each time: a child
+widget covering the whole main window (dimmed backdrop, painted in `paintEvent`) with a
+centred panel at `FRACTION = 0.70` of the window, minimum `MIN_W x MIN_H` (620 x 480),
+clamped to the window less a `GUTTER`. An event filter on the main window refits it on
+every resize and maximize. It closes on the ✕ button, Esc (a `QShortcut` with
+`WidgetWithChildrenShortcut` context) or a press on the backdrop. The overlay does not
+set `WA_StyledBackground`, because the main window's bare `background-color` rule would
+then paint it opaque. `add_page(name, widget)` adds a side-panel tab.
+
+`FailSafePage` is the only page: Mission Planner's Plane fail-safe controls bound to
+`BATT_LOW_VOLT`, `BATT_LOW_MAH`, `BATT_LOW_TIMER`, `BATT_FS_LOW_ACT`, `THR_FS_VALUE`,
+`THR_FAILSAFE`, `FS_GCS_ENABL`, `FS_SHORT_ACTN` and `FS_LONG_ACTN`. On open it
+shows `last_known_params` and then calls `MavlinkThread.queue_param_get_many()`. That
+reads just these names and emits `param_received` per value and `param_get_done(missing)`
+at the end. Edits are staged and written with `queue_param_set_many` after a confirm. The
+page hears results through the main window's `on_param_received`, `on_param_get_done`
+and `on_param_write_done`. `BATT_FS_LOW_ACT`'s choices are hard-coded, because
+`param_meta.json` carries the Sub list for that name.
 
 Street/satellite switching lives **on the map** (a Leaflet control), not in the header,
 so there is one control that can never disagree with the map.

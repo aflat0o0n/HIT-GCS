@@ -33,6 +33,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
   and mission files.
 - [Parameters](user-guide/parameters.md) — read, filter, edit, and write vehicle
   parameters.
+- [Settings & Fail Safe](user-guide/settings-failsafe.md) — the Settings popup and
+  the battery / radio / GCS fail-safe page.
 - [Maps & offline tiles](user-guide/maps-and-offline-tiles.md) — online / offline
   maps, the tile server, and the tile downloader.
 - [Camera & video](user-guide/camera-and-video.md) — USB, RTSP/HTTP, GStreamer,

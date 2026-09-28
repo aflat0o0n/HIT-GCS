@@ -46,11 +46,11 @@ from PyQt6.QtWidgets import (
     QMessageBox, QHeaderView, QFileDialog, QDialog,
     QCheckBox, QPlainTextEdit, QRadioButton, QButtonGroup, QProgressDialog,
     QAbstractItemView, QSizePolicy, QProgressBar, QScrollArea, 
-    QFormLayout, QGroupBox,
+    QFormLayout, QGroupBox, QDoubleSpinBox,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
-                          QPointF, QRect, QRectF, QSize)
-from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon
+                          QPointF, QRect, QRectF, QSize, QEvent)
+from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon, QShortcut, QKeySequence
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from pod_features import MT11Features
 from pod_panel import PodSideDock
@@ -6658,6 +6658,562 @@ class ParamOptionDialog(QDialog):
     def value(self):
         return self._value
 
+# ----- Settings popup -------------------------------------------------------
+class _ParamSpin(QDoubleSpinBox):
+    """A spin box that can say it does not know.
+
+    Until the vehicle has reported the parameter the box reads "--" rather
+    than its minimum: a 0.0 in a battery field looks exactly like a real
+    setting, and an operator would read it as one."""
+
+    def __init__(self, lo, hi, decimals=0, step=1.0):
+        super().__init__()
+        self._lo, self._hi = lo, hi
+        self._known = False
+        self.setDecimals(decimals)
+        self.setSingleStep(step)
+        self.setRange(lo, hi)
+        self.setKeyboardTracking(False)
+
+    def textFromValue(self, value):
+        if not self._known:
+            return "--"
+        return super().textFromValue(value)
+
+    def show_value(self, value):
+        """None = unknown. A value outside the usual range widens the range
+        rather than being clamped, so the box never shows a number the
+        aircraft does not hold."""
+        self.blockSignals(True)
+        self._known = value is not None
+        if value is not None:
+            self.setRange(min(self._lo, value), max(self._hi, value))
+            self.setValue(value)
+        self.lineEdit().setText(self.textFromValue(self.value()))
+        self.blockSignals(False)
+
+
+class FailSafePage(QWidget):
+    """Mission Planner's Plane fail-safe page, bound to the autopilot's
+    parameters.
+
+    Nothing is written as it is edited. Changes are staged (painted gold)
+    and go to the vehicle together on Write, after a confirm, through the
+    same verified batch write the Parameter window uses - so every value
+    this page reports as saved is one the flight controller read back."""
+
+    # Plane's BATT_FS_LOW_ACT. param_meta.json merges every vehicle and the
+    # Sub list wins there ("Disarm", "Enter surface mode"), which is not what
+    # this parameter means on a QuadPlane. 0 does nothing but warn, hence
+    # Mission Planner's "Warn only".
+    BATT_ACTIONS = [(0, "Warn only"), (1, "RTL"), (2, "Land"),
+                    (3, "Terminate"), (4, "QLand"), (5, "Parachute"),
+                    (6, "Loiter to QLand")]
+
+    # Checkboxes use Mission Planner's own on/off values for each parameter.
+    CHECKS = {
+        "THR_FAILSAFE": "Throttle FailSafe",
+        "FS_GCS_ENABL": "GCS FailSafe",
+        "FS_SHORT_ACTN": "FailSafe Short (1 sec)",
+        "FS_LONG_ACTN": "FailSafe Long (20 sec)",
+    }
+
+    PARAMS = ["BATT_LOW_VOLT", "BATT_LOW_MAH", "BATT_LOW_TIMER",
+              "BATT_FS_LOW_ACT", "THR_FS_VALUE", "THR_FAILSAFE",
+              "FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"]
+
+    def __init__(self, gcs):
+        super().__init__()
+        self.gcs = gcs
+        self.vehicle = {}        # name -> value the vehicle last confirmed
+        self.staged = {}         # name -> value edited here, not yet written
+        self.missing = set()     # names this firmware does not have
+        self._labels = {}
+        self._build()
+
+    # --- layout -------------------------------------------------------------
+    def _group(self, title):
+        box = QGroupBox(title)
+        box.setStyleSheet(
+            f"QGroupBox {{ color: {TEXT}; border: 1px solid {PANEL_EDGE};"
+            f" border-radius: 4px; margin-top: 10px; padding: 12px 8px 8px 8px;"
+            f" font-size: 12px; }}"
+            f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px;"
+            f" padding: 0 3px; }}")
+        return box
+
+    def _spin(self, name, lo, hi, decimals=0, step=1.0):
+        box = _ParamSpin(lo, hi, decimals, step)
+        box.setFixedHeight(26)
+        box.setMinimumWidth(110)
+        box.setStyleSheet(self._spin_css())
+        box.valueChanged.connect(lambda v, n=name: self._stage(n, v))
+        return box
+
+    # The main window's bare "background-color" rule reaches every widget
+    # and flattens the native check box and spin arrows to nothing, so those
+    # parts are drawn here explicitly.
+    @staticmethod
+    def _asset(name):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "assets", name).replace("\\", "/")
+
+    def _spin_css(self):
+        return (f"QDoubleSpinBox {{ background-color: {PANEL}; color: {TEXT};"
+                f" border: 1px solid {PANEL_EDGE}; border-radius: 3px;"
+                f" padding: 0 4px; font-size: 12px; }}"
+                f"QDoubleSpinBox:disabled {{ color: {TEXT_MUTED}; }}"
+                f"QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{"
+                f" width: 16px; border-left: 1px solid {PANEL_EDGE};"
+                f" background-color: {BG}; }}"
+                f"QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover"
+                f" {{ background-color: {PANEL_EDGE}; }}"
+                f"QDoubleSpinBox::up-arrow {{ image: url({self._asset('arrow_up.svg')});"
+                f" width: 8px; height: 5px; }}"
+                f"QDoubleSpinBox::down-arrow {{ image: url({self._asset('arrow_down.svg')});"
+                f" width: 8px; height: 5px; }}")
+
+    def _combo_css(self, colour):
+        # The combo has no label of its own, so a staged pick is marked on
+        # the box itself.
+        return (self.gcs._combo_style().replace("padding: 4px 6px", "padding: 0 6px")
+                .replace(f"color: {TEXT}; border: 1px solid {PANEL_EDGE}",
+                         f"color: {colour}; border: 1px solid "
+                         f"{colour if colour != TEXT else PANEL_EDGE}", 1)
+                + f"QComboBox:disabled {{ color: {TEXT_MUTED}; }}")
+
+    def _check_css(self, colour):
+        return (f"QCheckBox {{ color: {colour}; font-size: 12px; spacing: 6px;"
+                f" background: transparent; }}"
+                f"QCheckBox:disabled {{ color: {TEXT_MUTED}; }}"
+                f"QCheckBox::indicator {{ width: 13px; height: 13px;"
+                f" border: 1px solid {TEXT_MUTED}; border-radius: 3px;"
+                f" background-color: {PANEL}; }}"
+                f"QCheckBox::indicator:checked {{ background-color: {HIT_RED};"
+                f" border: 1px solid {HIT_RED};"
+                f" image: url({self._asset('check.svg')}); }}"
+                f"QCheckBox::indicator:indeterminate {{ background-color: {PANEL_EDGE}; }}"
+                f"QCheckBox::indicator:disabled {{ border: 1px solid {PANEL_EDGE}; }}")
+
+    def _label(self, name, text):
+        lbl = QLabel(text)
+        lbl.setStyleSheet(f"color: {TEXT}; font-size: 12px;")
+        self._labels[name] = lbl
+        return lbl
+
+    def _build(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 12, 16, 12)
+        outer.setSpacing(10)
+
+        heading = QLabel("FAIL SAFE")
+        heading.setStyleSheet(
+            f"color: {HIT_RED}; font-size: 11px; font-weight: bold;"
+            f" letter-spacing: 1px;")
+        outer.addWidget(heading)
+
+        # The three groups stack in one narrow column, as in Mission Planner.
+        column = QVBoxLayout()
+        column.setSpacing(8)
+
+        batt = self._group("Battery")
+        grid = QGridLayout(batt)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        self.low_volt = self._spin("BATT_LOW_VOLT", 0, 100, 2, 0.1)
+        self.low_mah = self._spin("BATT_LOW_MAH", 0, 100000, 0, 50)
+        self.low_timer = self._spin("BATT_LOW_TIMER", 0, 120, 0, 1)
+        for r, (name, text, box) in enumerate([
+                ("BATT_LOW_VOLT", "Low Battery", self.low_volt),
+                ("BATT_LOW_MAH", "Reserved MAH", self.low_mah),
+                ("BATT_LOW_TIMER", "Low Timer", self.low_timer)]):
+            grid.addWidget(self._label(name, text), r, 0)
+            grid.addWidget(box, r, 1)
+        self.batt_action = QComboBox()
+        self.batt_action.setFixedHeight(26)
+        self.batt_action.setStyleSheet(self._combo_css(TEXT))
+        for value, text in self.BATT_ACTIONS:
+            self.batt_action.addItem(text, value)
+        self.batt_action.currentIndexChanged.connect(self._on_action_picked)
+        grid.addWidget(self.batt_action, 3, 0, 1, 2)
+        column.addWidget(batt)
+
+        radio = self._group("Radio")
+        grid = QGridLayout(radio)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        self.fs_pwm = self._spin("THR_FS_VALUE", 800, 2200, 0, 1)
+        grid.addWidget(self._label("THR_FS_VALUE", "FS Pwm"), 0, 0)
+        grid.addWidget(self.fs_pwm, 0, 1)
+        self.checks = {}
+        self.checks["THR_FAILSAFE"] = self._check("THR_FAILSAFE")
+        grid.addWidget(self.checks["THR_FAILSAFE"], 1, 0, 1, 2)
+        column.addWidget(radio)
+
+        gcs_box = self._group("GCS")
+        lay = QVBoxLayout(gcs_box)
+        lay.setSpacing(4)
+        for name in ("FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"):
+            self.checks[name] = self._check(name)
+            lay.addWidget(self.checks[name])
+        column.addWidget(gcs_box)
+
+        holder = QWidget()
+        holder.setLayout(column)
+        holder.setFixedWidth(280)
+        row = QHBoxLayout()
+        row.addWidget(holder)
+        row.addStretch()
+        outer.addLayout(row)
+        outer.addStretch()
+
+        # ---- actions ------------------------------------------------------
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        bar.addWidget(self.status_label, stretch=1)
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.write_btn = QPushButton("Write to Vehicle")
+        self.write_btn.clicked.connect(self.write)
+        for btn in (self.refresh_btn, self.write_btn):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(28)
+            btn.setStyleSheet(self.gcs._neutral_button_style()
+                              + " QPushButton { padding: 0 14px; }")
+            bar.addWidget(btn)
+        outer.addLayout(bar)
+
+        for name in self.PARAMS:
+            self._show(name)
+        self._update_buttons()
+
+    def _check(self, name):
+        box = QCheckBox(self.CHECKS[name])
+        box.setStyleSheet(self._check_css(TEXT))
+        box.clicked.connect(lambda on, n=name: self._stage(n, 1.0 if on else 0.0))
+        return box
+
+    # --- values -------------------------------------------------------------
+    def _show(self, name):
+        """Draw one parameter: the staged value if there is one, else the
+        vehicle's, else "unknown"."""
+        value = self.staged.get(name, self.vehicle.get(name))
+        known = name in self.vehicle
+        widget = self._widget(name)
+        widget.setEnabled(known)
+        if name in self.missing:
+            widget.setToolTip(f"{name} - not present on this vehicle's firmware")
+        elif not known:
+            widget.setToolTip(f"{name} - not read from the vehicle yet")
+        else:
+            widget.setToolTip(f"{name} = {self.gcs._fmt_param(self.vehicle[name])}"
+                              " on the vehicle")
+        if isinstance(widget, _ParamSpin):
+            widget.show_value(value if known else None)
+        elif isinstance(widget, QComboBox):
+            widget.blockSignals(True)
+            idx = widget.findData(int(value)) if known else -1
+            if known and idx < 0:
+                # A value this list does not name gets its own entry rather
+                # than snapping to a neighbour.
+                widget.addItem(f"Value {int(value)}", int(value))
+                idx = widget.count() - 1
+            widget.setCurrentIndex(idx)
+            widget.blockSignals(False)
+        else:
+            widget.blockSignals(True)
+            if known:
+                widget.setTristate(False)
+                widget.setCheckState(Qt.CheckState.Checked if value
+                                     else Qt.CheckState.Unchecked)
+            else:
+                widget.setTristate(True)
+                widget.setCheckState(Qt.CheckState.PartiallyChecked)
+            widget.blockSignals(False)
+        # Staged edits are gold until the vehicle confirms them, the same
+        # mark the Parameter window uses.
+        colour = HIT_GOLD if name in self.staged else TEXT
+        if name in self._labels:
+            self._labels[name].setStyleSheet(f"color: {colour}; font-size: 12px;")
+        elif isinstance(widget, QComboBox):
+            widget.setStyleSheet(self._combo_css(colour))
+        else:
+            widget.setStyleSheet(self._check_css(colour))
+
+    def _widget(self, name):
+        return {"BATT_LOW_VOLT": self.low_volt, "BATT_LOW_MAH": self.low_mah,
+                "BATT_LOW_TIMER": self.low_timer,
+                "BATT_FS_LOW_ACT": self.batt_action,
+                "THR_FS_VALUE": self.fs_pwm}.get(name) or self.checks[name]
+
+    def _on_action_picked(self, idx):
+        if idx >= 0:
+            self._stage("BATT_FS_LOW_ACT", float(self.batt_action.itemData(idx)))
+
+    def _stage(self, name, value):
+        if name not in self.vehicle:
+            return
+        if name in self.CHECKS and bool(value) == bool(self.vehicle[name]):
+            # The box shows "on" for any non-zero value. Unticking and
+            # re-ticking must not rewrite FS_LONG_ACTN=2 (Glide) as 1.
+            self.staged.pop(name, None)
+        elif abs(float(value) - float(self.vehicle[name])) < 1e-6:
+            self.staged.pop(name, None)
+        else:
+            self.staged[name] = float(value)
+        self._show(name)
+        self._update_buttons()
+
+    def on_param(self, name, value):
+        """A value from the vehicle (refresh or write read-back)."""
+        if name not in self.PARAMS:
+            return
+        self.vehicle[name] = float(value)
+        self.missing.discard(name)
+        staged = self.staged.get(name)
+        if staged is not None and abs(staged - float(value)) < 1e-6:
+            self.staged.pop(name)       # the write landed
+        self._show(name)
+        self._update_buttons()
+
+    def on_read_done(self, missing):
+        missing = [n for n in missing if n in self.PARAMS]
+        self.missing.update(missing)
+        for name in missing:
+            self._show(name)
+        got = len([n for n in self.PARAMS if n in self.vehicle])
+        if missing:
+            self._set_status(f"Read {got} of {len(self.PARAMS)} values. "
+                             f"Not on this vehicle: {', '.join(missing)}",
+                             "#F5A623")
+        else:
+            self._set_status("Values read from the vehicle", TEXT_MUTED)
+
+    def _set_status(self, text, colour=None):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(
+            f"color: {colour or TEXT_MUTED}; font-size: 11px;")
+
+    def _update_buttons(self):
+        n = len(self.staged)
+        self.write_btn.setText(f"Write to Vehicle ({n})" if n else "Write to Vehicle")
+        self.write_btn.setEnabled(bool(n))
+
+    # --- vehicle I/O --------------------------------------------------------
+    def load(self):
+        """Show what is already known, then ask the vehicle for the rest."""
+        for name in self.PARAMS:
+            if name in self.gcs.last_known_params:
+                self.vehicle[name] = float(self.gcs.last_known_params[name])
+            self._show(name)
+        self.refresh()
+
+    def refresh(self):
+        thread = self.gcs.mav_thread
+        if thread is None:
+            self._set_status("Not connected - connect to read the fail-safe "
+                             "settings from the vehicle", "#F5A623")
+            return
+        if not hasattr(thread, "queue_param_get_many"):
+            thread.queue_param_refresh()
+        else:
+            thread.queue_param_get_many(self.PARAMS)
+        self._set_status("Reading fail-safe settings from the vehicle...")
+
+    def write(self):
+        if not self.staged:
+            return
+        thread = self.gcs.mav_thread
+        if thread is None or not hasattr(thread, "queue_param_set_many"):
+            self._set_status("Not connected - nothing was written", "#E5484D")
+            return
+        preview = "\n".join(
+            f"  {name} : {self.gcs._fmt_param(self.vehicle.get(name, '?'))}"
+            f"  ->  {self.gcs._fmt_param(value)}"
+            for name, value in self.staged.items())
+        reply = QMessageBox.question(
+            self, "Confirm Fail-Safe Write",
+            f"Write {len(self.staged)} fail-safe parameter(s) to the vehicle?"
+            f"\n\n{preview}\n\nThese decide what the aircraft does when it "
+            "loses its battery margin, its radio or this GCS, and take "
+            "effect immediately.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        thread.queue_param_set_many(self.staged)
+        self.gcs.log_message(
+            f"Writing {len(self.staged)} fail-safe parameter(s) to vehicle",
+            "info")
+        self._set_status("Writing to the vehicle...")
+
+    def on_write_done(self, written, failures):
+        if not failures and not self.staged:
+            self._set_status(f"{written} value(s) written and confirmed by "
+                             "the vehicle", "#37C871")
+        elif self.staged:
+            self._set_status(f"{len(self.staged)} value(s) were NOT taken by "
+                             "the vehicle and are still marked", "#E5484D")
+
+
+class SettingsOverlay(QWidget):
+    """Modal Settings popup drawn inside the main window.
+
+    A child widget over the whole window rather than a QDialog: it dims
+    what is behind it, stays centred and sized to the window through every
+    resize and maximize without a window manager in the loop, and a click
+    on the dimmed area is simply a click on this widget."""
+
+    closed = pyqtSignal()
+    FRACTION = 0.70
+    MIN_W, MIN_H = 620, 480
+    GUTTER = 16            # kept clear around the panel when the window is small
+
+    def __init__(self, gcs):
+        super().__init__(gcs)
+        self.gcs = gcs
+        # No WA_StyledBackground: the main window's bare "background-color"
+        # rule would then paint this opaque, and the dimmed window behind
+        # is what tells the operator the popup is modal.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self.panel = QFrame(self)
+        self.panel.setObjectName("settingsPanel")
+        self.panel.setStyleSheet(
+            f"QFrame#settingsPanel {{ background-color: {BG};"
+            f" border: 1px solid {PANEL_EDGE}; border-radius: 8px; }}")
+        lay = QVBoxLayout(self.panel)
+        lay.setContentsMargins(1, 1, 1, 1)
+        lay.setSpacing(0)
+
+        # ---- title bar ----------------------------------------------------
+        title_bar = QWidget()
+        title_bar.setFixedHeight(40)
+        title_bar.setStyleSheet(f"background-color: {PANEL};"
+                                f" border-top-left-radius: 8px;"
+                                f" border-top-right-radius: 8px;")
+        tb = QHBoxLayout(title_bar)
+        tb.setContentsMargins(14, 0, 6, 0)
+        title = QLabel("Settings")
+        title.setStyleSheet(f"color: {TEXT}; font-size: 14px; font-weight: bold;"
+                            " background: transparent;")
+        tb.addWidget(title)
+        tb.addStretch()
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setToolTip("Close (Esc)")
+        self.close_btn.setFixedSize(30, 30)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {TEXT_MUTED};"
+            f" border: none; font-size: 15px; border-radius: 4px; }}"
+            f"QPushButton:hover {{ background-color: {HIT_RED}; color: #FFFFFF; }}")
+        self.close_btn.clicked.connect(self.close_overlay)
+        tb.addWidget(self.close_btn)
+        lay.addWidget(title_bar)
+
+        # ---- side panel + page -------------------------------------------
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        side = QWidget()
+        side.setFixedWidth(170)
+        side.setStyleSheet(f"background-color: {PANEL};"
+                           f" border-bottom-left-radius: 8px;"
+                           f" border-right: 1px solid {PANEL_EDGE};")
+        self.side_layout = QVBoxLayout(side)
+        self.side_layout.setContentsMargins(0, 8, 0, 8)
+        self.side_layout.setSpacing(2)
+        self.side_layout.addStretch()
+        body.addWidget(side)
+        self.pages = QStackedWidget()
+        self.pages.setStyleSheet("background: transparent;")
+        body.addWidget(self.pages, stretch=1)
+        lay.addLayout(body, stretch=1)
+
+        self.side_buttons = []
+        self.failsafe_page = FailSafePage(gcs)
+        self.add_page("Fail Safe", self.failsafe_page)
+        self.select_page(0)
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close_overlay,
+                  context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.hide()
+
+    def add_page(self, name, widget):
+        """One side-panel tab. More settings pages slot in here."""
+        btn = QPushButton(name)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(34)
+        idx = self.pages.addWidget(widget)
+        btn.clicked.connect(lambda checked=False, i=idx: self.select_page(i))
+        self.side_layout.insertWidget(len(self.side_buttons), btn)
+        self.side_buttons.append(btn)
+
+    def select_page(self, index):
+        self.pages.setCurrentIndex(index)
+        for i, btn in enumerate(self.side_buttons):
+            active = i == index
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; padding-left: 14px;"
+                f" border: none; border-left: 3px solid "
+                f"{HIT_RED if active else 'transparent'};"
+                f" background-color: {'#2A2624' if active else 'transparent'};"
+                f" color: {TEXT if active else TEXT_MUTED}; font-size: 12px;"
+                f" {'font-weight: bold;' if active else ''} }}"
+                f"QPushButton:hover {{ color: {TEXT}; }}")
+
+    # --- geometry -----------------------------------------------------------
+    def panel_rect(self):
+        w, h = self.width(), self.height()
+        pw = max(int(w * self.FRACTION), self.MIN_W)
+        ph = max(int(h * self.FRACTION), self.MIN_H)
+        # never larger than the window itself, or it could not be closed
+        pw = min(pw, w - 2 * self.GUTTER)
+        ph = min(ph, h - 2 * self.GUTTER)
+        return QRect((w - pw) // 2, (h - ph) // 2, pw, ph)
+
+    def _fit(self):
+        self.setGeometry(self.gcs.rect())
+        self.panel.setGeometry(self.panel_rect())
+
+    def eventFilter(self, obj, event):
+        if obj is self.gcs and event.type() == QEvent.Type.Resize:
+            self._fit()
+        return False
+
+    def open_overlay(self):
+        self.gcs.installEventFilter(self)
+        self._fit()
+        self.show()
+        self.raise_()
+        self.setFocus()
+        self.failsafe_page.load()
+
+    def close_overlay(self):
+        if not self.isVisible():
+            return
+        self.hide()
+        self.gcs.removeEventFilter(self)
+        self.closed.emit()
+
+    # --- backdrop -----------------------------------------------------------
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 150))
+
+    def mousePressEvent(self, event):
+        # Only presses that land on the dimmed backdrop reach here; the panel
+        # and its children take their own.
+        if not self.panel.geometry().contains(event.position().toPoint()):
+            self.close_overlay()
+        event.accept()
+
+    def wheelEvent(self, event):
+        event.accept()          # the map behind must not zoom under a modal
+
+
 class GroundControlStation(QMainWindow):
     # Parameter tab columns. Options is last, and is the only one that can
     # hold a widget rather than text.
@@ -6707,6 +7263,7 @@ class GroundControlStation(QMainWindow):
         # tab so a pending edit survives the Parameter tool window being
         # closed and reopened.
         self.pending_params = {}
+        self._settings_overlay = None
 
         here = os.path.dirname(os.path.abspath(__file__))
         tiles_dir = os.path.join(here, "map_tiles")
@@ -7162,6 +7719,18 @@ class GroundControlStation(QMainWindow):
         btn_widget.setLayout(btn_col)
         btn_widget.setFixedSize(BTN_W, ACTION_H)
         layout.addWidget(btn_widget)
+
+        # ---- Settings ------------------------------------------------
+        # The far corner. It opens a page and changes nothing on its own,
+        # so it is the safe thing to land on when the cursor is thrown at
+        # the edge; Arm keeps a gap on both sides.
+        layout.addSpacing(14)
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.setFixedHeight(64)
+        self.settings_btn.setStyleSheet(self._tab_button_style(active=False))
+        self.settings_btn.clicked.connect(self.open_settings)
+        layout.addWidget(self.settings_btn)
 
         self._on_conn_type_changed(self.conn_type_combo.currentIndex())
         return header
@@ -8708,6 +9277,8 @@ class GroundControlStation(QMainWindow):
         self.last_known_params[name] = value
         self.pending_params.pop(name, None)
         self._show_param_row(name, value)
+        if self._settings_overlay is not None:
+            self._settings_overlay.failsafe_page.on_param(name, value)
 
     def on_param_batch(self, items, received, total):
         """A chunk of a full refresh. Each value still goes through
@@ -8989,6 +9560,29 @@ class GroundControlStation(QMainWindow):
         self.statusBar().showMessage(f"Writing {n} parameter(s) to vehicle...")
         self.log_message(f"Writing {n} parameter(s) to vehicle", "info")
 
+    # ----- Settings popup ------------------------------------------------
+    def open_settings(self):
+        """Built fresh on every open, so it always carries the current
+        theme and the vehicle's current values, never a stale page."""
+        if self._settings_overlay is not None:
+            return
+        self._settings_overlay = SettingsOverlay(self)
+        self._settings_overlay.closed.connect(self._on_settings_closed)
+        self._settings_overlay.open_overlay()
+        self.settings_btn.setStyleSheet(
+            self._tab_button_style(active=False, open_window=True))
+
+    def _on_settings_closed(self):
+        overlay, self._settings_overlay = self._settings_overlay, None
+        if overlay is not None:
+            overlay.deleteLater()
+        if hasattr(self, "settings_btn"):
+            self.settings_btn.setStyleSheet(self._tab_button_style(active=False))
+
+    def on_param_get_done(self, missing):
+        if self._settings_overlay is not None:
+            self._settings_overlay.failsafe_page.on_read_done(missing)
+
     def on_param_write_progress(self, done, total, name):
         self.statusBar().showMessage(f"Writing parameters: {done}/{total} ({name})")
 
@@ -9015,6 +9609,8 @@ class GroundControlStation(QMainWindow):
             self.statusBar().showMessage(
                 f"{written} parameter(s) written and confirmed")
         self._update_pending_label()
+        if self._settings_overlay is not None:
+            self._settings_overlay.failsafe_page.on_write_done(written, failures)
 
     def revert_pending_parameters(self):
         """Throw away staged edits and show the vehicle's values again."""
@@ -9208,6 +9804,8 @@ class GroundControlStation(QMainWindow):
                     self.on_param_write_progress)
                 self.mav_thread.param_write_done.connect(
                     self.on_param_write_done)
+            if hasattr(self.mav_thread, "param_get_done"):
+                self.mav_thread.param_get_done.connect(self.on_param_get_done)
             if hasattr(self.mav_thread, "home_position"):
                 self.mav_thread.home_position.connect(self.on_home_position)
             else:

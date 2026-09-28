@@ -104,6 +104,9 @@ class MavlinkThread(QThread):
     # (name, requested, reason) - the GUI must show these, because a
     # parameter the FC refused is still at its old value on the aircraft.
     param_write_done = pyqtSignal(int, list)
+    # End of a targeted read (queue_param_get_many): the names the vehicle
+    # did not answer for. Values that did arrive went out on param_received.
+    param_get_done = pyqtSignal(list)
 
     def __init__(self, connection_string, baud=None):
         super().__init__()
@@ -140,6 +143,13 @@ class MavlinkThread(QThread):
         "dictionary changed size during iteration" mid-write - halfway
         through changing the aircraft's configuration."""
         self.command_queue.put(("set_params", dict(values)))
+
+    def queue_param_get_many(self, names):
+        """Read a handful of named parameters without a full refresh.
+
+        A settings page needs nine values, not the vehicle's 900; pulling the
+        whole table to show a page would keep the link busy for a minute."""
+        self.command_queue.put(("get_params", list(names)))
 
     def queue_param_set(self, name, value):
         self.command_queue.put(("set_param", (name, value)))
@@ -338,6 +348,8 @@ class MavlinkThread(QThread):
                     self._do_param_refresh()
                 elif cmd == "set_params":
                     self._do_param_set_many(payload)
+                elif cmd == "get_params":
+                    self._do_param_get_many(payload)
                 elif cmd == "set_param":
                     self._do_set_param(*payload)
                 elif cmd == "set_arm":
@@ -547,6 +559,20 @@ class MavlinkThread(QThread):
         else:
             self.status.emit(f"Parameter write: {written}/{total} confirmed")
         self.param_write_done.emit(written, failures)
+
+    def _do_param_get_many(self, names):
+        """Sequential for the same reason as _do_param_set_many: each read
+        waits on its own PARAM_VALUE, and parallel reads would race."""
+        missing = []
+        for name in names:
+            try:
+                r = self.bridge.param_get(name)
+                self.param_received.emit(name, float(r["value"]))
+            except Exception:
+                # Not on this firmware, or the reply was lost. Either way the
+                # GUI must not show a value for it.
+                missing.append(name)
+        self.param_get_done.emit(missing)
 
     def _do_set_param(self, name, value):
         try:
