@@ -6707,8 +6707,8 @@ class FailSafePage(QWidget):
     # this parameter means on a QuadPlane. 0 does nothing but warn, hence
     # Mission Planner's "Warn only".
     BATT_ACTIONS = [(0, "Warn only"), (1, "RTL"), (2, "Land"),
-                    (3, "Terminate"), (4, "QLand"), (5, "Parachute"),
-                    (6, "Loiter to QLand")]
+                    (3, "Terminate"), (4, "QLand"), (5, "Parachute release"),
+                    (6, "Loiter to QLand"), (7, "AUTOLAND or RTL")]
 
     # Checkboxes use Mission Planner's own on/off values for each parameter.
     CHECKS = {

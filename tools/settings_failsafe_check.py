@@ -215,6 +215,22 @@ check("e", fs.low_volt.text() == "10.50" and fs.low_mah.text() == "1200" and fs.
 cb = fs.checks["FS_LONG_ACTN"]
 xclick(*gpt(cb, QPoint(8, cb.height() // 2))); xclick(*gpt(cb, QPoint(8, cb.height() // 2)))
 check("e", not fs.staged, f"toggle back and forth stages nothing: {fs.staged}")
+# the battery action list matches Mission Planner's, and its last entry
+# really reaches the vehicle
+items = [fs.batt_action.itemText(i) for i in range(fs.batt_action.count())]
+want = ["Warn only", "RTL", "Land", "Terminate", "QLand", "Parachute release",
+        "Loiter to QLand", "AUTOLAND or RTL"]
+check("e", items == want and [fs.batt_action.itemData(i) for i in range(len(want))] == list(range(8)),
+      f"battery action list: {items}")
+xclick(*gpt(fs.batt_action)); pump(0.5)
+shot(os.path.join(HERE, "shot_dropdown.png"))
+xkey("End"); xkey("Return")
+check("e", fs.staged == {"BATT_FS_LOW_ACT": 7.0}, f"picked last entry, staged={fs.staged}")
+xclick(*gpt(fs.write_btn)); pump(4)
+state = json.load(open(os.path.join(HERE, "params_state.json")))
+check("e", state["BATT_FS_LOW_ACT"] == 7 and not fs.staged
+      and fs.batt_action.currentText() == "AUTOLAND or RTL",
+      f"vehicle BATT_FS_LOW_ACT={state['BATT_FS_LOW_ACT']}, shown '{fs.batt_action.currentText()}'")
 shot(os.path.join(HERE, "shot_final.png"))
 xkey("Escape"); check("f", closed(), "Esc closes while connected")
 

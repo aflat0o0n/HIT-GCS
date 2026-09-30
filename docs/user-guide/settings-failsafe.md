@@ -22,7 +22,7 @@ to one autopilot parameter:
 | Battery | Low Battery | `BATT_LOW_VOLT` | volts |
 | Battery | Reserved MAH | `BATT_LOW_MAH` | mAh |
 | Battery | Low Timer | `BATT_LOW_TIMER` | seconds below the threshold before it triggers |
-| Battery | action list | `BATT_FS_LOW_ACT` | Warn only, RTL, Land, Terminate, QLand, Parachute, Loiter to QLand |
+| Battery | action list | `BATT_FS_LOW_ACT` | Warn only, RTL, Land, Terminate, QLand, Parachute release, Loiter to QLand, AUTOLAND or RTL |
 | Radio | FS Pwm | `THR_FS_VALUE` | throttle PWM below which radio fail-safe triggers |
 | Radio | Throttle FailSafe | `THR_FAILSAFE` | ticked = 1, unticked = 0 |
 | GCS | GCS FailSafe | `FS_GCS_ENABL` | ticked = 1, unticked = 0 |
