@@ -6694,37 +6694,39 @@ class _ParamSpin(QDoubleSpinBox):
 
 
 class FailSafePage(QWidget):
-    """Mission Planner's Plane fail-safe page, bound to the autopilot's
-    parameters.
+    """Mission Planner's Plane fail-safe page, for the QuadPlane, bound to
+    the autopilot's parameters.
 
     Nothing is written as it is edited. Changes are staged (painted gold)
     and go to the vehicle together on Write, after a confirm, through the
     same verified batch write the Parameter window uses - so every value
     this page reports as saved is one the flight controller read back."""
 
-    # Plane's BATT_FS_LOW_ACT. param_meta.json merges every vehicle and the
-    # Sub list wins there ("Disarm", "Enter surface mode"), which is not what
-    # this parameter means on a QuadPlane. 0 does nothing but warn, hence
+    # Option lists are written out rather than taken from param_meta.json:
+    # that file merges every vehicle, and for these names the Sub list wins
+    # there ("Disarm", "Enter surface mode"). These are ArduPlane's, which
+    # is what a QuadPlane runs. Plane's 0 does nothing but warn, hence
     # Mission Planner's "Warn only".
     BATT_ACTIONS = [(0, "Warn only"), (1, "RTL"), (2, "Land"),
                     (3, "Terminate"), (4, "QLand"), (5, "Parachute release"),
                     (6, "Loiter to QLand"), (7, "AUTOLAND or RTL")]
+    THR_FS_ACTIONS = [(0, "Disabled"), (1, "Enabled"), (2, "EnabledNoFailsafe")]
 
     # Checkboxes use Mission Planner's own on/off values for each parameter.
     CHECKS = {
-        "THR_FAILSAFE": "Throttle FailSafe",
         "FS_GCS_ENABL": "GCS FailSafe",
         "FS_SHORT_ACTN": "FailSafe Short (1 sec)",
         "FS_LONG_ACTN": "FailSafe Long (20 sec)",
     }
 
     PARAMS = ["BATT_LOW_VOLT", "BATT_LOW_MAH", "BATT_LOW_TIMER",
-              "BATT_FS_LOW_ACT", "THR_FS_VALUE", "THR_FAILSAFE",
+              "BATT_FS_LOW_ACT", "THR_FAILSAFE", "THR_FS_VALUE",
               "FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"]
 
     def __init__(self, gcs):
         super().__init__()
         self.gcs = gcs
+        self._widgets = {}
         self.vehicle = {}        # name -> value the vehicle last confirmed
         self.staged = {}         # name -> value edited here, not yet written
         self.missing = set()     # names this firmware does not have
@@ -6748,6 +6750,19 @@ class FailSafePage(QWidget):
         box.setMinimumWidth(110)
         box.setStyleSheet(self._spin_css())
         box.valueChanged.connect(lambda v, n=name: self._stage(n, v))
+        self._widgets[name] = box
+        return box
+
+    def _combo(self, name, choices):
+        box = QComboBox()
+        box.setFixedHeight(26)
+        box.setStyleSheet(self._combo_css(TEXT))
+        for value, text in choices:
+            box.addItem(text, value)
+        box.currentIndexChanged.connect(
+            lambda idx, n=name, b=box:
+                idx >= 0 and self._stage(n, float(b.itemData(idx))))
+        self._widgets[name] = box
         return box
 
     # The main window's bare "background-color" rule reaches every widget
@@ -6829,31 +6844,28 @@ class FailSafePage(QWidget):
                 ("BATT_LOW_TIMER", "Low Timer", self.low_timer)]):
             grid.addWidget(self._label(name, text), r, 0)
             grid.addWidget(box, r, 1)
-        self.batt_action = QComboBox()
-        self.batt_action.setFixedHeight(26)
-        self.batt_action.setStyleSheet(self._combo_css(TEXT))
-        for value, text in self.BATT_ACTIONS:
-            self.batt_action.addItem(text, value)
-        self.batt_action.currentIndexChanged.connect(self._on_action_picked)
+        self.batt_action = self._combo("BATT_FS_LOW_ACT", self.BATT_ACTIONS)
         grid.addWidget(self.batt_action, 3, 0, 1, 2)
         column.addWidget(batt)
 
+        # Mission Planner's layout: the action list across the top, the
+        # PWM threshold under it.
         radio = self._group("Radio")
         grid = QGridLayout(radio)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(6)
+        self.radio_action = self._combo("THR_FAILSAFE", self.THR_FS_ACTIONS)
+        grid.addWidget(self.radio_action, 0, 0, 1, 2)
         self.fs_pwm = self._spin("THR_FS_VALUE", 800, 2200, 0, 1)
-        grid.addWidget(self._label("THR_FS_VALUE", "FS Pwm"), 0, 0)
-        grid.addWidget(self.fs_pwm, 0, 1)
-        self.checks = {}
-        self.checks["THR_FAILSAFE"] = self._check("THR_FAILSAFE")
-        grid.addWidget(self.checks["THR_FAILSAFE"], 1, 0, 1, 2)
+        grid.addWidget(self._label("THR_FS_VALUE", "FS Pwm"), 1, 0)
+        grid.addWidget(self.fs_pwm, 1, 1)
         column.addWidget(radio)
 
         gcs_box = self._group("GCS")
         lay = QVBoxLayout(gcs_box)
         lay.setSpacing(4)
-        for name in ("FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"):
+        self.checks = {}
+        for name in self.CHECKS:
             self.checks[name] = self._check(name)
             lay.addWidget(self.checks[name])
         column.addWidget(gcs_box)
@@ -6894,6 +6906,7 @@ class FailSafePage(QWidget):
         box = QCheckBox(self.CHECKS[name])
         box.setStyleSheet(self._check_css(TEXT))
         box.clicked.connect(lambda on, n=name: self._stage(n, 1.0 if on else 0.0))
+        self._widgets[name] = box
         return box
 
     # --- values -------------------------------------------------------------
@@ -6902,7 +6915,7 @@ class FailSafePage(QWidget):
         vehicle's, else "unknown"."""
         value = self.staged.get(name, self.vehicle.get(name))
         known = name in self.vehicle
-        widget = self._widget(name)
+        widget = self._widgets[name]
         widget.setEnabled(known)
         if name in self.missing:
             widget.setToolTip(f"{name} - not present on this vehicle's firmware")
@@ -6942,16 +6955,6 @@ class FailSafePage(QWidget):
             widget.setStyleSheet(self._combo_css(colour))
         else:
             widget.setStyleSheet(self._check_css(colour))
-
-    def _widget(self, name):
-        return {"BATT_LOW_VOLT": self.low_volt, "BATT_LOW_MAH": self.low_mah,
-                "BATT_LOW_TIMER": self.low_timer,
-                "BATT_FS_LOW_ACT": self.batt_action,
-                "THR_FS_VALUE": self.fs_pwm}.get(name) or self.checks[name]
-
-    def _on_action_picked(self, idx):
-        if idx >= 0:
-            self._stage("BATT_FS_LOW_ACT", float(self.batt_action.itemData(idx)))
 
     def _stage(self, name, value):
         if name not in self.vehicle:

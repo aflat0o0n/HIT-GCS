@@ -29,6 +29,15 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 import gcs_frontend_pyqt6 as g
 
 MISSING = os.environ.get("MISSING", "")
+# What the page must show: parameter names, the fake FC's starting values as
+# displayed, and Mission Planner's Plane option lists.
+PROFILE = dict(
+    radio="THR_FAILSAFE", pwm="THR_FS_VALUE",
+    checks=["FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"],
+    start=dict(volt="0.00", pwm="950", batt="Warn only", radio="Enabled"),
+    batt=["Warn only", "RTL", "Land", "Terminate", "QLand",
+          "Parachute release", "Loiter to QLand", "AUTOLAND or RTL"],
+    radio_list=["Disabled", "Enabled", "EnabledNoFailsafe"])
 RESULTS = {}
 def check(key, ok, detail=""):
     RESULTS.setdefault(key, []).append((bool(ok), detail))
@@ -126,7 +135,7 @@ xclick(*gpt(ov.side_buttons[0]))
 check("d", ov.pages.currentWidget() is ov.failsafe_page and ov.failsafe_page.isVisible(),
       "real click on the Fail Safe tab shows the page")
 fs = ov.failsafe_page
-unknown = [n for n in fs.PARAMS if fs._widget(n).isEnabled()]
+unknown = [n for n in fs.PARAMS if fs._widgets[n].isEnabled()]
 check("e", not unknown and fs.low_volt.text() == "--", f"disconnected: all controls disabled, spin shows '{fs.low_volt.text()}'")
 shot(os.path.join(HERE, "shot_disconnected.png"))
 
@@ -161,16 +170,28 @@ while time.time() < end and fs.status_label.text().startswith("Reading"):
     pump(0.2)
 state = json.load(open(os.path.join(HERE, "params_state.json")))
 shown = {n: fs.vehicle.get(n) for n in fs.PARAMS}
+check("e", list(fs.checks) == PROFILE["checks"]
+      and fs._widgets[PROFILE["radio"]] is fs.radio_action
+      and fs._widgets[PROFILE["pwm"]] is fs.fs_pwm,
+      f"Radio: dropdown on {PROFILE['radio']}, FS Pwm on {PROFILE['pwm']}; GCS {list(fs.checks)}")
 check("e", all(n in fs.missing if n not in state else abs(shown[n] - state[n]) < 1e-6 for n in fs.PARAMS),
       f"page shows vehicle values on open: {shown}; status='{fs.status_label.text()}'")
-check("e", fs.low_volt.text() == "0.00" and fs.low_timer.text() in ("10", "--") and fs.fs_pwm.text() == "950"
-      and fs.batt_action.currentText() == "Warn only" and fs.checks["THR_FAILSAFE"].isChecked()
-      and not fs.checks["FS_GCS_ENABL"].isChecked(),
+st = PROFILE["start"]
+check("e", fs.low_volt.text() == st["volt"] and fs.low_timer.text() in ("10", "--")
+      and fs.fs_pwm.text() == st["pwm"] and fs.batt_action.currentText() == st["batt"]
+      and fs.radio_action.currentText() == st["radio"]
+      and not any(cb.isChecked() for cb in fs.checks.values()),
       f"widgets: volt={fs.low_volt.text()} mah={fs.low_mah.text()} timer={fs.low_timer.text()} "
-      f"act={fs.batt_action.currentText()} pwm={fs.fs_pwm.text()}")
+      f"batt={fs.batt_action.currentText()} radio={fs.radio_action.currentText()} "
+      f"pwm={fs.fs_pwm.text()}")
+# both option lists, text and value, exactly as Mission Planner has them
+for combo, want in ((fs.batt_action, PROFILE["batt"]), (fs.radio_action, PROFILE["radio_list"])):
+    items = [combo.itemText(i) for i in range(combo.count())]
+    check("e", items == want and [combo.itemData(i) for i in range(len(want))] == list(range(len(want))),
+          f"option list: {items}")
 shot(os.path.join(HERE, "shot_loaded.png"))
 if MISSING:
-    w = fs._widget(MISSING)
+    w = fs._widgets[MISSING]
     check("e", not w.isEnabled() and MISSING in fs.status_label.text(),
           f"missing {MISSING}: disabled, status='{fs.status_label.text()}'")
 
@@ -180,19 +201,25 @@ def type_into(spin, text):
     subprocess.run(["xdotool", "type", "--delay", "40", text]); pump(0.3)
     xkey("Return")
 
-type_into(fs.low_volt, "10.5")
+def tick(cb):
+    xclick(*gpt(cb, QPoint(8, cb.height() // 2)))
+
+type_into(fs.low_volt, "11.1")
 type_into(fs.low_mah, "1200")
 if not MISSING: type_into(fs.low_timer, "25")
 type_into(fs.fs_pwm, "960")
-# combo: real click to open, then pick RTL with the keyboard
+# combos: real click to open, then choose with the keyboard
 xclick(*gpt(fs.batt_action)); pump(0.5)
 xkey("Down"); xkey("Return")
-for n in ("THR_FAILSAFE", "FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"):
-    cb = fs.checks[n]
-    xclick(*gpt(cb, QPoint(8, cb.height() // 2)))
-expected = {"BATT_LOW_VOLT": 10.5, "BATT_LOW_MAH": 1200, "THR_FS_VALUE": 960,
-            "BATT_FS_LOW_ACT": 1, "THR_FAILSAFE": 0, "FS_GCS_ENABL": 1,
-            "FS_SHORT_ACTN": 1, "FS_LONG_ACTN": 1}
+xclick(*gpt(fs.radio_action)); pump(0.5)
+shot(os.path.join(HERE, "shot_radio_dropdown.png"))
+xkey("End"); xkey("Return")
+for cb in fs.checks.values():
+    tick(cb)
+last_radio = len(PROFILE["radio_list"]) - 1
+expected = {"BATT_LOW_VOLT": 11.1, "BATT_LOW_MAH": 1200, PROFILE["pwm"]: 960,
+            "BATT_FS_LOW_ACT": 1, PROFILE["radio"]: last_radio}
+expected.update({n: 1 for n in PROFILE["checks"]})
 if not MISSING: expected["BATT_LOW_TIMER"] = 25
 check("e", {k: round(v, 3) for k, v in fs.staged.items()} == {k: float(v) for k, v in expected.items()},
       f"staged after edits: {fs.staged}; write button '{fs.write_btn.text()}'")
@@ -205,32 +232,26 @@ check("e", all(abs(state[k] - v) < 1e-4 for k, v in expected.items()) and not fs
 shot(os.path.join(HERE, "shot_written.png"))
 # reopen: values shown are the saved ones
 xclick(*gpt(ov.close_btn)); xclick(*gpt(sb)); ov = overlay(); fs = ov.failsafe_page; pump(3)
-check("e", fs.low_volt.text() == "10.50" and fs.low_mah.text() == "1200" and fs.fs_pwm.text() == "960"
-      and fs.batt_action.currentText() == "RTL" and not fs.checks["THR_FAILSAFE"].isChecked()
-      and all(fs.checks[n].isChecked() for n in ("FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"))
+check("e", fs.low_volt.text() == "11.10" and fs.low_mah.text() == "1200" and fs.fs_pwm.text() == "960"
+      and fs.batt_action.currentText() == PROFILE["batt"][1]
+      and fs.radio_action.currentText() == PROFILE["radio_list"][-1]
+      and all(cb.isChecked() for cb in fs.checks.values())
       and (MISSING or fs.low_timer.text() == "25"),
       f"after reopen: volt={fs.low_volt.text()} mah={fs.low_mah.text()} timer={fs.low_timer.text()} "
-      f"act={fs.batt_action.currentText()} pwm={fs.fs_pwm.text()}")
+      f"batt={fs.batt_action.currentText()} radio={fs.radio_action.currentText()} pwm={fs.fs_pwm.text()}")
 # untick+retick must not stage anything
-cb = fs.checks["FS_LONG_ACTN"]
-xclick(*gpt(cb, QPoint(8, cb.height() // 2))); xclick(*gpt(cb, QPoint(8, cb.height() // 2)))
+cb = list(fs.checks.values())[-1]
+tick(cb); tick(cb)
 check("e", not fs.staged, f"toggle back and forth stages nothing: {fs.staged}")
-# the battery action list matches Mission Planner's, and its last entry
-# really reaches the vehicle
-items = [fs.batt_action.itemText(i) for i in range(fs.batt_action.count())]
-want = ["Warn only", "RTL", "Land", "Terminate", "QLand", "Parachute release",
-        "Loiter to QLand", "AUTOLAND or RTL"]
-check("e", items == want and [fs.batt_action.itemData(i) for i in range(len(want))] == list(range(8)),
-      f"battery action list: {items}")
-xclick(*gpt(fs.batt_action)); pump(0.5)
-shot(os.path.join(HERE, "shot_dropdown.png"))
-xkey("End"); xkey("Return")
-check("e", fs.staged == {"BATT_FS_LOW_ACT": 7.0}, f"picked last entry, staged={fs.staged}")
+# the radio dropdown alone: back to the first entry, written and confirmed
+xclick(*gpt(fs.radio_action)); pump(0.5)
+xkey("Home"); xkey("Return")
+check("e", fs.staged == {PROFILE["radio"]: 0.0}, f"radio -> first entry, staged={fs.staged}")
 xclick(*gpt(fs.write_btn)); pump(4)
 state = json.load(open(os.path.join(HERE, "params_state.json")))
-check("e", state["BATT_FS_LOW_ACT"] == 7 and not fs.staged
-      and fs.batt_action.currentText() == "AUTOLAND or RTL",
-      f"vehicle BATT_FS_LOW_ACT={state['BATT_FS_LOW_ACT']}, shown '{fs.batt_action.currentText()}'")
+check("e", state[PROFILE["radio"]] == 0 and not fs.staged
+      and fs.radio_action.currentText() == PROFILE["radio_list"][0],
+      f"vehicle {PROFILE['radio']}={state[PROFILE['radio']]}, shown '{fs.radio_action.currentText()}'")
 shot(os.path.join(HERE, "shot_final.png"))
 xkey("Escape"); check("f", closed(), "Esc closes while connected")
 

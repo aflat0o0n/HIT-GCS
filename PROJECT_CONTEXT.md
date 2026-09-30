@@ -508,8 +508,8 @@ shows `last_known_params` and then calls `MavlinkThread.queue_param_get_many()`.
 reads just these names and emits `param_received` per value and `param_get_done(missing)`
 at the end. Edits are staged and written with `queue_param_set_many` after a confirm. The
 page hears results through the main window's `on_param_received`, `on_param_get_done`
-and `on_param_write_done`. `BATT_FS_LOW_ACT`'s choices are hard-coded, because
-`param_meta.json` carries the Sub list for that name.
+and `on_param_write_done`. The choices for `BATT_FS_LOW_ACT` and `THR_FAILSAFE` (the Radio dropdown) are
+hard-coded ArduPlane lists, because `param_meta.json` carries the Sub list for those names.
 
 Street/satellite switching lives **on the map** (a Leaflet control), not in the header,
 so there is one control that can never disagree with the map.
