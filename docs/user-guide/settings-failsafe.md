@@ -9,8 +9,8 @@ and cannot be clicked until the popup is closed.
   resize and maximize.
 - Close it with the **✕** in its title bar, the **Esc** key, or a click anywhere on
   the dimmed area outside it.
-- The left side panel lists the settings pages. **Fail Safe** is the only page today
-  and is selected when the popup opens.
+- The left side panel lists the settings pages: **Fail Safe** (selected when the popup
+  opens) and **ELRS**.
 
 ## Fail Safe page
 
@@ -48,6 +48,22 @@ rewritten as 1 unless you really change it.
 
 Closing the popup discards anything staged but not yet written. The vehicle is not
 touched.
+
+## ELRS page
+
+Opens your ExpressLRS module's own settings page (packet rate, telemetry ratio,
+power, binding phrase and so on) inside the popup.
+
+1. Put the TX or RX module in WiFi mode.
+2. Join its WiFi network on this PC: **ExpressLRS TX** or **ExpressLRS RX**, password
+   `expresslrs`.
+3. Open **Settings → ELRS**. The page loads `http://10.0.0.1` on its own; press **Open**
+   if you changed the address.
+
+The buttons under the address fill in the usual addresses: `10.0.0.1` for the module's
+own hotspot, or `elrs_tx.local` / `elrs_rx.local` once the module has joined your WiFi.
+The last address you used is remembered. **Open in Browser** opens the same page in your
+normal web browser. Only `http://` and `https://` addresses are accepted.
 
 ---
 
