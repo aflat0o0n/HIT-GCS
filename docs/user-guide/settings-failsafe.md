@@ -49,6 +49,26 @@ rewritten as 1 unless you really change it.
 Closing the popup discards anything staged but not yet written. The vehicle is not
 touched.
 
+### GCS FailSafe and this GCS's ID
+
+ArduPilot's GCS fail-safe watches for a heartbeat from the GCS. It only counts
+heartbeats from the IDs in `MAV_GCS_SYSID`..`MAV_GCS_SYSID_HI` (`SYSID_MYGCS` before
+ArduPilot 4.7), and those default to Mission Planner's ID, 255. This GCS uses ID 254 on
+purpose, so it does not get mixed up with a Mission Planner on the same link.
+
+When you tick **GCS FailSafe** and the aircraft would ignore this GCS, the page says so
+in gold under the check boxes. **Write** then also sets `MAV_GCS_SYSID = 254` and
+`MAV_GCS_SYSID_HI = 255`, so both this GCS and Mission Planner count. The confirm dialog
+lists these too. On firmware before 4.7 there is a single ID, so `SYSID_MYGCS` is set to
+254 and Mission Planner stops counting as the GCS; the dialog says so.
+
+The ID is written first. The rest follows 2.5 seconds later, once heartbeats have
+reached the aircraft under the new ID. Turning the fail-safe on in the same instant made
+the aircraft declare the GCS lost and switch to RTL on the ground.
+
+With GCS FailSafe on, disconnecting this GCS sends the aircraft into the fail-safe
+action (normally RTL) after `FS_LONG_TIMEOUT` (5 s), on the ground as well as in the air.
+
 ---
 
 Related: [Parameters](parameters.md) · [Flight control](flight-control.md)

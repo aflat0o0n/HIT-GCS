@@ -297,6 +297,28 @@ class Bridge:
         self._want_link = True
         self._request_streams()
         threading.Thread(target=self._rx_loop, daemon=True).start()
+        threading.Thread(target=self._heartbeat_loop, args=(self.master,),
+                         daemon=True).start()
+
+    def _heartbeat_loop(self, master):
+        """Tell the vehicle a GCS is here, once a second, as every GCS does.
+
+        ArduPilot's GCS fail-safe (FS_GCS_ENABL) is driven by exactly this
+        heartbeat. Without it, enabling that fail-safe made the aircraft
+        declare the GCS lost while still on the ground, and then do nothing
+        when the link really dropped in flight (seen on ArduPlane 4.7 SITL).
+        Bound to one link, so a reconnect retires the old loop instead of
+        sending twice."""
+        while self.connected and self.master is master:
+            try:
+                with self._lock:
+                    master.mav.heartbeat_send(
+                        mavutil.mavlink.MAV_TYPE_GCS,
+                        mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                        0, 0, mavutil.mavlink.MAV_STATE_ACTIVE)
+            except (OSError, AttributeError):
+                break           # link closed under us; teardown owns the rest
+            time.sleep(1.0)
 
     def _request_streams(self):
         intervals = {

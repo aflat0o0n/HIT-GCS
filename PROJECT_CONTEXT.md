@@ -145,6 +145,14 @@ fire-and-forget.**
 **Why source_system 254 and never 255:** 255 is Mission Planner's ID. Using it makes the
 FC or a router confuse this GCS with a Mission Planner running on the same link.
 
+**GCS heartbeat.** `_heartbeat_loop` sends a `MAV_TYPE_GCS` HEARTBEAT at 1 Hz while
+connected, bound to one link so a reconnect retires the old loop. ArduPilot's GCS
+fail-safe (`FS_GCS_ENABL`) is driven by it, and only counts IDs in
+`MAV_GCS_SYSID`..`MAV_GCS_SYSID_HI` (default 255). `FailSafePage` therefore adds 254 to
+that range when GCS FailSafe is turned on (see §6.7). Without the heartbeat the fail-safe
+fired on the ground and never fired in flight (ArduPlane 4.7 SITL,
+`tools/failsafe_sitl_flight.py`).
+
 ### `class Bridge`
 
 State lives in `self.state`, a flat dict returned (copied) by `snapshot()`:
@@ -508,7 +516,11 @@ shows `last_known_params` and then calls `MavlinkThread.queue_param_get_many()`.
 reads just these names and emits `param_received` per value and `param_get_done(missing)`
 at the end. Edits are staged and written with `queue_param_set_many` after a confirm. The
 page hears results through the main window's `on_param_received`, `on_param_get_done`
-and `on_param_write_done`. The choices for `BATT_FS_LOW_ACT` and `THR_FAILSAFE` (the Radio dropdown) are
+and `on_param_write_done`. With **GCS FailSafe** on, the page also reads
+`MAV_GCS_SYSID`/`MAV_GCS_SYSID_HI` (or `SYSID_MYGCS` before 4.7) in a follow-up read. If
+they leave out this GCS's ID (`mavlink_bridge.GCS_SOURCE_SYSTEM`), it stages the fix as
+`id_staged` and writes it first. The rest is written `ID_SETTLE_MS` (2.5 s) later, so
+heartbeats have arrived under the new ID before `FS_GCS_ENABL` goes on. The choices for `BATT_FS_LOW_ACT` and `THR_FAILSAFE` (the Radio dropdown) are
 hard-coded ArduPlane lists, because `param_meta.json` carries the Sub list for those names.
 
 Street/satellite switching lives **on the map** (a Leaflet control), not in the header,

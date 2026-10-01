@@ -16,6 +16,7 @@ STATE = os.path.abspath(os.environ.get("PARAM_STATE", "params_state.json"))
 P = {"BATT_LOW_VOLT": 0.0, "BATT_LOW_MAH": 0.0, "BATT_LOW_TIMER": 10.0,
      "BATT_FS_LOW_ACT": 0.0, "THR_FS_VALUE": 950.0, "THR_FAILSAFE": 1.0,
      "FS_GCS_ENABL": 0.0, "FS_SHORT_ACTN": 0.0, "FS_LONG_ACTN": 0.0,
+     "MAV_GCS_SYSID": 255.0, "MAV_GCS_SYSID_HI": 0.0,   # ArduPlane 4.7 defaults
      "ARSPD_FBW_MIN": 12.0}
 for n in sys.argv[1:]:
     P.pop(n, None)            # simulate firmware without a parameter

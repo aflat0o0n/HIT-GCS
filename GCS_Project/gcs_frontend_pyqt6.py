@@ -1623,6 +1623,7 @@ def build_plan_map_html():
 # ---------------------------------------------------------------------------
 from mavlink_thread import (MavlinkThread, TAKEOFF_CMDS,
                             expand_takeoff_legs)
+import mavlink_bridge          # importable once mavlink_thread set the path
 
 
 
@@ -6723,6 +6724,17 @@ class FailSafePage(QWidget):
               "BATT_FS_LOW_ACT", "THR_FAILSAFE", "THR_FS_VALUE",
               "FS_GCS_ENABL", "FS_SHORT_ACTN", "FS_LONG_ACTN"]
 
+    # ArduPilot's GCS fail-safe only counts heartbeats from the MAVLink IDs
+    # in MAV_GCS_SYSID..MAV_GCS_SYSID_HI (a single SYSID_MYGCS before 4.7),
+    # and both default to Mission Planner's 255. This GCS is 254 on purpose
+    # (see mavlink_bridge), so with the defaults "GCS FailSafe" protects
+    # nothing: on ArduPlane 4.7 SITL it never fired when this GCS dropped
+    # out in flight. These are read alongside the page, never shown, and
+    # written only as part of turning that fail-safe on.
+    GCS_ID = getattr(mavlink_bridge, "GCS_SOURCE_SYSTEM", 254)
+    GCS_ID_PARAMS = ["MAV_GCS_SYSID", "MAV_GCS_SYSID_HI"]
+    GCS_ID_LEGACY = "SYSID_MYGCS"
+
     def __init__(self, gcs):
         super().__init__()
         self.gcs = gcs
@@ -6730,6 +6742,13 @@ class FailSafePage(QWidget):
         self.vehicle = {}        # name -> value the vehicle last confirmed
         self.staged = {}         # name -> value edited here, not yet written
         self.missing = set()     # names this firmware does not have
+        self.id_vehicle = {}     # the GCS-ID parameters, as the vehicle holds them
+        self.id_staged = {}      # GCS-ID writes that turning GCS FailSafe on needs
+        # 0: no GCS-ID read pending, 1: MAV_GCS_SYSID(_HI) being read,
+        # 2: SYSID_MYGCS being read (firmware before 4.7)
+        self._id_stage = 0
+        self._reading = False
+        self._after_ids = None      # the page's writes, held until the ID lands
         self._labels = {}
         self._build()
 
@@ -6868,6 +6887,10 @@ class FailSafePage(QWidget):
         for name in self.CHECKS:
             self.checks[name] = self._check(name)
             lay.addWidget(self.checks[name])
+        self.gcs_id_note = QLabel("")
+        self.gcs_id_note.setWordWrap(True)
+        self.gcs_id_note.hide()
+        lay.addWidget(self.gcs_id_note)
         column.addWidget(gcs_box)
 
         holder = QWidget()
@@ -6968,10 +6991,73 @@ class FailSafePage(QWidget):
         else:
             self.staged[name] = float(value)
         self._show(name)
+        self._sync_gcs_id()
         self._update_buttons()
+
+    # --- does the aircraft listen to this GCS? ------------------------------
+    def _gcs_id_covered(self):
+        """True / False, or None while the vehicle has not said."""
+        v = self.id_vehicle
+        if "MAV_GCS_SYSID" in v:
+            lo, hi = int(v["MAV_GCS_SYSID"]), int(v.get("MAV_GCS_SYSID_HI", 0))
+            return lo == self.GCS_ID or (hi >= lo and lo <= self.GCS_ID <= hi)
+        if self.GCS_ID_LEGACY in v:
+            return int(v[self.GCS_ID_LEGACY]) == self.GCS_ID
+        return None
+
+    def _gcs_id_fix(self):
+        """The writes that make the aircraft accept this GCS's heartbeat,
+        keeping whatever it accepted before (Mission Planner's 255) in."""
+        v = self.id_vehicle
+        if "MAV_GCS_SYSID" in v:
+            lo, hi = int(v["MAV_GCS_SYSID"]), int(v.get("MAV_GCS_SYSID_HI", 0))
+            top = hi if hi >= lo else lo
+            want = {"MAV_GCS_SYSID": float(min(lo, self.GCS_ID)),
+                    "MAV_GCS_SYSID_HI": float(max(top, self.GCS_ID))}
+            return {n: x for n, x in want.items()
+                    if abs(x - float(v.get(n, -1))) > 1e-6}
+        # Older firmware has one ID, not a range: Mission Planner at 255
+        # stops counting as the GCS, which the confirm dialog says.
+        return {self.GCS_ID_LEGACY: float(self.GCS_ID)}
+
+    def _sync_gcs_id(self):
+        name = "FS_GCS_ENABL"
+        on = bool(self.staged.get(name, self.vehicle.get(name, 0)))
+        covered = self._gcs_id_covered()
+        self.id_staged = self._gcs_id_fix() if on and covered is False else {}
+        note = self.gcs_id_note
+        if not on or covered:
+            note.hide()
+            return
+        if covered is None:
+            if self._reading:
+                note.hide()         # the IDs are read after the page's values
+                return
+            text = (f"Could not confirm the aircraft accepts this GCS (ID "
+                    f"{self.GCS_ID}). Check MAV_GCS_SYSID, or GCS FailSafe "
+                    "may never trigger.")
+            colour = "#F5A623"
+        else:
+            ids = ", ".join(f"{n} {self.gcs._fmt_param(x)}"
+                            for n, x in self.id_staged.items())
+            text = (f"The aircraft ignores this GCS (ID {self.GCS_ID}), so "
+                    f"GCS FailSafe would not work. Write also sets {ids}.")
+            colour = HIT_GOLD
+        note.setText(text)
+        note.setStyleSheet(f"color: {colour}; font-size: 11px;")
+        note.show()
+        # A word-wrapped label reports a one-line height to its layout, which
+        # then clips it; give it the height its wrapped text really needs.
+        QTimer.singleShot(0, lambda: note.setMinimumHeight(
+            note.heightForWidth(max(note.width(), 200))))
 
     def on_param(self, name, value):
         """A value from the vehicle (refresh or write read-back)."""
+        if name in self.GCS_ID_PARAMS or name == self.GCS_ID_LEGACY:
+            self.id_vehicle[name] = float(value)
+            self._sync_gcs_id()
+            self._update_buttons()
+            return
         if name not in self.PARAMS:
             return
         self.vehicle[name] = float(value)
@@ -6980,9 +7066,29 @@ class FailSafePage(QWidget):
         if staged is not None and abs(staged - float(value)) < 1e-6:
             self.staged.pop(name)       # the write landed
         self._show(name)
+        self._sync_gcs_id()
         self._update_buttons()
 
     def on_read_done(self, missing):
+        thread = self.gcs.mav_thread
+        if self._id_stage:
+            # A follow-up read of the GCS-ID parameters, after the page's own
+            # values: its status line already stands.
+            if (self._id_stage == 1 and "MAV_GCS_SYSID" in missing
+                    and thread is not None):
+                self._id_stage = 2      # before 4.7: one SYSID_MYGCS
+                thread.queue_param_get_many([self.GCS_ID_LEGACY])
+                return
+            self._id_stage = 0
+            self._reading = False
+            self._sync_gcs_id()
+            self._update_buttons()
+            return
+        if thread is not None:
+            # Read separately so a firmware without these names (each costs
+            # a timeout) never holds up the values the operator is looking at.
+            self._id_stage = 1
+            thread.queue_param_get_many(self.GCS_ID_PARAMS)
         missing = [n for n in missing if n in self.PARAMS]
         self.missing.update(missing)
         for name in missing:
@@ -7001,7 +7107,7 @@ class FailSafePage(QWidget):
             f"color: {colour or TEXT_MUTED}; font-size: 11px;")
 
     def _update_buttons(self):
-        n = len(self.staged)
+        n = len(self.staged) + len(self.id_staged)
         self.write_btn.setText(f"Write to Vehicle ({n})" if n else "Write to Vehicle")
         self.write_btn.setEnabled(bool(n))
 
@@ -7023,41 +7129,85 @@ class FailSafePage(QWidget):
         if not hasattr(thread, "queue_param_get_many"):
             thread.queue_param_refresh()
         else:
+            self._reading = True
+            self._id_stage = 0
             thread.queue_param_get_many(self.PARAMS)
         self._set_status("Reading fail-safe settings from the vehicle...")
 
     def write(self):
-        if not self.staged:
+        writes = {**self.staged, **self.id_staged}
+        if not writes:
             return
         thread = self.gcs.mav_thread
         if thread is None or not hasattr(thread, "queue_param_set_many"):
             self._set_status("Not connected - nothing was written", "#E5484D")
             return
+        known = {**self.vehicle, **self.id_vehicle}
         preview = "\n".join(
-            f"  {name} : {self.gcs._fmt_param(self.vehicle.get(name, '?'))}"
+            f"  {name} : {self.gcs._fmt_param(known.get(name, '?'))}"
             f"  ->  {self.gcs._fmt_param(value)}"
-            for name, value in self.staged.items())
+            for name, value in writes.items())
+        why = ""
+        if self.id_staged:
+            why = (f"\n\nThe GCS ID change lets the aircraft hear this GCS "
+                   f"(MAVLink ID {self.GCS_ID}); without it GCS FailSafe "
+                   "cannot work.")
+            if self.GCS_ID_LEGACY in self.id_staged:
+                why += (" This firmware accepts one GCS ID only, so a Mission "
+                        "Planner at ID 255 will no longer count as the GCS.")
         reply = QMessageBox.question(
             self, "Confirm Fail-Safe Write",
-            f"Write {len(self.staged)} fail-safe parameter(s) to the vehicle?"
-            f"\n\n{preview}\n\nThese decide what the aircraft does when it "
-            "loses its battery margin, its radio or this GCS, and take "
+            f"Write {len(writes)} fail-safe parameter(s) to the vehicle?"
+            f"\n\n{preview}{why}\n\nThese decide what the aircraft does when "
+            "it loses its battery margin, its radio or this GCS, and take "
             "effect immediately.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
-        thread.queue_param_set_many(self.staged)
+        if self.id_staged:
+            # The ID on its own first, and the rest only after a heartbeat
+            # has arrived under it. The aircraft counts this GCS as present
+            # from the first heartbeat AFTER the ID change; turning
+            # FS_GCS_ENABL on inside that second (one batch does) made it
+            # declare the GCS lost and RTL on the ground (ArduPlane 4.7 SITL).
+            self._after_ids = dict(self.staged)
+            thread.queue_param_set_many(dict(self.id_staged))
+        else:
+            thread.queue_param_set_many(dict(self.staged))
         self.gcs.log_message(
-            f"Writing {len(self.staged)} fail-safe parameter(s) to vehicle",
+            f"Writing {len(writes)} fail-safe parameter(s) to vehicle",
             "info")
         self._set_status("Writing to the vehicle...")
 
+    # Heartbeats go out once a second; 2.5 s lets at least two reach the
+    # aircraft under the new ID.
+    ID_SETTLE_MS = 2500
+
     def on_write_done(self, written, failures):
-        if not failures and not self.staged:
+        if self._after_ids is not None:
+            rest, self._after_ids = self._after_ids, None
+            if failures or self.id_staged:
+                # Never turn GCS FailSafe on with the aircraft still deaf to
+                # this GCS: it would RTL as soon as it was enabled.
+                self._set_status("The aircraft did not take the GCS ID - "
+                                 "nothing else was written", "#E5484D")
+                return
+            if not rest:
+                self._set_status("GCS ID written and confirmed - the aircraft "
+                                 "now hears this GCS", "#37C871")
+                return
+            self._set_status("GCS ID set - writing the fail-safe values...")
+            thread = self.gcs.mav_thread
+            QTimer.singleShot(self.ID_SETTLE_MS, lambda: thread is not None
+                              and self.gcs.mav_thread is thread
+                              and thread.queue_param_set_many(rest))
+            return
+        if not failures and not self.staged and not self.id_staged:
             self._set_status(f"{written} value(s) written and confirmed by "
                              "the vehicle", "#37C871")
-        elif self.staged:
-            self._set_status(f"{len(self.staged)} value(s) were NOT taken by "
+        elif self.staged or self.id_staged:
+            n = len(self.staged) + len(self.id_staged)
+            self._set_status(f"{n} value(s) were NOT taken by "
                              "the vehicle and are still marked", "#E5484D")
 
 

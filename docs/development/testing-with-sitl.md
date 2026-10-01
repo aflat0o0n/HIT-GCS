@@ -195,6 +195,34 @@ the simulated GPS needed longer to converge — just rerun.
 
 ---
 
+## Fail-safe flight test
+
+[`tools/failsafe_sitl_flight.py`](../../tools/failsafe_sitl_flight.py) flies real
+ArduPlane QuadPlane SITL out of Taxila, about 1.5 km north-east. It sets a fail-safe
+through **Settings → Fail Safe** in the real GCS window, injects that failure, and
+checks that the aircraft switches to RTL by itself and comes home. An observer on
+SERIAL0 (tcp:5760) gives ground truth; the GCS uses SERIAL1 (tcp:5762).
+
+| `SCENARIO` | Page sets | Failure injected |
+| --- | --- | --- |
+| `battery` | Low Battery 11.0 V, Low Timer 5 s, action RTL | `SIM_BATT_VOLTAGE` 10.5 |
+| `radio` | Radio Enabled, FS Pwm 950, FailSafe Long | `SIM_RC_FAIL` 1 (receiver silent) |
+| `gcs` | GCS FailSafe, FailSafe Long | the GCS disconnects |
+
+Start a fresh SITL for each scenario. It needs a battery monitor: put `BATT_MONITOR 4`
+in `failsafe_test.parm`.
+
+```bash
+./arduplane -w --model quadplane --home 33.675,72.95,520,0 \
+    --defaults quadplane.parm,failsafe_test.parm --serial0 tcp:0 --serial1 tcp:2
+SCENARIO=gcs python tools/failsafe_sitl_flight.py
+```
+
+It needs an X display with a window manager, and `xdotool`. Screenshots and
+`report.json` (the checks, the vehicle's messages and the flown track) go to `$OUT_DIR`.
+
+---
+
 ## Full production topology
 
 [`GCS/GCS_launcher.py`](../../GCS/GCS_launcher.py) can bring up the whole stack (router
