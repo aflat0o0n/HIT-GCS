@@ -49,9 +49,8 @@ from PyQt6.QtWidgets import (
     QFormLayout, QGroupBox, QDoubleSpinBox,
 )
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, pyqtSlot, QTimer,
-                          QPointF, QRect, QRectF, QSize, QEvent,
-                          QSettings, QUrl)
-from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon, QShortcut, QKeySequence, QDesktopServices
+                          QPointF, QRect, QRectF, QSize, QEvent)
+from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QImage, QLinearGradient, QRadialGradient, QIcon, QShortcut, QKeySequence
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from pod_features import MT11Features
 from pod_panel import PodSideDock
@@ -7062,175 +7061,6 @@ class FailSafePage(QWidget):
                              "the vehicle and are still marked", "#E5484D")
 
 
-class ElrsPage(QWidget):
-    """The ExpressLRS module's own configuration page, opened by URL.
-
-    An ELRS transmitter or receiver in WiFi mode serves its settings as a
-    web page (http://10.0.0.1 on the module's own "ExpressLRS TX" / "ExpressLRS
-    RX" network, or elrs_tx.local / elrs_rx.local once it has joined the
-    PC's WiFi). Showing that page here, rather than re-implementing it, keeps
-    every option the firmware has - packet rate, telemetry ratio, power,
-    binding phrase, model match - exactly as that firmware version defines
-    it."""
-
-    DEFAULT_URL = "http://10.0.0.1"
-    PRESETS = [("TX / RX hotspot", "http://10.0.0.1"),
-               ("TX on WiFi", "http://elrs_tx.local"),
-               ("RX on WiFi", "http://elrs_rx.local")]
-    SETTINGS_KEY = "elrs/url"
-
-    def __init__(self, gcs):
-        super().__init__()
-        self.gcs = gcs
-        self.view = None            # built on first use: a browser engine
-        self._loaded_once = False   # per open of the popup is not free
-        self._build()
-
-    @staticmethod
-    def _settings():
-        # An INI file on every platform, not the Windows registry: easy to
-        # inspect or reset, and the same on each operator's machine.
-        return QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                         "HIT", "Ground Control Station")
-
-    def _build(self):
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(8)
-
-        heading = QLabel("EXPRESSLRS")
-        heading.setStyleSheet(
-            f"color: {HIT_RED}; font-size: 11px; font-weight: bold;"
-            f" letter-spacing: 1px;")
-        outer.addWidget(heading)
-
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-        lbl = QLabel("URL")
-        lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
-        bar.addWidget(lbl)
-        self.url_edit = QLineEdit(
-            str(self._settings().value(self.SETTINGS_KEY, self.DEFAULT_URL)))
-        self.url_edit.setFixedHeight(28)
-        self.url_edit.setStyleSheet(self.gcs._edit_style())
-        self.url_edit.returnPressed.connect(self.open_url)
-        bar.addWidget(self.url_edit, stretch=1)
-        self.open_btn = self._button("Open", self.open_url)
-        self.reload_btn = self._button("Reload", self.reload)
-        self.browser_btn = self._button("Open in Browser", self.open_external)
-        for btn in (self.open_btn, self.reload_btn, self.browser_btn):
-            bar.addWidget(btn)
-        outer.addLayout(bar)
-
-        presets = QHBoxLayout()
-        presets.setSpacing(6)
-        self.preset_buttons = []
-        for text, url in self.PRESETS:
-            btn = self._button(f"{text}  {url.split('//')[1]}",
-                               lambda checked=False, u=url: self._use_preset(u))
-            btn.setFixedHeight(24)
-            presets.addWidget(btn)
-            self.preset_buttons.append(btn)
-        presets.addStretch()
-        outer.addLayout(presets)
-
-        self.status_label = QLabel(
-            "Put the module in WiFi mode and join its network (\"ExpressLRS TX\""
-            " or \"ExpressLRS RX\", password expresslrs), then press Open.")
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
-        outer.addWidget(self.status_label)
-
-        # The page area: a frame the web view is dropped into on first use.
-        self.view_frame = QFrame()
-        self.view_frame.setObjectName("elrsFrame")
-        self.view_frame.setStyleSheet(
-            f"QFrame#elrsFrame {{ border: 1px solid {PANEL_EDGE};"
-            f" border-radius: 4px; background-color: {PANEL}; }}")
-        self.view_layout = QVBoxLayout(self.view_frame)
-        self.view_layout.setContentsMargins(1, 1, 1, 1)
-        outer.addWidget(self.view_frame, stretch=1)
-
-    def _button(self, text, handler):
-        btn = QPushButton(text)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFixedHeight(28)
-        btn.setStyleSheet(self.gcs._neutral_button_style()
-                          + " QPushButton { padding: 0 10px; }")
-        btn.clicked.connect(handler)
-        return btn
-
-    def _set_status(self, text, colour=None):
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(
-            f"color: {colour or TEXT_MUTED}; font-size: 11px;")
-
-    def _url(self):
-        """The typed address as a URL, or None. Only http(s): this box points
-        at a radio module, and a file:// or javascript: URL typed into it
-        would be a way to run something other than the module's page."""
-        url = QUrl.fromUserInput(self.url_edit.text().strip())
-        if not url.isValid() or url.scheme() not in ("http", "https"):
-            return None
-        return url
-
-    def _use_preset(self, url):
-        self.url_edit.setText(url)
-        self.open_url()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        # Load once when the tab is first shown, so the page is there when
-        # the operator looks; never again behind their back.
-        if not self._loaded_once:
-            self._loaded_once = True
-            QTimer.singleShot(0, self.open_url)
-
-    def _ensure_view(self):
-        if self.view is None:
-            self.view = QWebEngineView()
-            self.view.loadStarted.connect(self._on_load_started)
-            self.view.loadFinished.connect(self._on_load_finished)
-            self.view_layout.addWidget(self.view)
-        return self.view
-
-    def open_url(self):
-        url = self._url()
-        if url is None:
-            self._set_status("Not a web address - enter the module's URL, "
-                             "e.g. http://10.0.0.1", "#E5484D")
-            return
-        self.url_edit.setText(url.toString())
-        self._settings().setValue(self.SETTINGS_KEY, url.toString())
-        self._ensure_view().setUrl(url)
-
-    def reload(self):
-        if self.view is None or self.view.url().isEmpty():
-            self.open_url()
-        else:
-            self.view.reload()
-
-    def open_external(self):
-        url = self._url()
-        if url is None:
-            self._set_status("Not a web address - nothing opened", "#E5484D")
-            return
-        QDesktopServices.openUrl(url)
-
-    def _on_load_started(self):
-        self._set_status(f"Connecting to {self.view.url().toString()} ...")
-
-    def _on_load_finished(self, ok):
-        url = self.view.url().toString()
-        if ok:
-            self._set_status(f"Connected to {url}", "#37C871")
-        else:
-            self._set_status(
-                f"Could not reach {url}. Is the module in WiFi mode, and is "
-                "this PC on its network (\"ExpressLRS TX\" / \"ExpressLRS RX\", "
-                "password expresslrs)?", "#F5A623")
-
-
 class SettingsOverlay(QWidget):
     """Modal Settings popup drawn inside the main window.
 
@@ -7308,8 +7138,6 @@ class SettingsOverlay(QWidget):
         self.side_buttons = []
         self.failsafe_page = FailSafePage(gcs)
         self.add_page("Fail Safe", self.failsafe_page)
-        self.elrs_page = ElrsPage(gcs)
-        self.add_page("ELRS", self.elrs_page)
         self.select_page(0)
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close_overlay,

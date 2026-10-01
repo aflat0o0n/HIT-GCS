@@ -24,8 +24,7 @@ os.makedirs(HERE, exist_ok=True)
 os.environ["PARAM_STATE"] = os.path.join(HERE, "params_state.json")
 sys.path.insert(0, os.path.join(ROOT, "GCS_Project"))
 os.environ.setdefault("QT_SCALE_FACTOR", "1.2")
-import http.server, threading
-from PyQt6.QtCore import QTimer, QPoint, Qt, QSettings
+from PyQt6.QtCore import QTimer, QPoint, Qt
 from PyQt6.QtWidgets import QApplication, QMessageBox
 import gcs_frontend_pyqt6 as g
 
@@ -43,33 +42,6 @@ RESULTS = {}
 def check(key, ok, detail=""):
     RESULTS.setdefault(key, []).append((bool(ok), detail))
     print(("PASS " if ok else "FAIL ") + key + ": " + detail, flush=True)
-
-# Keep the ELRS URL this check stores out of the operator's real settings.
-QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, HERE)
-def settings():
-    return QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
-                     "HIT", "Ground Control Station")
-settings().clear()
-
-# A stand-in for an ExpressLRS module's web page.
-ELRS_HTML = b"""<!doctype html><html><head><title>ExpressLRS</title></head>
-<body style="font-family:sans-serif;background:#fff;margin:24px">
-<h2>ExpressLRS TX</h2><p>Firmware 3.5.3 &middot; 2.4 GHz</p>
-<label>Packet rate <select><option>500Hz</option><option selected>250Hz</option></select></label><br><br>
-<label>Telemetry ratio <select><option selected>1:128</option></select></label><br><br>
-<label>Binding phrase <input value="hit-gcs"></label><br><br>
-<button>Save</button></body></html>"""
-class _Elrs(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.send_header("Content-Type", "text/html")
-        self.end_headers(); self.wfile.write(ELRS_HTML)
-    def log_message(self, *a): pass
-elrs_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Elrs)
-threading.Thread(target=elrs_srv.serve_forever, daemon=True).start()
-ELRS_URL = f"http://127.0.0.1:{elrs_srv.server_address[1]}"
-settings().setValue("elrs/url", ELRS_URL)
-opened_external = []
-g.QDesktopServices.openUrl = lambda url: opened_external.append(url.toString()) or True
 
 app = QApplication(sys.argv)
 win = g.GroundControlStation()
@@ -157,9 +129,8 @@ win.resize(1300, 820); pump(0.8)
 
 # ---- d. side panel -------------------------------------------------------
 ov = overlay()
-check("d", ov.pages.currentWidget() is ov.failsafe_page
-      and [b.text() for b in ov.side_buttons] == ["Fail Safe", "ELRS"],
-      f"tabs {[b.text() for b in ov.side_buttons]}, Fail Safe selected by default")
+check("d", ov.pages.currentWidget() is ov.failsafe_page and len(ov.side_buttons) == 1
+      and ov.side_buttons[0].text() == "Fail Safe", "Fail Safe selected by default")
 xclick(*gpt(ov.side_buttons[0]))
 check("d", ov.pages.currentWidget() is ov.failsafe_page and ov.failsafe_page.isVisible(),
       "real click on the Fail Safe tab shows the page")
@@ -186,60 +157,6 @@ check("f", closed(), "click outside (below panel, over the map) closes")
 xclick(*gpt(sb)); ov = overlay()
 xclick(*gpt(ov.panel, QPoint(ov.panel.width() - 40, ov.panel.height() - 80)))
 check("f", not closed(), "click INSIDE the panel does not close")
-xclick(*gpt(ov.close_btn))
-
-# ---- ELRS tab: the module's web page by URL ------------------------------
-def wait_load(page, sec=10):
-    end = time.time() + sec
-    while time.time() < end and page.status_label.text().startswith(("Connecting", "Put the")):
-        pump(0.2)
-    pump(0.5)
-
-xclick(*gpt(sb)); ov = overlay(); el = ov.elrs_page
-check("g", el.view is None, "no web view built until the ELRS tab is shown")
-xclick(*gpt(ov.side_buttons[1]))
-check("g", ov.pages.currentWidget() is el, "real click on the ELRS tab shows the page")
-wait_load(el)
-check("g", el.url_edit.text().rstrip("/") == ELRS_URL and el.view.title() == "ExpressLRS"
-      and el.status_label.text().startswith("Connected"),
-      f"saved URL loaded on first show: '{el.url_edit.text()}', title '{el.view.title()}', "
-      f"status '{el.status_label.text()}'")
-shot(os.path.join(HERE, "shot_elrs.png"))
-# no scheme typed: still http
-xclick(*gpt(el.url_edit)); xkey("ctrl+a")
-subprocess.run(["xdotool", "type", "--delay", "30", ELRS_URL.split("//")[1]]); xkey("Return")
-wait_load(el)
-check("g", el.url_edit.text().startswith("http://") and el.view.title() == "ExpressLRS",
-      f"bare host:port typed -> '{el.url_edit.text()}', title '{el.view.title()}'")
-# unreachable
-xclick(*gpt(el.url_edit)); xkey("ctrl+a")
-subprocess.run(["xdotool", "type", "--delay", "30", "http://127.0.0.1:1"]); xkey("Return")
-wait_load(el, 15)
-check("g", el.status_label.text().startswith("Could not reach"),
-      f"unreachable URL: '{el.status_label.text()[:70]}...'")
-# not a web address: refused, nothing loaded
-before = el.view.url().toString()
-xclick(*gpt(el.url_edit)); xkey("ctrl+a")
-subprocess.run(["xdotool", "type", "--delay", "30", "file:///etc/passwd"]); xkey("Return")
-check("g", el.status_label.text().startswith("Not a web address") and el.view.url().toString() == before,
-      f"file:// refused: '{el.status_label.text()}', view still on {el.view.url().toString()}")
-# preset fills the box
-xclick(*gpt(el.preset_buttons[0]))
-check("g", el.url_edit.text().rstrip("/") == "http://10.0.0.1", f"preset -> '{el.url_edit.text()}'")
-# open in the system browser
-xclick(*gpt(el.url_edit)); xkey("ctrl+a")
-subprocess.run(["xdotool", "type", "--delay", "30", ELRS_URL]); xkey("Return"); wait_load(el)
-xclick(*gpt(el.browser_btn))
-check("g", opened_external and opened_external[-1].rstrip("/") == ELRS_URL,
-      f"Open in Browser -> {opened_external}")
-# clicks inside the web page and Esc from inside it
-xclick(*gpt(el.view, QPoint(60, 60)))
-check("f", not closed(), "click inside the ELRS web page does not close")
-xkey("Escape")
-check("f", closed(), "Esc closes with focus inside the ELRS web page")
-# the URL is remembered
-xclick(*gpt(sb)); ov = overlay(); el = ov.elrs_page
-check("g", el.url_edit.text().rstrip("/") == ELRS_URL, f"reopened: URL box shows '{el.url_edit.text()}'")
 xclick(*gpt(ov.close_btn))
 
 # ---- e. connect and exercise every control ---------------------------------
