@@ -90,11 +90,11 @@ sg, dg, lg, vg = (w.mapTo(win, QPoint(0, 0)) for w in (sb, data_btn, log_btn, su
 check("a", sb.isVisible() and sb.parentWidget() is data_btn.parentWidget()
       and sb.text() == "" and not sb.icon().isNull() and sb.toolTip() == "Settings"
       and abs((sg.y() + sb.height() / 2) - (dg.y() + data_btn.height() / 2)) <= 1
-      and lg.x() + log_btn.width() <= sg.x() < vg.x(),
+      and lg.x() + log_btn.width() <= vg.x() and vg.x() + survey.width() <= sg.x(),
       f"gear icon (no text, tooltip '{sb.toolTip()}') at x={sg.x()} {sb.width()}x{sb.height()}, "
       f"centred on the tab row (Data centre y={dg.y() + data_btn.height() / 2:.0f}, "
-      f"gear centre y={sg.y() + sb.height() / 2:.0f}), after Log (ends x={lg.x() + log_btn.width()}), "
-      f"before Aerial Survey (x={vg.x()})")
+      f"gear centre y={sg.y() + sb.height() / 2:.0f}), order Log (ends x={lg.x() + log_btn.width()}) "
+      f"-> Aerial Survey (x={vg.x()}..{vg.x() + survey.width()}) -> gear")
 
 def overlay():
     return win._settings_overlay

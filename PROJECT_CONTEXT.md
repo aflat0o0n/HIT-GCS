@@ -474,7 +474,7 @@ Title `HIT - Ground Control Station`, 1300×820. Structure:
 │ logo | HEAVY INDUSTRIES TAXILA / red rule / "Ground Control Station"     │
 │                          Type ▾ | [COM+Baud | IP+Port] | Day/Night       │
 ├ tab bar (44 px) ────────────────────────────────────────────────────────┤
-│ Data  Plan  Parameter  Log  ⚙          ● status | Connect | Arm         │
+│ Data  Plan  Parameter  Log  ⌖ ⚙        ● status | Connect | Arm         │
 ├ main stack ─────────────────────────────────────────────────────────────┤
 │ ┌ Actions (150) ┐  ┌ MapOverlayContainer ────────────────────────────┐   │
 │ │ Takeoff [alt] │  │  map (full width)                               │   │
@@ -500,8 +500,8 @@ Defaults: TCP `127.0.0.1:5762` (Mission Planner SITL), serial `COM3` @ 57600.
 for network.
 
 **Settings** (`settings_btn`) is an icon-only gear (`settings_icon()`, painted, not the
-U+2699 glyph) straight after the Log tab and before the Aerial Survey button, sized and
-styled like that button; `_style_settings_button()` turns it gold while the popup is
+U+2699 glyph) straight after the Aerial Survey button, which follows the Log tab, sized
+and styled like that button; `_style_settings_button()` turns it gold while the popup is
 open. `open_settings()` builds a fresh `SettingsOverlay` each time: a child
 widget covering the whole main window (dimmed backdrop, painted in `paintEvent`) with a
 centred panel at `FRACTION = 0.70` of the window, minimum `MIN_W x MIN_H` (620 x 480),

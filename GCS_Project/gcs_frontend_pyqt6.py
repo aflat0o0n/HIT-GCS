@@ -7761,18 +7761,6 @@ class GroundControlStation(QMainWindow):
             layout.addWidget(btn)
             self.tab_buttons.append(btn)
 
-        # Settings: a gear beside the tabs, since it opens a page the way
-        # they open windows. Icon-only, sized and styled like the Aerial
-        # Survey button next to it.
-        self.settings_btn = QPushButton()
-        self.settings_btn.setIconSize(QSize(18, 18))
-        self.settings_btn.setFixedSize(FIELD_H + 6, FIELD_H + 6)
-        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.settings_btn.setToolTip("Settings")
-        self.settings_btn.clicked.connect(self.open_settings)
-        self._style_settings_button(open_=False)
-        layout.addSpacing(6)
-        layout.addWidget(self.settings_btn)
 
         # Aerial Survey: icon-only button (no extra tab/screen) that opens
         # the roll/pitch/yaw -> ground-target dialog and drops a marker.
@@ -7788,6 +7776,17 @@ class GroundControlStation(QMainWindow):
         self.aerial_survey_btn.clicked.connect(self.open_aerial_survey_dialog)
         layout.addSpacing(10)
         layout.addWidget(self.aerial_survey_btn)
+        # Settings: a gear after the Aerial Survey button, ending the
+        # navigation group. Icon-only, sized and styled like that button.
+        self.settings_btn = QPushButton()
+        self.settings_btn.setIconSize(QSize(18, 18))
+        self.settings_btn.setFixedSize(FIELD_H + 6, FIELD_H + 6)
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.setToolTip("Settings")
+        self.settings_btn.clicked.connect(self.open_settings)
+        self._style_settings_button(open_=False)
+        layout.addSpacing(6)
+        layout.addWidget(self.settings_btn)
 
         layout.addStretch()
 

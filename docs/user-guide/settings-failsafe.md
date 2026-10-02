@@ -1,7 +1,7 @@
 # Settings and Fail Safe
 
-**Settings** is the gear icon on the header row, right after the **Data · Plan ·
-Parameter · Log** tabs (hover it for the "Settings" tooltip). It turns gold while the
+**Settings** is the gear icon on the header row, after the **Data · Plan · Parameter ·
+Log** tabs and the Aerial Survey button (hover it for the "Settings" tooltip). It turns gold while the
 popup is open. The popup opens over the main window; the window behind it dims and
 cannot be clicked until the popup is closed.
 
