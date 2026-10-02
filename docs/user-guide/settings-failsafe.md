@@ -1,8 +1,9 @@
 # Settings and Fail Safe
 
-**Settings** is the last item on the header row, in the far-right corner past
-Connect and Arm. It opens a popup over the main window; the window behind it dims
-and cannot be clicked until the popup is closed.
+**Settings** is the gear icon on the header row, right after the **Data · Plan ·
+Parameter · Log** tabs (hover it for the "Settings" tooltip). It turns gold while the
+popup is open. The popup opens over the main window; the window behind it dims and
+cannot be clicked until the popup is closed.
 
 - The popup is about 70% of the window's width and height (never smaller than
   620 x 480, and never larger than the window) and stays centred through every

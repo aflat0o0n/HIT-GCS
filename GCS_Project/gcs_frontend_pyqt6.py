@@ -4202,6 +4202,36 @@ def aerial_survey_icon(size=20):
     painter.end()
     return QIcon(pm)
 
+def settings_icon(size=20, colour=None):
+    """Drawn gear for the Settings header button. Painted rather than the
+    U+2699 glyph, which some Windows fonts lack or draw as a colour emoji."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c = size / 2.0
+    teeth = 8
+    outer, root, hole = size * 0.47, size * 0.34, size * 0.15
+    gear = QPainterPath()
+    pts = []
+    for i in range(teeth * 2):
+        # each tooth is a flat top over a third of its pitch, then a root
+        a0 = math.pi * 2 * i / (teeth * 2)
+        r = outer if i % 2 == 0 else root
+        for da in (-0.17, 0.17):
+            a = a0 + da * (math.pi * 2 / (teeth * 2)) * 1.6
+            pts.append(QPointF(c + r * math.cos(a), c + r * math.sin(a)))
+    gear.addPolygon(QPolygonF(pts))
+    gear.closeSubpath()
+    gear.addEllipse(QPointF(c, c), hole, hole)
+    gear.setFillRule(Qt.FillRule.OddEvenFill)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(QColor(colour or TEXT_MUTED)))
+    painter.drawPath(gear)
+    painter.end()
+    return QIcon(pm)
+
+
 # Flags shared by every sub-window (Plan / Parameter / Log). Deliberately NOT
 # Qt::Tool and deliberately UNPARENTED at construction: a tool window, or a
 # window owned by the main window, is skipped by the Windows taskbar, so it
@@ -7731,6 +7761,19 @@ class GroundControlStation(QMainWindow):
             layout.addWidget(btn)
             self.tab_buttons.append(btn)
 
+        # Settings: a gear beside the tabs, since it opens a page the way
+        # they open windows. Icon-only, sized and styled like the Aerial
+        # Survey button next to it.
+        self.settings_btn = QPushButton()
+        self.settings_btn.setIconSize(QSize(18, 18))
+        self.settings_btn.setFixedSize(FIELD_H + 6, FIELD_H + 6)
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.setToolTip("Settings")
+        self.settings_btn.clicked.connect(self.open_settings)
+        self._style_settings_button(open_=False)
+        layout.addSpacing(6)
+        layout.addWidget(self.settings_btn)
+
         # Aerial Survey: icon-only button (no extra tab/screen) that opens
         # the roll/pitch/yaw -> ground-target dialog and drops a marker.
         self.aerial_survey_btn = QPushButton()
@@ -7872,18 +7915,6 @@ class GroundControlStation(QMainWindow):
         btn_widget.setLayout(btn_col)
         btn_widget.setFixedSize(BTN_W, ACTION_H)
         layout.addWidget(btn_widget)
-
-        # ---- Settings ------------------------------------------------
-        # The far corner. It opens a page and changes nothing on its own,
-        # so it is the safe thing to land on when the cursor is thrown at
-        # the edge; Arm keeps a gap on both sides.
-        layout.addSpacing(14)
-        self.settings_btn = QPushButton("Settings")
-        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.settings_btn.setFixedHeight(64)
-        self.settings_btn.setStyleSheet(self._tab_button_style(active=False))
-        self.settings_btn.clicked.connect(self.open_settings)
-        layout.addWidget(self.settings_btn)
 
         self._on_conn_type_changed(self.conn_type_combo.currentIndex())
         return header
@@ -9722,15 +9753,24 @@ class GroundControlStation(QMainWindow):
         self._settings_overlay = SettingsOverlay(self)
         self._settings_overlay.closed.connect(self._on_settings_closed)
         self._settings_overlay.open_overlay()
-        self.settings_btn.setStyleSheet(
-            self._tab_button_style(active=False, open_window=True))
+        self._style_settings_button(open_=True)
+
+    def _style_settings_button(self, open_):
+        """Gold while the popup is up, the same mark a tab gets while its
+        window is open."""
+        self.settings_btn.setIcon(settings_icon(
+            18, HIT_GOLD if open_ else TEXT_MUTED))
+        style = self._neutral_button_style()
+        if open_:
+            style += (f"QPushButton {{ border: 1px solid {HIT_GOLD}; }}")
+        self.settings_btn.setStyleSheet(style)
 
     def _on_settings_closed(self):
         overlay, self._settings_overlay = self._settings_overlay, None
         if overlay is not None:
             overlay.deleteLater()
         if hasattr(self, "settings_btn"):
-            self.settings_btn.setStyleSheet(self._tab_button_style(active=False))
+            self._style_settings_button(open_=False)
 
     def on_param_get_done(self, missing):
         if self._settings_overlay is not None:

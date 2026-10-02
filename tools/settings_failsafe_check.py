@@ -84,16 +84,17 @@ pump(0.5)
 
 # ---- a. button placement ------------------------------------------------
 sb = win.settings_btn
-data_btn, plan_btn = win.tab_buttons[0], win.tab_buttons[1]
-sg = sb.mapTo(win, QPoint(0, 0)); dg = data_btn.mapTo(win, QPoint(0, 0)); pg = plan_btn.mapTo(win, QPoint(0, 0))
-ag = win.arm_btn.mapTo(win, QPoint(0, 0))
-header = sb.parentWidget()
-right_gap = header.width() - (sb.geometry().right() + 1)
+data_btn, log_btn = win.tab_buttons[0], win.tab_buttons[3]
+survey = win.aerial_survey_btn
+sg, dg, lg, vg = (w.mapTo(win, QPoint(0, 0)) for w in (sb, data_btn, log_btn, survey))
 check("a", sb.isVisible() and sb.parentWidget() is data_btn.parentWidget()
+      and sb.text() == "" and not sb.icon().isNull() and sb.toolTip() == "Settings"
       and abs((sg.y() + sb.height() / 2) - (dg.y() + data_btn.height() / 2)) <= 1
-      and sg.x() > ag.x() and right_gap <= 16,
-      f"settings x={sg.x()} y={sg.y()} h={sb.height()}, Data y={dg.y()}, Plan y={pg.y()}, "
-      f"arm x={ag.x()}, gap to right edge={right_gap}px (header margin 14), header w={header.width()}")
+      and lg.x() + log_btn.width() <= sg.x() < vg.x(),
+      f"gear icon (no text, tooltip '{sb.toolTip()}') at x={sg.x()} {sb.width()}x{sb.height()}, "
+      f"centred on the tab row (Data centre y={dg.y() + data_btn.height() / 2:.0f}, "
+      f"gear centre y={sg.y() + sb.height() / 2:.0f}), after Log (ends x={lg.x() + log_btn.width()}), "
+      f"before Aerial Survey (x={vg.x()})")
 
 def overlay():
     return win._settings_overlay
