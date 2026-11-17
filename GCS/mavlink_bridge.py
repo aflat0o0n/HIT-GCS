@@ -94,16 +94,35 @@ GCS_SOURCE_SYSTEM = int(os.environ.get("GCS_SOURCE_SYSTEM", "254"))
 
 # MAV_TYPE -> human vehicle family (a QuadPlane reports FIXED_WING;
 # confirm VTOL capability via the Q_ENABLE parameter after connecting)
+#
+# The GUI chooses its VTOL or Copter interface from this, and refuses flight
+# commands whose interface does not match it - so every multirotor frame
+# ArduCopter can report has to be here. One missing (a hexa reported as
+# "type_13") would leave a real copter with no interface allowed to fly it.
 _VEHICLE_FAMILY = {
     1:  "plane",       # MAV_TYPE_FIXED_WING (incl. QuadPlane)
     2:  "copter",      # MAV_TYPE_QUADROTOR
+    3:  "copter",      # MAV_TYPE_COAXIAL
+    4:  "copter",      # MAV_TYPE_HELICOPTER (ArduCopter heli: Copter modes)
     13: "copter",      # MAV_TYPE_HEXAROTOR
     14: "copter",      # MAV_TYPE_OCTOROTOR
+    15: "copter",      # MAV_TYPE_TRICOPTER
+    29: "copter",      # MAV_TYPE_DODECAROTOR
+    35: "copter",      # MAV_TYPE_DECAROTOR
+    43: "copter",      # MAV_TYPE_GENERIC_MULTIROTOR
     19: "vtol",        # MAV_TYPE_VTOL_TAILSITTER_DUOROTOR
     20: "vtol",        # MAV_TYPE_VTOL_TAILSITTER_QUADROTOR
     21: "vtol",        # MAV_TYPE_VTOL_TILTROTOR
     22: "vtol",        # MAV_TYPE_VTOL_FIXEDROTOR
+    23: "vtol",        # MAV_TYPE_VTOL_TAILSITTER
+    24: "vtol",        # MAV_TYPE_VTOL_TILTWING
+    25: "vtol",        # MAV_TYPE_VTOL_RESERVED5
 }
+
+
+def vehicle_family(mav_type):
+    """The family name for a HEARTBEAT's MAV_TYPE ("type_<n>" if unknown)."""
+    return _VEHICLE_FAMILY.get(mav_type, f"type_{mav_type}")
 _VTOL_STATE_NAMES = {0: "undefined", 1: "transition_to_fw",
                      2: "transition_to_mc", 3: "mc", 4: "fw"}
 _GPS_FIX_NAMES = {0: "NO_GPS", 1: "NO_FIX", 2: "2D_FIX", 3: "3D_FIX",
@@ -254,6 +273,8 @@ class Bridge:
             "satellites": 0, "hdop": 99.99,
             "ekf_ok": False, "ekf_flags": 0,
             "vehicle": None,          # "copter" | "plane" | "vtol"
+            "mav_type": None,         # raw HEARTBEAT.type behind "vehicle"
+            "sysid": None,            # the vehicle's MAVLink system ID
             "vtol_state": None,       # "mc" | "fw" | "transition_*"
             "landed_state": None,     # 1 on ground, 2 in air (EXT_SYS_STATE)
             "current_wp": 0, "wp_dist": 0.0,
@@ -289,6 +310,19 @@ class Bridge:
                 f"No heartbeat on '{connection}'. Check the port/address, "
                 "baud rate, and that the FC is powered.")
         self.state["last_heartbeat"] = time.time()   # wait_heartbeat saw one
+        # Identify the vehicle from the heartbeat that opened the link. The
+        # Bridge object outlives a reconnect, so without this the previous
+        # vehicle's type would stand until the RX loop's first heartbeat -
+        # and a different airframe on the same port would briefly be
+        # reported as the old one.
+        self.state["sysid"] = self.master.target_system
+        if getattr(hb, "type", None) not in (None,
+                                             mavutil.mavlink.MAV_TYPE_GCS):
+            self.state["mav_type"] = hb.type
+            self.state["vehicle"] = vehicle_family(hb.type)
+        else:
+            self.state["mav_type"] = None
+            self.state["vehicle"] = None
         # After the heartbeat identifies the vehicle's peer, pin outgoing
         # packets to it so shared-port UDP doesn't send every command twice
         # (the other cause of MAV_MISSION_INVALID_SEQUENCE on mission upload).
@@ -371,8 +405,9 @@ class Bridge:
                 if armed != self.state["armed"]:      # arm/disarm edge
                     self._log_start() if armed else self._log_stop()
                 self.state["armed"] = armed
-                self.state["vehicle"] = _VEHICLE_FAMILY.get(msg.type,
-                                                            f"type_{msg.type}")
+                self.state["vehicle"] = vehicle_family(msg.type)
+                self.state["mav_type"] = msg.type
+                self.state["sysid"] = msg.get_srcSystem()
                 self.state["last_heartbeat"] = time.time()
             elif t == "GLOBAL_POSITION_INT":
                 self.state["lat"] = msg.lat / 1e7

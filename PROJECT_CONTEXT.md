@@ -240,13 +240,20 @@ A `QThread` that owns a `Bridge`, polls `snapshot()` at **10 Hz**, and emits onl
 
 ### Queue API (thread-safe; the GUI calls these from the UI thread)
 
-`queue_arm(bool)` · `queue_set_mode(int)` · `queue_takeoff(float)` ·
-`queue_goto(lat, lon, alt)` · `queue_set_home(lat, lon, alt)` ·
+`queue_arm(bool, interface=None)` · `queue_set_mode(int, interface=None)` ·
+`queue_takeoff(float, interface=None)` · `queue_goto(lat, lon, alt, interface=None)` ·
+`queue_set_home(lat, lon, alt)` ·
 `queue_mission_upload(list)` · `queue_mission_download()` · `queue_mission_clear()` ·
 `queue_param_refresh()` · `queue_param_get_many(names)` · `queue_param_set(name, value)` · `stop()`
 
 Commands go into a `queue.Queue` and are executed by `_process_command_queue()` at the
 top of each 10 Hz tick, dispatched to `_do_*` handlers.
+
+`interface` (`"vtol"` / `"copter"`) names the GUI interface a flight command was built
+for. `_interface_refusal()` re-checks it against `bridge.state["vehicle"]` **at send
+time** (via `interface_for_vehicle()`: plane/vtol → `"vtol"`, copter → `"copter"`,
+anything else → `None`) and refuses with a `status` line on a mismatch. Disarm is
+never refused. `None` skips the check.
 
 ### Telemetry dict keys (the exact contract `update_telemetry` reads)
 
@@ -258,6 +265,9 @@ roll, pitch, heading  float degrees
 wind_speed, wind_dir  float
 vtol_state  int 0-4 (MAV_VTOL_STATE)
 mode        str      armed        bool
+vehicle     str Bridge family ("plane"|"vtol"|"copter"|"type_<n>") or None
+sysid, mav_type  int — vehicle identity (same aircraft vs a different one)
+climb       float m/s (VFR_HUD)   throttle     int percent
 home_lat, home_lon, home_alt   float or None
 lat, lon    float (only when a fix exists)
 alt         float relative        alt_amsl     float or None
@@ -316,6 +326,12 @@ names (0 MANUAL … 25 LOITER_ALT_QLAND). `FLIGHT_MODE_NUMBERS` is the reverse.
 `MODE_LIST = ["QSTABILIZE","MANUAL","GUIDED","CRUISE","AUTO"]` is what the Flight Modes
 panel shows. **QuadPlane mode numbering is completely different from Copter's** — do not
 substitute Copter tables.
+
+`COPTER_MODES` / `COPTER_MODE_NUMBERS` / `COPTER_MODE_LIST` are the ArduCopter
+equivalents for the Copter interface. `VEHICLE_PROFILES["vtol"|"copter"]` ties each
+interface to its mode table, mode list, display names, Actions rows and map glyph
+(`assets/vtol.svg` / `assets/copter.svg`). Always resolve a mode through the profile of
+the interface whose button was pressed, never through a global table.
 
 ### 6.2 The map layer (Leaflet in QWebEngineView)
 
@@ -527,6 +543,28 @@ hard-coded ArduPlane lists, because `param_meta.json` carries the Sub list for t
 
 Street/satellite switching lives **on the map** (a Leaflet control), not in the header,
 so there is one control that can never disagree with the map.
+
+**Vehicle interface selector** (`_build_vehicle_selector`, left of the connection
+cluster): a segmented `VTOL | Copter / Drone` pair (`vehicle_buttons`), an `AUTO` button
+(`vehicle_auto_btn`) and a detection line (`vehicle_status_label`). Three state fields:
+`detected_vehicle_type` (`"vtol"|"copter"|"unsupported"|None`, from telemetry `vehicle`,
+authoritative for commands), `selected_interface` (`"vtol"|"copter"`, what is displayed)
+and `selection_mode` (`"auto"|"manual"`). `_on_vehicle_identity()` re-detects on every
+identity change: auto → show the detected interface; manual → kept only while
+`(sysid, mav_type)` equals `_manual_vehicle_id` (the vehicle the click was made on),
+otherwise back to auto. `_reset_connection_ui()` → `_clear_vehicle_detection()` clears
+detection on link loss but keeps the manual choice for a re-dial of the same aircraft.
+`_set_interface()` → `_apply_interface_widgets()` swaps `actions_panels[p]` /
+`modes_panels[p]` (the corner toggles are shared), `flight_boxes[p]`
+(`MapOverlayContainer.set_flight_box`), `takeoff_alt_edit`, the horizon's `profile`, and
+the map glyph (`map_glyph()`: the detected vehicle when known, else the interface).
+`_refresh_vehicle_selector()` is the single place that styles the selector, shows the
+amber `interface_banner` (`MapOverlayContainer.set_warning_banner`) and applies
+`_apply_flight_control_lock()`. While `interface_mismatch()`, the displayed
+interface's buttons and Arm are disabled (Disarm never is), and every sender
+(`set_flight_mode`, `send_takeoff`, `_send_goto`, `send_arm`, `FailSafePage.write`) goes
+through `flight_command_allowed()` first and passes `interface=` to the queue for the
+send-time re-check. Acceptance test: `tools/vehicle_selector_check.py`.
 
 ### 6.8 Event log
 
@@ -867,6 +905,11 @@ command results (Bridge)     → {"accepted": bool, "result": str}
    server — in that order.
 10. **Optional backend capabilities are `hasattr`-guarded** (`mission_cleared`,
     `home_position`), so an older `mavlink_thread.py` still runs.
+11. **The detected vehicle is authoritative for flight commands.** The VTOL / Copter
+    selector changes the display only; it never writes to the flight controller. A
+    command from an interface that does not match the connected vehicle is refused in
+    the GUI (`flight_command_allowed`) and again at send time in `mavlink_thread`.
+    Disarm is never blocked.
 
 ---
 

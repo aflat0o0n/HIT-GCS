@@ -27,6 +27,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ### User guide
 - [Connections](user-guide/connections.md) — Serial, TCP, and UDP links; SITL and
   real radios.
+- [Vehicle selector](user-guide/vehicle-selector.md) — the VTOL / Copter interface
+  switch, automatic vs manual selection, and the preview lock.
 - [Flight control](user-guide/flight-control.md) — arm, modes, takeoff, go-to, RTL,
   land, VTOL transition, and safety checks.
 - [Mission planning](user-guide/mission-planning.md) — waypoints, upload / download,

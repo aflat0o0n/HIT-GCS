@@ -55,6 +55,10 @@ Once the window opens, press **Connect** and choose your link:
 - **Live telemetry HUD** — synthetic attitude indicator (artificial horizon) with
   speed/altitude tapes, compass strip, wind arrow, battery, GPS fix / satellites /
   HDOP, EKF health, and VTOL state, all updated at 10 Hz.
+- **VTOL / Copter interfaces** — a header selector switches between the VTOL
+  (QuadPlane) and Copter / Drone interfaces. It follows the connected vehicle
+  automatically, and a manual choice that does not match the vehicle is a locked
+  preview (see [Vehicle selector](docs/user-guide/vehicle-selector.md)).
 - **Flight control** — Arm / Disarm (with pre-arm safety checks), flight-mode
   switching, Takeoff, **right-click "Go to this position"**, RTL, Land, Pause /
   Resume, change speed / altitude, Set Home, and VTOL transition.

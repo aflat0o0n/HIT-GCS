@@ -9,7 +9,9 @@ public contract is IDENTICAL, so the GUI is unchanged:
               mission_cleared(bool),
               param_received(str, float), home_position(float,float,float),
               param_write_progress(int, int, str), param_write_done(int, list)
-    methods : queue_arm, queue_set_mode, queue_takeoff,
+    methods : queue_arm, queue_set_mode, queue_takeoff, queue_goto
+              (each takes an optional interface= "vtol" / "copter", checked
+              against the connected vehicle before anything is sent),
               queue_mission_upload, queue_mission_download,
               queue_mission_clear,
               queue_param_refresh, queue_param_set, queue_param_set_many,
@@ -64,6 +66,25 @@ _VTOL_STATE_NUM = {"undefined": 0, "transition_to_fw": 1,
 # a defined centre point, and the distance to that centre is real.
 _NAV_MODES = frozenset({"AUTO", "GUIDED", "RTL", "QRTL",
                         "LOITER", "TAKEOFF", "LOITER_TO_QLAND"})
+# The same idea for ArduCopter. Copter LOITER holds the current position
+# (like QLOITER), so it is left out here even though Plane's is in.
+_COPTER_NAV_MODES = frozenset({"AUTO", "GUIDED", "RTL", "SMART_RTL",
+                               "AUTO_RTL"})
+
+
+# Which GCS interface flies which vehicle family. The Bridge reports the
+# family from HEARTBEAT.type; the GUI shows a VTOL or a Copter interface.
+# A QuadPlane usually reports MAV_TYPE_FIXED_WING ("plane"), and plain
+# ArduPlane speaks the same mode table, so both belong to the VTOL side.
+# Anything else (rover, sub, an unknown type) has no interface here, and no
+# interface may send it flight commands.
+INTERFACE_FOR_FAMILY = {"plane": "vtol", "vtol": "vtol", "copter": "copter"}
+INTERFACE_NAMES = {"vtol": "VTOL", "copter": "Copter"}
+
+
+def interface_for_vehicle(family):
+    """"vtol" / "copter" for a Bridge vehicle family, None if neither."""
+    return INTERFACE_FOR_FAMILY.get(family)
 
 
 def _distance_m(lat, lon, home_lat, home_lon):
@@ -154,18 +175,47 @@ class MavlinkThread(QThread):
     def queue_param_set(self, name, value):
         self.command_queue.put(("set_param", (name, value)))
 
-    def queue_arm(self, arm):
-        self.command_queue.put(("set_arm", bool(arm)))
+    # Flight commands take the GUI interface ("vtol" / "copter") they were
+    # built for. Mode numbers in particular mean different things to Plane
+    # and Copter firmware (Plane 20 is QLAND, Copter 20 is GUIDED_NOGPS),
+    # so the command is re-checked HERE, against the vehicle the Bridge
+    # identified at the moment it is sent, not just in the GUI when the
+    # button was pressed. The connected vehicle stays authoritative even if
+    # the GUI's idea of it is a tick stale. interface=None skips the check
+    # (callers that predate the interface selector).
+    def queue_arm(self, arm, interface=None):
+        self.command_queue.put(("set_arm", (bool(arm), interface)))
 
-    def queue_set_mode(self, mode_number):
-        self.command_queue.put(("set_mode", mode_number))
+    def queue_set_mode(self, mode_number, interface=None):
+        self.command_queue.put(("set_mode", (mode_number, interface)))
 
-    def queue_takeoff(self, altitude):
-        self.command_queue.put(("takeoff", float(altitude)))
+    def queue_takeoff(self, altitude, interface=None):
+        self.command_queue.put(("takeoff", (float(altitude), interface)))
 
-    def queue_goto(self, lat, lon, alt):
+    def queue_goto(self, lat, lon, alt, interface=None):
         """Fly to a position in GUIDED (right-click 'Go to this position')."""
-        self.command_queue.put(("goto", (float(lat), float(lon), float(alt))))
+        self.command_queue.put(
+            ("goto", (float(lat), float(lon), float(alt), interface)))
+
+    def _interface_refusal(self, interface, what):
+        """None if `what` may go to the connected vehicle from `interface`,
+        else the refusal text (already emitted on status)."""
+        if interface is None:
+            return None
+        family = self.bridge.state.get("vehicle")
+        actual = interface_for_vehicle(family)
+        if actual == interface:
+            return None
+        shown = INTERFACE_NAMES.get(interface, interface)
+        if actual is None:
+            text = (f"{what} refused: connected vehicle "
+                    f"({family or 'not identified'}) is not supported by the "
+                    f"{shown} interface")
+        else:
+            text = (f"{what} refused: {shown} command, but the connected "
+                    f"vehicle is a {INTERFACE_NAMES[actual]}")
+        self.status.emit(text)
+        return text
 
     def queue_set_home(self, lat, lon, alt):
         """Set the vehicle's home to an explicit position (Plan screen).
@@ -263,6 +313,15 @@ class MavlinkThread(QThread):
             "vtol_state": _VTOL_STATE_NUM.get(vtol, 0),
             "mode": snap["mode"],
             "armed": snap["armed"],
+            # Vehicle identity, for the GUI's VTOL / Copter interface
+            # selection. sysid + mav_type tell a re-dial of the SAME
+            # aircraft from a different one arriving on the port.
+            "vehicle": snap.get("vehicle"),
+            "mav_type": snap.get("mav_type"),
+            "sysid": snap.get("sysid"),
+            # Copter dashboard: vertical speed and throttle (VFR_HUD).
+            "climb": round(snap.get("climb") or 0.0, 1),
+            "throttle": snap.get("throttle"),
             "home_lat": snap["home_lat"],
             "home_lon": snap["home_lon"],
             "home_alt": snap["home_alt"],
@@ -290,8 +349,10 @@ class MavlinkThread(QThread):
         # Distance to the active waypoint, only while a leg is actually
         # being flown (see _NAV_MODES).
         wp_dist = snap.get("wp_dist")
+        nav_modes = (_COPTER_NAV_MODES if snap.get("vehicle") == "copter"
+                     else _NAV_MODES)
         out["wp_dist"] = (round(wp_dist, 0)
-                          if snap["mode"] in _NAV_MODES and wp_dist else None)
+                          if snap["mode"] in nav_modes and wp_dist else None)
 
         lat, lon, alt = snap["lat"], snap["lon"], snap["alt_rel"]
         if lat or lon:
@@ -353,11 +414,11 @@ class MavlinkThread(QThread):
                 elif cmd == "set_param":
                     self._do_set_param(*payload)
                 elif cmd == "set_arm":
-                    self._do_set_arm(payload)
+                    self._do_set_arm(*payload)
                 elif cmd == "set_mode":
-                    self._do_set_mode(payload)
+                    self._do_set_mode(*payload)
                 elif cmd == "takeoff":
-                    self._do_takeoff(payload)
+                    self._do_takeoff(*payload)
                 elif cmd == "goto":
                     self._do_goto(*payload)
                 elif cmd == "set_home":
@@ -365,7 +426,11 @@ class MavlinkThread(QThread):
         except queue.Empty:
             pass
 
-    def _do_set_arm(self, arm):
+    def _do_set_arm(self, arm, interface=None):
+        # Disarming is never refused: it is the one command that is safe
+        # for every airframe, and the one an operator must always have.
+        if arm and self._interface_refusal(interface, "Arm"):
+            return
         try:
             self.status.emit(
                 f"{'Arm' if arm else 'Disarm'} command sent, waiting for vehicle...")
@@ -375,7 +440,9 @@ class MavlinkThread(QThread):
         except Exception as e:
             self.status.emit(f"Failed to send arm command: {e}")
 
-    def _do_set_mode(self, mode_number):
+    def _do_set_mode(self, mode_number, interface=None):
+        if self._interface_refusal(interface, "Mode change"):
+            return
         try:
             self.status.emit("Mode change requested...")
             r = self.bridge.set_mode_number(mode_number)
@@ -384,7 +451,9 @@ class MavlinkThread(QThread):
         except Exception as e:
             self.status.emit(f"Failed to set mode: {e}")
 
-    def _do_takeoff(self, altitude):
+    def _do_takeoff(self, altitude, interface=None):
+        if self._interface_refusal(interface, "Takeoff"):
+            return
         try:
             self.status.emit(f"Takeoff command sent (target altitude {altitude} m)")
             r = self.bridge.takeoff(altitude)
@@ -393,7 +462,9 @@ class MavlinkThread(QThread):
         except Exception as e:
             self.status.emit(f"Failed to send takeoff command: {e}")
 
-    def _do_goto(self, lat, lon, alt):
+    def _do_goto(self, lat, lon, alt, interface=None):
+        if self._interface_refusal(interface, "Go-to"):
+            return
         try:
             self.status.emit(f"Go-to command sent ({lat:.5f}, {lon:.5f} @ {alt:.0f} m)")
             r = self.bridge.goto(lat, lon, alt)

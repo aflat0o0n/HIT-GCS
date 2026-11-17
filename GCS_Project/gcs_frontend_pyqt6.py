@@ -278,6 +278,57 @@ VTOL_STATE_LABELS = {
 }
 DEFAULT_TAKEOFF_ALT_M = "10"
 
+# ArduCopter flight modes (custom_mode numbers). A separate table on
+# purpose: the numbers overlap Plane's with different meanings (Plane 20 is
+# QLAND, Copter 20 is GUIDED_NOGPS), so a mode is only ever resolved
+# through the table of the interface the operator pressed it in - and that
+# interface is only allowed to send when it matches the connected vehicle.
+COPTER_MODES = {
+    0: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD", 3: "AUTO", 4: "GUIDED",
+    5: "LOITER", 6: "RTL", 7: "CIRCLE", 9: "LAND", 11: "DRIFT",
+    13: "SPORT", 14: "FLIP", 15: "AUTOTUNE", 16: "POSHOLD", 17: "BRAKE",
+    18: "THROW", 19: "AVOID_ADSB", 20: "GUIDED_NOGPS", 21: "SMART_RTL",
+    22: "FLOWHOLD", 23: "FOLLOW", 24: "ZIGZAG", 25: "SYSTEMID",
+    26: "AUTOROTATE", 27: "AUTO_RTL", 28: "TURTLE",
+}
+COPTER_MODE_NUMBERS = {name: num for num, name in COPTER_MODES.items()}
+# Same ordering idea as MODE_LIST: lowest-workload hold modes first, then
+# the ones that fly somewhere on their own.
+COPTER_MODE_LIST = ["STABILIZE", "ALT_HOLD", "LOITER", "POSHOLD",
+                    "GUIDED", "AUTO", "SMART_RTL"]
+COPTER_MODE_DISPLAY_NAMES = {
+    "STABILIZE": "Stabilize", "ALT_HOLD": "AltHold", "LOITER": "Loiter",
+    "POSHOLD": "PosHold", "GUIDED": "Guided", "AUTO": "Auto",
+    "SMART_RTL": "Smart RTL", "LAND": "Land", "RTL": "RTL",
+    "BRAKE": "Brake",
+}
+
+# One entry per GCS interface. Everything that differs between flying a
+# QuadPlane and flying a multirotor hangs off this, so the two interfaces
+# cannot end up sharing a table by accident.
+#   modes    name -> custom_mode number, for THIS firmware
+#   actions  (mode, icon) rows under Takeoff in the Actions pane
+#   glyph    assets/<glyph>.svg, the aircraft drawn on both maps
+VEHICLE_PROFILES = {
+    "vtol": {
+        "label": "VTOL", "modes": FLIGHT_MODE_NUMBERS,
+        "mode_list": MODE_LIST, "display": MODE_DISPLAY_NAMES,
+        "actions": [("QLAND", "land"), ("QRTL", "home")],
+        "glyph": "vtol",
+    },
+    "copter": {
+        "label": "Copter", "modes": COPTER_MODE_NUMBERS,
+        "mode_list": COPTER_MODE_LIST, "display": COPTER_MODE_DISPLAY_NAMES,
+        "actions": [("LAND", "land"), ("RTL", "home"), ("BRAKE", "brake")],
+        "glyph": "copter",
+    },
+}
+# Warning colour for "the interface on screen is not the vehicle on the
+# link". Not red: red in the header means Arm, and this is a caution about
+# what the controls will do, not a control. Not gold either: gold already
+# means "this is the one that is up".
+INTERFACE_WARN = "#E8892B"
+
 # Safety thresholds - checked before Arm and Takeoff
 MIN_SATS_FOR_ARM = 6
 MAX_HDOP_FOR_ARM = 2.0
@@ -977,12 +1028,25 @@ class LocalTileServer:
 #     dark satellite imagery. Drop that filter and the icon is pixel-exact.
 #   - At the 42-44 px it renders, much of the traced detail is still below
 #     the resolution of the marker.
+#
+# setDroneGlyph('vtol' | 'copter') swaps the artwork in place (assets/<name>.svg)
+# when the operator changes between the VTOL and Copter interfaces; the
+# marker, its trail and its heading are kept.
 DRONE_GLYPH_JS = """
+    var droneGlyphName = 'vtol';
+    function droneGlyphSrc() {
+        return 'http://127.0.0.1:__PORT__/assets/' + droneGlyphName + '.svg';
+    }
+    function setDroneGlyph(name) {
+        droneGlyphName = name;
+        var imgs = document.querySelectorAll('.drone-rot img');
+        for (var i = 0; i < imgs.length; i++) imgs[i].src = droneGlyphSrc();
+    }
     function droneGlyph(size) {
         return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
                'transform:rotate(0deg);transform-origin:50% 50%;' +
                'transition:transform 120ms linear;">' +
-          '<img src="http://127.0.0.1:__PORT__/assets/vtol.svg" ' +
+          '<img src="' + droneGlyphSrc() + '" ' +
                'width="' + size + '" height="' + size + '" ' +
                'style="display:block;width:' + size + 'px;height:' + size + 'px;' +
                'filter:drop-shadow(0 0 1px #14110D) drop-shadow(0 0 2px #14110D);"/>' +
@@ -1622,7 +1686,7 @@ def build_plan_map_html():
 # methods this GUI has always used - so the GUI code below is unchanged.
 # ---------------------------------------------------------------------------
 from mavlink_thread import (MavlinkThread, TAKEOFF_CMDS,
-                            expand_takeoff_legs)
+                            expand_takeoff_legs, interface_for_vehicle)
 import mavlink_bridge          # importable once mavlink_thread set the path
 
 
@@ -1683,9 +1747,15 @@ class AttitudeIndicator(QWidget):
         self.gps_text = "--"
         self.vtol_state = 0
         self.airspeed = 0.0
+        self.climb = 0.0
         self.wind_speed = 0.0
         self.wind_dir = 0.0
         self.has_attitude = False
+        # "vtol" or "copter": which interface the instrument is drawn for.
+        # Copter has no airspeed worth flying by and no VTOL state, so the
+        # speed tape's third row shows vertical speed and the VTOL-state
+        # label stays off.
+        self.profile = "vtol"
         self.setMinimumSize(140, 140)
 
     def update_field(self, **kwargs):
@@ -1734,6 +1804,7 @@ class AttitudeIndicator(QWidget):
         self.gps_text = "--"
         self.vtol_state = 0
         self.airspeed = 0.0
+        self.climb = 0.0
         self.wind_speed = 0.0
         self.wind_dir = 0.0
         self.has_attitude = False
@@ -1908,7 +1979,8 @@ class AttitudeIndicator(QWidget):
                               QPointF(w / 2, compass_h - 5)])
         painter.drawPolygon(pointer)
 
-        vtol_label = VTOL_STATE_LABELS.get(self.vtol_state, "")
+        vtol_label = (VTOL_STATE_LABELS.get(self.vtol_state, "")
+                      if self.profile == "vtol" else "")
         if vtol_label:
             # One colour for all three status labels (this one, GUIDED,
             # and the RTK/fix readout below) rather than a colour per VTOL
@@ -1953,7 +2025,11 @@ class AttitudeIndicator(QWidget):
         painter.drawText(QRectF(0, cy + 1, tape_w, 9), Qt.AlignmentFlag.AlignCenter, "m/s")
         painter.setPen(QPen(self.MARKER_COLOR))
         painter.setFont(QFont("Arial", 6, QFont.Weight.Bold))
-        painter.drawText(QRectF(0, cy + 11, tape_w, 11), Qt.AlignmentFlag.AlignCenter, f"AS {self.airspeed:.1f}")
+        if self.profile == "copter":
+            third = f"VS {self.climb:+.1f}"
+        else:
+            third = f"AS {self.airspeed:.1f}"
+        painter.drawText(QRectF(0, cy + 11, tape_w, 11), Qt.AlignmentFlag.AlignCenter, third)
 
         # --- Altitude tape (right): real relative altitude ---
         painter.setPen(Qt.PenStyle.NoPen)
@@ -2619,6 +2695,17 @@ def _vector_icon(kind, color=None, size=18):
             QPointF(s * 0.58, s * 0.10), QPointF(s * 0.26, s * 0.55),
             QPointF(s * 0.46, s * 0.55), QPointF(s * 0.40, s * 0.90),
             QPointF(s * 0.74, s * 0.44), QPointF(s * 0.53, s * 0.44)]))
+
+    elif kind == "brake":
+        # an octagon with a bar through it: stop and hold, here, now
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        pts = []
+        for i in range(8):
+            a = math.radians(22.5 + 45 * i)
+            pts.append(QPointF(s * 0.5 + s * 0.38 * math.cos(a),
+                               s * 0.5 + s * 0.38 * math.sin(a)))
+        p.drawPolygon(QPolygonF(pts))
+        p.drawLine(QPointF(s * 0.32, s * 0.5), QPointF(s * 0.68, s * 0.5))
 
     elif kind == "close":
         p.drawLine(int(s * 0.26), int(s * 0.26),
@@ -3989,6 +4076,34 @@ class MapOverlayContainer(QWidget):
         self.actions_toggle = None
         self.modes_panel = None
         self.modes_toggle = None
+        # Interface-mismatch warning (see set_warning_banner).
+        self.warning_banner = None
+
+    def set_flight_box(self, box):
+        """Swap the top-edge telemetry strip (the VTOL and Copter
+        interfaces each have their own fields)."""
+        if box is self.flight_box:
+            return
+        if self.flight_box is not None:
+            self.flight_box.hide()
+        self.flight_box = box
+        box.setParent(self)
+        box.on_resized = self._place_overlay_boxes
+        box.show()
+        self._place_overlay_boxes()
+        # Values written while it was hidden were never laid out; refit on
+        # the next turn so none of them shows clipped.
+        QTimer.singleShot(0, lambda b=box: _apply_overlay_refit(b))
+
+    def set_warning_banner(self, banner):
+        """A strip centred under the top telemetry box, kept above every
+        floating panel. Shown only while the interface on screen does not
+        match the vehicle on the link, so it can never be dragged over or
+        covered by the camera thumbnail."""
+        self.warning_banner = banner
+        banner.setParent(self)
+        banner.hide()
+        self._place_overlay_boxes()
 
     def attach_control_panels(self, actions_panel, actions_toggle,
                               modes_panel, modes_toggle):
@@ -4118,11 +4233,21 @@ class MapOverlayContainer(QWidget):
                            self.height() - self.info_box.height() - 10)
         self.info_box.raise_()
 
+        top = 10
         if getattr(self, "flight_box", None) is not None:
             self.flight_box.adjustSize()
             self.flight_box.move(
                 (self.width() - self.flight_box.width()) // 2, 10)
             self.flight_box.raise_()
+            top = self.flight_box.y() + self.flight_box.height() + 6
+
+        banner = getattr(self, "warning_banner", None)
+        if banner is not None and not banner.isHidden():
+            # A fixed width, or word-wrap settles on a tall narrow column.
+            banner.setFixedWidth(max(200, min(700, self.width() - 120)))
+            banner.adjustSize()
+            banner.move((self.width() - banner.width()) // 2, top)
+            banner.raise_()
 
     def _clamp_panel(self, panel):
         """Keep a floating panel fully inside after the window resizes,
@@ -5076,6 +5201,8 @@ class MissionPlannerWindow(QMainWindow):
         main = getattr(self, "main_app", None)
         if main is None:
             return
+        if hasattr(main, "map_glyph"):
+            self.set_drone_glyph(main.map_glyph())
         if main.drone_lat is not None and main.drone_lon is not None:
             self.update_drone_position(main.drone_lat, main.drone_lon,
                                        main.drone_heading)
@@ -5182,6 +5309,12 @@ class MissionPlannerWindow(QMainWindow):
         if self.map_ready:
             self.map_view.page().runJavaScript(
                 f"setDroneHeading({float(heading):.1f});")
+
+    def set_drone_glyph(self, glyph):
+        """Draw the aircraft as the VTOL or the Copter (the main window's
+        interface selector calls this)."""
+        if self.map_ready:
+            self.map_view.page().runJavaScript(f"setDroneGlyph('{glyph}');")
 
     # ----- home position ---------------------------------------------------
     def show_home(self, lat, lon, alt, source="vehicle"):
@@ -7172,6 +7305,16 @@ class FailSafePage(QWidget):
         if thread is None or not hasattr(thread, "queue_param_set_many"):
             self._set_status("Not connected - nothing was written", "#E5484D")
             return
+        # These are ArduPlane's parameters and ArduPlane's action numbers.
+        # On a copter the same names either do not exist or (BATT_FS_LOW_ACT)
+        # take a different list, where Plane's 2 "Land" is Copter's "RTL".
+        if not self.gcs.flight_command_allowed("Fail-safe write",
+                                               interface="vtol"):
+            self._set_status(
+                "These are QuadPlane (ArduPlane) fail-safe settings and the "
+                "connected vehicle is not a VTOL - nothing was written",
+                INTERFACE_WARN)
+            return
         known = {**self.vehicle, **self.id_vehicle}
         preview = "\n".join(
             f"  {name} : {self.gcs._fmt_param(known.get(name, '?'))}"
@@ -7411,7 +7554,27 @@ class GroundControlStation(QMainWindow):
         self.map_ready = False
         self.current_layer = "street"
         self.armed = None
-        self.mode_buttons = {}
+        # Mode/action buttons per interface: {"vtol": {mode: [btn, ...]},
+        # "copter": {...}}. The two are never mixed - a name like GUIDED
+        # exists in both firmwares under different numbers.
+        self.mode_buttons_by_profile = {name: {} for name in VEHICLE_PROFILES}
+        self.mode_buttons = self.mode_buttons_by_profile["vtol"]
+        # ---- VTOL / Copter interface selection ------------------------
+        # detected_vehicle_type: what the flight controller IS, from its
+        #   HEARTBEAT - "vtol", "copter", "unsupported" (anything else), or
+        #   None with no vehicle identified. Authoritative for commands.
+        # selected_interface: what the GCS is DISPLAYING, "vtol"/"copter".
+        # selection_mode: "auto" follows detection; "manual" is the
+        #   operator's choice in the header, kept while the same vehicle
+        #   (sysid + MAV_TYPE) stays on the link. Nothing here is ever
+        #   written to the flight controller.
+        self.detected_vehicle_type = None
+        self.detected_vehicle_family = None    # Bridge family, e.g. "plane"
+        self.detected_vehicle_id = None        # (sysid, mav_type)
+        self.selected_interface = "vtol"
+        self.selection_mode = "auto"
+        self._manual_vehicle_id = None   # vehicle the manual choice was made on
+        self._vehicle_tele = {}          # last vehicle/sysid/mav_type seen
         self.mission_planner_window = None
         self.drone_lat = None
         self.drone_lon = None
@@ -7790,6 +7953,12 @@ class GroundControlStation(QMainWindow):
 
         layout.addStretch()
 
+        # ---- vehicle interface selector -----------------------------
+        # Beside the link it describes: which interface is on screen, what
+        # the link says the vehicle is, and whether the two agree.
+        layout.addWidget(self._build_vehicle_selector(FIELD_H))
+        layout.addSpacing(14)
+
         # ---- connection cluster -------------------------------------
         # Two stacked rows sharing one column:
         #   row 1: Type
@@ -7917,6 +8086,359 @@ class GroundControlStation(QMainWindow):
 
         self._on_conn_type_changed(self.conn_type_combo.currentIndex())
         return header
+
+    # ----- VTOL / Copter interface selector -----------------------------
+    def _build_vehicle_selector(self, field_h):
+        """Two stacked rows, matching the connection cluster beside it:
+
+            row 1:  Vehicle  [ VTOL | Copter / Drone ]
+            row 2:  [AUTO]  <detected vehicle / warning>
+
+        The pair is a segmented control: the interface on screen is the
+        filled-gold half. AUTO is lit while the interface follows the
+        connected vehicle; picking either half by hand turns it off, and
+        pressing it hands control back to detection.
+        """
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        col.setContentsMargins(0, 0, 0, 0)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(0)
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.addWidget(self._field_label("Vehicle"))
+        row1.addSpacing(6)
+        self.vehicle_buttons = {}
+        for key, text in (("vtol", "VTOL"), ("copter", "Copter / Drone")):
+            btn = QPushButton(text)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(field_h)
+            btn.setMinimumWidth(64 if key == "vtol" else 112)
+            btn.clicked.connect(
+                lambda checked, k=key: self.select_interface_manually(k))
+            row1.addWidget(btn)
+            self.vehicle_buttons[key] = btn
+        row1.addStretch()
+        col.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.setContentsMargins(0, 0, 0, 0)
+        self.vehicle_auto_btn = QPushButton("AUTO")
+        self.vehicle_auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vehicle_auto_btn.setFixedSize(52, field_h - 4)
+        self.vehicle_auto_btn.clicked.connect(self.return_to_auto_selection)
+        row2.addSpacing(8)
+        row2.addWidget(self.vehicle_auto_btn)
+        self.vehicle_status_label = QLabel("")
+        self.vehicle_status_label.setFixedHeight(field_h)
+        row2.addWidget(self.vehicle_status_label, stretch=1)
+        col.addLayout(row2)
+
+        widget = QWidget()
+        widget.setLayout(col)
+        widget.setFixedWidth(262)
+        self._refresh_vehicle_selector()
+        return widget
+
+    @staticmethod
+    def _vehicle_button_style(active, warn, side):
+        """One half of the segmented VTOL | Copter control. Active is a gold
+        fill (gold = "this is the one that is up" across the app); active
+        but NOT the connected vehicle turns the warning amber and keeps
+        the fill, so it is still obvious which interface is showing."""
+        radius = ("border-top-left-radius: 4px; border-bottom-left-radius: 4px;"
+                  " border-top-right-radius: 0; border-bottom-right-radius: 0;"
+                  if side == "left" else
+                  "border-top-right-radius: 4px; border-bottom-right-radius: 4px;"
+                  " border-top-left-radius: 0; border-bottom-left-radius: 0;"
+                  " border-left: none;")
+        if active:
+            colour = INTERFACE_WARN if warn else HIT_GOLD
+            hover = "#F29B45" if warn else "#E5C43A"
+            return (f"QPushButton {{ background-color: {colour};"
+                    f" color: #12100F; border: 1px solid {colour}; {radius}"
+                    f" padding: 0 10px; font-size: 12px; font-weight: bold; }}"
+                    f"QPushButton:hover {{ background-color: {hover}; }}")
+        return (f"QPushButton {{ background-color: transparent;"
+                f" color: {TEXT_MUTED}; border: 1px solid {PANEL_EDGE};"
+                f" {radius} padding: 0 10px; font-size: 12px; }}"
+                f"QPushButton:hover {{ background-color: {PANEL};"
+                f" color: {TEXT}; }}")
+
+    def _vehicle_auto_style(self, auto):
+        if auto:
+            return (f"QPushButton {{ background-color: rgba(212,176,46,40);"
+                    f" color: {HIT_GOLD}; border: 1px solid {HIT_GOLD};"
+                    f" border-radius: 4px; font-size: 10px;"
+                    f" font-weight: bold; letter-spacing: 1px; }}")
+        return (f"QPushButton {{ background-color: transparent;"
+                f" color: {TEXT_MUTED}; border: 1px solid {PANEL_EDGE};"
+                f" border-radius: 4px; font-size: 10px; letter-spacing: 1px; }}"
+                f"QPushButton:hover {{ color: {TEXT};"
+                f" border: 1px solid {TEXT_MUTED}; }}")
+
+    def _detected_vehicle_text(self):
+        """How the detected vehicle is named to the operator."""
+        det = self.detected_vehicle_type
+        if det in VEHICLE_PROFILES:
+            return VEHICLE_PROFILES[det]["label"]
+        if det == "unsupported":
+            fam = self.detected_vehicle_family or "unknown"
+            return fam.replace("type_", "MAV_TYPE ")
+        return None
+
+    def interface_mismatch(self):
+        """True while a vehicle is identified on the link and it is not
+        the one the displayed interface flies (including a vehicle neither
+        interface supports). The displayed interface is then a preview and
+        its flight commands are disabled."""
+        if self.mav_thread is None or self.detected_vehicle_type is None:
+            return False
+        return self.detected_vehicle_type != self.selected_interface
+
+    def _refresh_vehicle_selector(self):
+        """Restyle the selector, the map warning and every flight control
+        from the three state fields. The single place that does, so the
+        header, the banner and the enabled state cannot disagree."""
+        if not hasattr(self, "vehicle_buttons"):
+            return
+        mismatch = self.interface_mismatch()
+        for key, btn in self.vehicle_buttons.items():
+            btn.setStyleSheet(self._vehicle_button_style(
+                active=(key == self.selected_interface),
+                warn=mismatch, side="left" if key == "vtol" else "right"))
+            btn.setToolTip(
+                f"Show the {VEHICLE_PROFILES[key]['label']} interface. Changes "
+                "what the GCS displays only - the flight controller is never "
+                "reconfigured.")
+        auto = self.selection_mode == "auto"
+        self.vehicle_auto_btn.setStyleSheet(self._vehicle_auto_style(auto))
+        self.vehicle_auto_btn.setToolTip(
+            "Automatic: the interface follows the connected vehicle" if auto
+            else "Manual selection - click to return to automatic "
+                 "(follow the connected vehicle)")
+
+        shown = VEHICLE_PROFILES[self.selected_interface]["label"]
+        detected = self._detected_vehicle_text()
+        if self.mav_thread is None:
+            text, colour = "\u25CF No vehicle connected", TEXT_MUTED
+        elif detected is None:
+            text, colour = "\u25CF Identifying vehicle...", TEXT_MUTED
+        elif self.detected_vehicle_type == "unsupported":
+            text, colour = f"\u26A0 {detected}: not supported", INTERFACE_WARN
+        elif mismatch:
+            text, colour = (f"\u26A0 {detected} detected - {shown} preview",
+                            INTERFACE_WARN)
+        else:
+            text, colour = f"\u25CF {detected} detected", LINK_GREEN
+        self.vehicle_status_label.setText(text)
+        self.vehicle_status_label.setStyleSheet(
+            f"color: {colour}; font-size: 11px; background: transparent;"
+            f" border: none;{' font-weight: bold;' if mismatch else ''}")
+        self.vehicle_status_label.setToolTip(
+            f"Displayed interface: {shown} ({'automatic' if auto else 'manual'})"
+            f"\nDetected vehicle: {detected or 'none'}"
+            + (f" (system ID {self.detected_vehicle_id[0]})"
+               if self.detected_vehicle_id else ""))
+
+        banner = getattr(self, "interface_banner", None)
+        if banner is not None:
+            if mismatch:
+                if self.detected_vehicle_type == "unsupported":
+                    body = (f"The connected vehicle ({detected}) is not a VTOL "
+                            "or a Copter. Flight commands are disabled.")
+                else:
+                    body = (f"Connected vehicle is a {detected}. {shown} flight "
+                            f"commands are disabled - select {detected} or "
+                            "AUTO to fly.")
+                banner.setText(f"\u26A0  {shown.upper()} INTERFACE - PREVIEW "
+                               f"ONLY.  {body}")
+                banner.show()
+            else:
+                banner.hide()
+            if hasattr(self, "map_container"):
+                self.map_container._place_overlay_boxes()
+
+        self._apply_flight_control_lock()
+        if hasattr(self, "map_view"):
+            self._apply_map_glyph()
+
+    def _apply_flight_control_lock(self):
+        """Enable the displayed interface's flight controls only when it
+        matches the connected vehicle. Hidden interface's controls are
+        disabled too: they are never on screen, and must not be reachable
+        through a stale reference either."""
+        mismatch = self.interface_mismatch()
+        for profile, buttons in self.mode_buttons_by_profile.items():
+            enabled = (profile == self.selected_interface and not mismatch)
+            for btns in buttons.values():
+                for btn in btns:
+                    btn.setEnabled(enabled)
+            for w in getattr(self, "takeoff_buttons", {}).get(profile, ()):
+                w.setEnabled(enabled)
+        self._refresh_mode_highlight()
+        self._refresh_arm_button()
+
+    def flight_command_allowed(self, what, interface=None):
+        """The GUI half of the command lock (mavlink_thread re-checks the
+        same thing against the vehicle at send time). True if `what`, a
+        command built for `interface` (default: the one on screen), may go
+        to the connected vehicle. Explains itself when it says no."""
+        interface = interface or self.selected_interface
+        det = self.detected_vehicle_type
+        if self.mav_thread is not None and det == interface:
+            return True
+        if self.mav_thread is None:
+            reason = "not connected"
+        elif det is None:
+            reason = "the connected vehicle has not been identified yet"
+        elif det == "unsupported":
+            reason = (f"the connected vehicle ({self._detected_vehicle_text()})"
+                      " is not supported by this interface")
+        else:
+            reason = (f"the connected vehicle is a "
+                      f"{VEHICLE_PROFILES[det]['label']}, not a "
+                      f"{VEHICLE_PROFILES[interface]['label']}")
+        msg = f"{what} blocked: {reason}"
+        self.statusBar().showMessage(msg)
+        if self.mav_thread is not None:
+            self.log_message(msg, "warning")
+        return False
+
+    def select_interface_manually(self, interface):
+        """Header button press. Display only - nothing is sent."""
+        self.selection_mode = "manual"
+        # Remember WHICH vehicle the choice was made on, so it survives a
+        # link dropout of that same aircraft but not a different one
+        # arriving on the port.
+        self._manual_vehicle_id = self.detected_vehicle_id
+        self._set_interface(interface, reason="manual")
+
+    def return_to_auto_selection(self):
+        """AUTO: hand interface choice back to vehicle detection."""
+        was_manual = self.selection_mode == "manual"
+        self.selection_mode = "auto"
+        self._manual_vehicle_id = None
+        if self.detected_vehicle_type in VEHICLE_PROFILES:
+            self._set_interface(self.detected_vehicle_type, reason="auto")
+        else:
+            self._refresh_vehicle_selector()
+        if was_manual:
+            self.log_message("Interface selection: automatic", "info")
+
+    def _set_interface(self, interface, reason="auto"):
+        """Show the VTOL or the Copter interface. Swaps the control panes,
+        the top telemetry strip, the horizon's profile and the map icon;
+        the link, the camera and every window stay as they are."""
+        if interface not in VEHICLE_PROFILES:
+            return
+        changed = interface != self.selected_interface
+        self.selected_interface = interface
+        self.mode_buttons = self.mode_buttons_by_profile[interface]
+        if hasattr(self, "actions_panels"):
+            self._apply_interface_widgets()
+        if changed:
+            label = VEHICLE_PROFILES[interface]["label"]
+            how = "manual" if reason == "manual" else "automatic"
+            self.log_message(f"Interface: {label} ({how})", "info")
+            self.statusBar().showMessage(
+                f"{label} interface ({how}) - display only, the flight "
+                "controller is not changed")
+        self._refresh_vehicle_selector()
+
+    def _apply_interface_widgets(self):
+        """Put the selected interface's widgets on the Data view."""
+        prof = self.selected_interface
+        mc = self.map_container
+        old_actions, old_modes = self.actions_panel, self.flight_modes_panel
+        new_actions, new_modes = (self.actions_panels[prof],
+                                  self.modes_panels[prof])
+        if new_actions is not old_actions:
+            # Carry the operator's open/closed choice for each pane across.
+            actions_open = not old_actions.isHidden()
+            modes_open = not old_modes.isHidden()
+            old_actions.hide()
+            old_modes.hide()
+            self.actions_panel, self.flight_modes_panel = new_actions, new_modes
+            mc.actions_panel, mc.modes_panel = new_actions, new_modes
+            new_actions.setVisible(actions_open)
+            new_modes.setVisible(modes_open)
+            mc.place_control_panels()
+        self.takeoff_alt_edit = self.takeoff_alt_edits[prof]
+        self.flight_box = self.flight_boxes[prof]
+        mc.set_flight_box(self.flight_box)
+        self.horizon_widget.update_field(profile=prof)
+        self._apply_map_glyph()
+
+    def map_glyph(self):
+        """The aircraft drawn on the maps. The marker is live telemetry of
+        a real aircraft, so once the link has identified one it is drawn
+        as what it IS, even while the other interface is being previewed;
+        with nothing identified it follows the interface on screen."""
+        det = self.detected_vehicle_type
+        prof = det if det in VEHICLE_PROFILES else self.selected_interface
+        return VEHICLE_PROFILES[prof]["glyph"]
+
+    def _apply_map_glyph(self):
+        glyph = self.map_glyph()
+        if getattr(self, "map_ready", False):
+            self.map_view.page().runJavaScript(f"setDroneGlyph('{glyph}');")
+        if getattr(self, "mission_planner_window", None) is not None:
+            self.mission_planner_window.set_drone_glyph(glyph)
+
+    def _on_vehicle_identity(self, data):
+        """Telemetry carried vehicle / sysid / mav_type. Re-detect, then
+        apply the selection rules:
+          - automatic: show the detected vehicle's interface;
+          - manual, same vehicle (a re-dial of the aircraft the choice was
+            made on): keep the operator's choice;
+          - manual, a different vehicle: back to automatic.
+        """
+        for key in ("vehicle", "sysid", "mav_type"):
+            if key in data:
+                self._vehicle_tele[key] = data[key]
+        family = self._vehicle_tele.get("vehicle")
+        if not family:
+            return
+        vid = (self._vehicle_tele.get("sysid"),
+               self._vehicle_tele.get("mav_type"))
+        detected = interface_for_vehicle(family) or "unsupported"
+        if (detected, vid) == (self.detected_vehicle_type,
+                               self.detected_vehicle_id):
+            return
+        self.detected_vehicle_type = detected
+        self.detected_vehicle_family = family
+        self.detected_vehicle_id = vid
+        self.log_message(
+            f"Vehicle identified: {self._detected_vehicle_text()} "
+            f"(type {family}, system ID {vid[0]})", "notice")
+        if self.selection_mode == "manual" and vid != self._manual_vehicle_id:
+            self.selection_mode = "auto"
+            self._manual_vehicle_id = None
+            self.log_message("A different vehicle is connected - interface "
+                             "selection returned to automatic", "warning")
+        if (self.selection_mode == "auto"
+                and detected in VEHICLE_PROFILES):
+            self._set_interface(detected, reason="auto")
+        else:
+            self._refresh_vehicle_selector()
+            if self.interface_mismatch():
+                self.log_message(
+                    f"{VEHICLE_PROFILES[self.selected_interface]['label']} "
+                    f"interface does not match the connected "
+                    f"{self._detected_vehicle_text()} - its flight commands "
+                    "are disabled", "warning")
+
+    def _clear_vehicle_detection(self):
+        """The link is down: nothing is identified until the next heartbeat.
+        The manual choice and the vehicle it was made on are kept, so a
+        re-dial of the same aircraft finds the operator's view unchanged."""
+        self.detected_vehicle_type = None
+        self.detected_vehicle_family = None
+        self.detected_vehicle_id = None
+        self._vehicle_tele = {}
+        self._refresh_vehicle_selector()
 
     def _refresh_connect_button(self, state):
         """The one place that styles the Connect button, so its states
@@ -8334,6 +8856,21 @@ class GroundControlStation(QMainWindow):
         armed (the state that needs attention), red when it will arm."""
         if not hasattr(self, "arm_btn"):
             return
+        # Arming from an interface that does not match the vehicle is
+        # locked (the interface is a preview). Disarm never is: it is safe
+        # for every airframe and must always be one click away.
+        locked = (not self.armed) and self.interface_mismatch()
+        self.arm_btn.setEnabled(not locked)
+        self.arm_btn.setToolTip(
+            "Arming is disabled: the interface on screen does not match the "
+            "connected vehicle" if locked else "")
+        if locked:
+            self.arm_btn.setText("Arm")
+            self.arm_btn.setStyleSheet(
+                f"QPushButton {{ background-color: #2A2624; color: #6E6762;"
+                f" padding: 0px; border: 1px solid {PANEL_EDGE};"
+                f" border-radius: 4px; font-size: 12px; font-weight: bold; }}")
+            return
         if self.armed:
             self.arm_btn.setText("Disarm")
             self.arm_btn.setStyleSheet(
@@ -8404,6 +8941,10 @@ class GroundControlStation(QMainWindow):
             self._clear_goto_marker()
             self.statusBar().showMessage("Cannot go to position: not connected")
             return
+        if not self.flight_command_allowed("Go to position"):
+            self._clear_goto_marker()
+            return
+        interface = self.selected_interface
         if not self.armed:
             self._clear_goto_marker()
             self.statusBar().showMessage("Cannot go to position: vehicle is not armed")
@@ -8434,8 +8975,10 @@ class GroundControlStation(QMainWindow):
             return
         # ensure GUIDED, then send the goto
         if self.current_mode_name != "GUIDED":
-            self.mav_thread.queue_set_mode(FLIGHT_MODE_NUMBERS["GUIDED"])
-        self.mav_thread.queue_goto(lat, lon, alt)
+            self.mav_thread.queue_set_mode(
+                VEHICLE_PROFILES[interface]["modes"]["GUIDED"],
+                interface=interface)
+        self.mav_thread.queue_goto(lat, lon, alt, interface=interface)
         self.statusBar().showMessage(
             f"Go to {lat:.5f}, {lon:.5f} at {alt:.0f} m sent")
         self.log_message(f"Go-to commanded: {lat:.5f}, {lon:.5f} @ {alt:.0f} m",
@@ -8491,9 +9034,18 @@ class GroundControlStation(QMainWindow):
         # Flight numbers along the map's TOP edge. Same widget class and
         # the same set_value() API as the box below, so nothing else in
         # the telemetry path needs to know there are two of them now.
-        self.flight_box = GridOverlayBox(
-            ["GS", "AS", "To WP", "To Home", "Battery", "Volts", "Current"],
-            columns=7)
+        # One per interface: a QuadPlane is flown by airspeed, a copter by
+        # vertical speed and throttle. Telemetry is written to both, so
+        # switching interface shows current numbers immediately.
+        self.flight_boxes = {
+            "vtol": GridOverlayBox(
+                ["GS", "AS", "To WP", "To Home", "Battery", "Volts",
+                 "Current"], columns=7),
+            "copter": GridOverlayBox(
+                ["GS", "VS", "Throttle", "To WP", "To Home", "Battery",
+                 "Volts", "Current"], columns=8),
+        }
+        self.flight_box = self.flight_boxes["vtol"]
 
         # Camera lives ON the map area as a floating widget carrying its
         # own controls; click it to make it fullscreen (map becomes the
@@ -8537,13 +9089,43 @@ class GroundControlStation(QMainWindow):
         # narrows the map by 158 px for the whole session; they float over
         # it. Built AFTER the container exists so they can be parented to
         # it directly.
-        self.actions_panel = self._build_actions_panel()
-        self.flight_modes_panel = self._build_flight_modes_panel()
+        # One Actions pane and one Flight Modes pane per interface; the
+        # two corner icons are shared and open whichever set is showing.
+        self.takeoff_alt_edits = {}
+        self.takeoff_buttons = {}
+        self.actions_panels = {p: self._build_actions_panel(p)
+                               for p in VEHICLE_PROFILES}
+        self.modes_panels = {p: self._build_flight_modes_panel(p)
+                             for p in VEHICLE_PROFILES}
+        self.actions_panel = self.actions_panels["vtol"]
+        self.flight_modes_panel = self.modes_panels["vtol"]
+        self.takeoff_alt_edit = self.takeoff_alt_edits["vtol"]
         self.actions_toggle_btn = self._build_actions_toggle()
         self.modes_toggle_btn = self._build_modes_toggle()
         map_container.attach_control_panels(
             self.actions_panel, self.actions_toggle_btn,
             self.flight_modes_panel, self.modes_toggle_btn)
+        for p in VEHICLE_PROFILES:
+            if p != "vtol":
+                for pane in (self.actions_panels[p], self.modes_panels[p]):
+                    pane.setParent(map_container)
+                    pane.hide()
+        self.flight_boxes["copter"].setParent(map_container)
+        self.flight_boxes["copter"].hide()
+
+        # The "this interface is a preview" warning across the map.
+        self.interface_banner = QLabel("")
+        self.interface_banner.setWordWrap(True)
+        self.interface_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.interface_banner.setStyleSheet(
+            f"background-color: rgba(60,34,12,235); color: {INTERFACE_WARN};"
+            f" border: 1px solid {INTERFACE_WARN}; border-radius: 6px;"
+            f" padding: 6px 14px; font-size: 12px; font-weight: bold;")
+        map_container.set_warning_banner(self.interface_banner)
+        # Re-apply the interface in force (a rebuild must not snap back to
+        # VTOL while a Copter is connected).
+        self._apply_interface_widgets()
+        self._refresh_vehicle_selector()
 
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
@@ -8574,6 +9156,7 @@ class GroundControlStation(QMainWindow):
                 self._download_timer.timeout.connect(self._poll_download_request)
                 self._download_timer.start(400)
             self.set_map_layer(self.current_layer)
+            self._apply_map_glyph()
             # draw any mission waypoints that arrived before the map loaded
             pending = getattr(self, "_pending_mission_wps", None)
             if pending is not None:
@@ -8617,11 +9200,16 @@ class GroundControlStation(QMainWindow):
             layout.addWidget(heading)
         return frame, layout
 
-    def _build_actions_panel(self):
+    def _build_actions_panel(self, profile="vtol"):
         """Floats at the map's top-left. Stays open: these three are the
         ones wanted in a hurry, and a landing command behind a click to
-        expand a pane is a landing command arriving late."""
-        frame, layout = self._panel_frame("ACTIONS", floating=True)
+        expand a pane is a landing command arriving late.
+
+        One per interface (VEHICLE_PROFILES): VTOL lands with QLand/QRTL,
+        Copter with Land/RTL/Brake."""
+        spec = VEHICLE_PROFILES[profile]
+        frame, layout = self._panel_frame(
+            f"{spec['label'].upper()} ACTIONS", floating=True)
         frame.setFixedWidth(146)
 
         takeoff_row = QHBoxLayout()
@@ -8630,43 +9218,53 @@ class GroundControlStation(QMainWindow):
         takeoff_btn.setIcon(_vector_icon("takeoff", color=HIT_GOLD))
         takeoff_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         takeoff_btn.setStyleSheet(self._mode_button_style(active=False))
-        takeoff_btn.clicked.connect(self.send_takeoff)
-        self.takeoff_alt_edit = QLineEdit(DEFAULT_TAKEOFF_ALT_M)
-        self.takeoff_alt_edit.setFixedWidth(36)
-        self.takeoff_alt_edit.setStyleSheet(self._edit_style())
+        takeoff_btn.clicked.connect(
+            lambda checked, p=profile: self.send_takeoff(p))
+        alt_edit = QLineEdit(DEFAULT_TAKEOFF_ALT_M)
+        alt_edit.setFixedWidth(36)
+        alt_edit.setStyleSheet(self._edit_style()
+                               + f"QLineEdit:disabled {{ color: #5E5853; }}")
         takeoff_row.addWidget(takeoff_btn, stretch=1)
-        takeoff_row.addWidget(self.takeoff_alt_edit)
+        takeoff_row.addWidget(alt_edit)
         layout.addLayout(takeoff_row)
         layout.addSpacing(4)
+        self.takeoff_alt_edits[profile] = alt_edit
+        self.takeoff_buttons[profile] = (takeoff_btn, alt_edit)
 
         # Icons are keyed to what the aircraft DOES, not to the mode name:
         # QLand descends to the ground, QRTL returns to a place.
-        for mode_name, icon in (("QLAND", "land"), ("QRTL", "home")):
-            btn = QPushButton("  " + MODE_DISPLAY_NAMES.get(mode_name, mode_name))
+        buttons = self.mode_buttons_by_profile[profile]
+        for mode_name, icon in spec["actions"]:
+            btn = QPushButton("  " + spec["display"].get(mode_name, mode_name))
             btn.setIcon(_vector_icon(icon, color=HIT_GOLD))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(self._mode_button_style(active=False))
-            btn.clicked.connect(lambda checked, m=mode_name: self.set_flight_mode(m))
+            btn.clicked.connect(lambda checked, m=mode_name, p=profile:
+                                self.set_flight_mode(m, p))
             layout.addWidget(btn)
-            self.mode_buttons.setdefault(mode_name, []).append(btn)
+            buttons.setdefault(mode_name, []).append(btn)
 
         layout.addStretch()
         return frame
 
-    def _build_flight_modes_panel(self):
+    def _build_flight_modes_panel(self, profile="vtol"):
         """Floats at the map's bottom-left, collapsed to an icon until
         asked for. Seven modes is a tall column to leave permanently over
         the map, and unlike the actions above, a mode change is a
         considered choice rather than a reflex."""
-        frame, layout = self._panel_frame("FLIGHT MODES", floating=True)
+        spec = VEHICLE_PROFILES[profile]
+        frame, layout = self._panel_frame(
+            f"{spec['label'].upper()} MODES", floating=True)
         frame.setFixedWidth(146)
-        for mode_name in MODE_LIST:
-            btn = QPushButton(MODE_DISPLAY_NAMES.get(mode_name, mode_name))
+        buttons = self.mode_buttons_by_profile[profile]
+        for mode_name in spec["mode_list"]:
+            btn = QPushButton(spec["display"].get(mode_name, mode_name))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(self._mode_button_style(active=False))
-            btn.clicked.connect(lambda checked, m=mode_name: self.set_flight_mode(m))
+            btn.clicked.connect(lambda checked, m=mode_name, p=profile:
+                                self.set_flight_mode(m, p))
             layout.addWidget(btn)
-            self.mode_buttons.setdefault(mode_name, []).append(btn)
+            buttons.setdefault(mode_name, []).append(btn)
         layout.addStretch()
         return frame
 
@@ -8733,7 +9331,24 @@ class GroundControlStation(QMainWindow):
             f"QPushButton {{ background-color: #2A2624; color: {TEXT}; border: none;"
             f" padding: 5px; border-radius: 4px; font-size: 10px; }}"
             f"QPushButton:hover {{ background-color: {HIT_RED_HOVER}; }}"
+            # Locked: the interface on screen is a preview of a vehicle
+            # that is not the one connected.
+            f"QPushButton:disabled {{ background-color: #211E1C;"
+            f" color: #5E5853; }}"
         )
+
+    def _refresh_mode_highlight(self):
+        """Light the button of the vehicle's current mode - only in the
+        interface that matches the vehicle. Mode names are not unique
+        across firmwares (GUIDED, AUTO, LOITER...), so lighting them in a
+        preview would claim a Copter mode is active on a QuadPlane."""
+        live = (self.detected_vehicle_type
+                if self.mav_thread is not None else None)
+        for profile, buttons in self.mode_buttons_by_profile.items():
+            for name, btns in buttons.items():
+                active = (profile == live and name == self.current_mode_name)
+                for btn in btns:
+                    btn.setStyleSheet(self._mode_button_style(active=active))
 
     def _build_simple_panel(self, title, subtitle):
         frame, layout = self._panel_frame(title)
@@ -10005,6 +10620,7 @@ class GroundControlStation(QMainWindow):
                     "mavlink_thread has no home_position signal - the Plan "
                     "screen cannot show the vehicle's real home", "warning")
             self.mav_thread.start()
+            self._refresh_vehicle_selector()     # "Identifying vehicle..."
         else:
             self.mav_thread.stop()
             self.mav_thread = None
@@ -10026,9 +10642,10 @@ class GroundControlStation(QMainWindow):
         self.last_battery = None
         self.last_gps_fix = None
         self.last_ekf_ok = None
-        for name, btns in self.mode_buttons.items():
-            for btn in btns:
-                btn.setStyleSheet(self._mode_button_style(active=False))
+        # Link down: re-detect the vehicle from its next heartbeat. This
+        # also restyles every mode button (nothing is lit without a link)
+        # and re-applies the flight-control lock.
+        self._clear_vehicle_detection()
 
     def on_status(self, text):
         self.statusBar().showMessage(text)
@@ -10064,6 +10681,7 @@ class GroundControlStation(QMainWindow):
         elif text.startswith("Connection failed") or text.startswith("Connection lost"):
             self._reset_connection_ui()
             self.mav_thread = None
+            self._refresh_vehicle_selector()
 
     def on_mission_status(self, text):
         self.statusBar().showMessage(text)
@@ -10135,6 +10753,8 @@ class GroundControlStation(QMainWindow):
         if self.armed:
             self.statusBar().showMessage("Vehicle is already armed")
             return
+        if not self.flight_command_allowed("Arm"):
+            return
         warnings = self._get_arm_safety_warnings()
         if warnings:
             msg = "Pre-arm safety check found issues:\n\n" + "\n".join(f"\u2022 {w}" for w in warnings)
@@ -10151,7 +10771,7 @@ class GroundControlStation(QMainWindow):
             )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        self.mav_thread.queue_arm(True)
+        self.mav_thread.queue_arm(True, interface=self.selected_interface)
         self.statusBar().showMessage("Sending Arm command...")
 
     def send_disarm(self):
@@ -10170,7 +10790,17 @@ class GroundControlStation(QMainWindow):
         self.mav_thread.queue_arm(False)
         self.statusBar().showMessage("Sending Disarm command...")
 
+    def _flight_value(self, name, value):
+        """Write a top-strip value into every interface's strip, so the one
+        switched to next is already current."""
+        for box in getattr(self, "flight_boxes", {"": self.flight_box}).values():
+            box.set_value(name, value)
+
     def update_telemetry(self, data):
+        # Identity first: the rest of this update may depend on which
+        # interface is now on screen.
+        if any(k in data for k in ("vehicle", "sysid", "mav_type")):
+            self._on_vehicle_identity(data)
         if "hdop" in data:
             self.hdop_box.set_value("HDOP", data["hdop"])
             self.last_hdop = data["hdop"] if isinstance(data["hdop"], (int, float)) else None
@@ -10199,26 +10829,24 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(altitude=data["alt"])
         if "speed" in data:
             self.horizon_widget.update_field(speed=data["speed"])
-            self.flight_box.set_value("GS", f'{data["speed"]} m/s')
+            self._flight_value("GS", f'{data["speed"]} m/s')
         if "wp_dist" in data:
-            self.flight_box.set_value("To WP", _fmt_distance(data["wp_dist"]))
+            self._flight_value("To WP", _fmt_distance(data["wp_dist"]))
         if "dist_home" in data:
-            self.flight_box.set_value("To Home",
-                                      _fmt_distance(data["dist_home"]))
+            self._flight_value("To Home", _fmt_distance(data["dist_home"]))
         if "battery_v" in data:
             v = data["battery_v"]
-            self.flight_box.set_value(
-                "Volts", "--" if v is None else f"{v:.1f} V")
+            self._flight_value("Volts", "--" if v is None else f"{v:.1f} V")
         if "battery_a" in data:
             a = data["battery_a"]
             # Shown in milliamps as asked. None means the flight controller
             # has never reported a current reading at all (no sensor
             # fitted); printing 0 mA there would claim the aircraft draws
             # nothing while it climbs on all four lift motors.
-            self.flight_box.set_value(
+            self._flight_value(
                 "Current", "--" if a is None else f"{a * 1000:.0f} mA")
         if "battery" in data:
-            self.flight_box.set_value("Battery", f'{data["battery"]} %')
+            self._flight_value("Battery", f'{data["battery"]} %')
             self.last_battery = data["battery"] if isinstance(data["battery"], (int, float)) else None
             self.horizon_widget.update_field(battery=data["battery"])
         if "roll" in data and "pitch" in data:
@@ -10234,7 +10862,16 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(vtol_state=data["vtol_state"])
         if "airspeed" in data:
             self.horizon_widget.update_field(airspeed=data["airspeed"])
-            self.flight_box.set_value("AS", f'{data["airspeed"]} m/s')
+            self._flight_value("AS", f'{data["airspeed"]} m/s')
+        if "climb" in data:
+            self.horizon_widget.update_field(climb=data["climb"])
+            c = data["climb"]
+            self._flight_value(
+                "VS", f"{c:+.1f} m/s" if isinstance(c, (int, float)) else "--")
+        if "throttle" in data:
+            t = data["throttle"]
+            self._flight_value(
+                "Throttle", f"{t} %" if isinstance(t, (int, float)) else "--")
         if "wind_speed" in data:
             self.horizon_widget.update_field(wind_speed=data["wind_speed"])
         if "wind_dir" in data:
@@ -10244,9 +10881,7 @@ class GroundControlStation(QMainWindow):
                 self.log_message(f"Flight mode: {data['mode']}", "notice")
             self.current_mode_name = data["mode"]
             self.horizon_widget.update_field(mode=data["mode"])
-            for name, btns in self.mode_buttons.items():
-                for btn in btns:
-                    btn.setStyleSheet(self._mode_button_style(active=(name == data["mode"])))
+            self._refresh_mode_highlight()
         if "armed" in data:
             new_armed = data["armed"]
             if new_armed != self.armed:
@@ -10306,22 +10941,34 @@ class GroundControlStation(QMainWindow):
         if self.mission_planner_window is not None:
             self.mission_planner_window.set_drone_heading(heading)
 
-    def set_flight_mode(self, mode_name):
+    def set_flight_mode(self, mode_name, interface=None):
+        """Request a mode by name. The number comes from the table of the
+        interface the button belongs to, and is sent only if that
+        interface matches the connected vehicle."""
+        interface = interface or self.selected_interface
         if self.mav_thread is None:
             self.statusBar().showMessage(f"Cannot set {mode_name}: not connected")
             return
-        mode_number = FLIGHT_MODE_NUMBERS.get(mode_name)
+        if not self.flight_command_allowed(f"Mode {mode_name}", interface):
+            return
+        mode_number = VEHICLE_PROFILES[interface]["modes"].get(mode_name)
         if mode_number is None:
             return
-        self.mav_thread.queue_set_mode(mode_number)
+        self.mav_thread.queue_set_mode(mode_number, interface=interface)
         self.statusBar().showMessage(f"Requesting mode: {mode_name}...")
 
-    def send_takeoff(self):
+    def send_takeoff(self, interface=None):
+        interface = interface or self.selected_interface
         if self.mav_thread is None:
             self.statusBar().showMessage("Cannot takeoff: not connected")
             return
+        if not self.flight_command_allowed("Takeoff", interface):
+            return
+        guided = VEHICLE_PROFILES[interface]["modes"]["GUIDED"]
+        edit = getattr(self, "takeoff_alt_edits", {}).get(
+            interface, self.takeoff_alt_edit)
         try:
-            alt = float(self.takeoff_alt_edit.text().strip())
+            alt = float(edit.text().strip())
         except ValueError:
             self.statusBar().showMessage("Invalid takeoff altitude")
             return
@@ -10362,11 +11009,11 @@ class GroundControlStation(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
         if needs_guided:
-            self.mav_thread.queue_set_mode(FLIGHT_MODE_NUMBERS["GUIDED"])
+            self.mav_thread.queue_set_mode(guided, interface=interface)
             self.log_message(
                 f"Takeoff: switching {self.current_mode_name} -> GUIDED first",
                 "notice")
-        self.mav_thread.queue_takeoff(alt)
+        self.mav_thread.queue_takeoff(alt, interface=interface)
         self.statusBar().showMessage(f"Sending takeoff to {alt} m...")
 
     def send_command(self, name):
