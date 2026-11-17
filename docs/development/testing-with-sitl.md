@@ -179,6 +179,15 @@ approach per item, full track) and a screenshot per phase. Start a fresh SITL fi
 
 ---
 
+
+### Both interfaces, full sortie
+
+[`tools/sitl_interface_flight.py`](../../tools/sitl_interface_flight.py) flies a
+complete sortie through the VTOL (`VEHICLE=vtol`, ArduPlane `--model quadplane`)
+or Copter (`VEHICLE=copter`, ArduCopter `--model quad`) interface and checks
+each step against an observer link on TCP 5761. The latest results are in
+[SITL flight report](sitl-flight-report.md).
+
 ## End-to-end flight test
 
 [`GCS/test_flight.py`](../../GCS/test_flight.py) is a full regression that drives

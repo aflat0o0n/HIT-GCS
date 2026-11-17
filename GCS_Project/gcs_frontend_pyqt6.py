@@ -10846,7 +10846,10 @@ class GroundControlStation(QMainWindow):
             self._flight_value(
                 "Current", "--" if a is None else f"{a * 1000:.0f} mA")
         if "battery" in data:
-            self._flight_value("Battery", f'{data["battery"]} %')
+            pct = data["battery"]
+            # No battery monitor fitted reports "--"; "-- %" read as a value.
+            self._flight_value(
+                "Battery", f"{pct} %" if isinstance(pct, (int, float)) else "--")
             self.last_battery = data["battery"] if isinstance(data["battery"], (int, float)) else None
             self.horizon_widget.update_field(battery=data["battery"])
         if "roll" in data and "pitch" in data:
