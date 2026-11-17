@@ -2,12 +2,14 @@
 
 [← Testing with SITL](testing-with-sitl.md)
 
-Two complete sorties were flown on real ArduPilot **V4.7.2 (fb773567)** SITL
+Each airframe flew a complete sortie **twice** on real ArduPilot **V4.7.2 (fb773567)** SITL
 (the prebuilt x86_64 binaries), driven through the GCS's own controls by
 [`tools/sitl_interface_flight.py`](../../tools/sitl_interface_flight.py). A
 second MAVLink link (TCP 5761), which the GCS never used, recorded what the
-vehicle actually did. The GCS commit was `67d1dcf` and the driver commit was
-`59fcbf7`.
+vehicle actually did. Flight 1 ran on GCS `67d1dcf`, and flight 2 on
+`2432366` (which adds the battery-cell fix). The driver was `59fcbf7` both
+times. The table shows flight 1; the repeat table below compares both
+flights.
 
 | | VTOL (ArduPlane `--model quadplane`) | Copter (ArduCopter `--model quad`) |
 | --- | --- | --- |
@@ -22,6 +24,23 @@ vehicle actually did. The GCS commit was `67d1dcf` and the driver commit was
 | Return + land | QRTL action: 0.1 m from home, disarmed | RTL action: 0.0 m from home, disarmed |
 | GCS altitude vs vehicle | 0.03 m median, 0.31 m max | 0.01 m median, 0.25 m max |
 | GCS mode vs vehicle | 100 % of 205 samples | 100 % of 239 samples |
+
+## Repeat flights
+
+| | VTOL flight 1 | VTOL flight 2 | Copter flight 1 | Copter flight 2 |
+| --- | --- | --- | --- | --- |
+| Checks passed | 27/27 | 27/27 | 32/32 | 32/32 |
+| Arm attempts | 1 | 1 | 2 | 2 |
+| Takeoff climb | 16 s | 16 s | 13 s | 13 s |
+| Go-to closest approach | 2.0 m | 2.6 m | 0.1 m | 0.2 m |
+| AUTO mission time | 64 s | 64 s | 81 s | 81 s |
+| Touchdown from home | 0.1 m | 0.0 m | 0.0 m | 0.0 m |
+| Total sortie | 205 s | 205 s | 240 s | 238 s |
+| Altitude error, median / max | 0.03 / 0.31 m | 0.04 / 0.44 m | 0.01 / 0.25 m | 0.01 / 0.33 m |
+| Mode agreement | 100 % | 100 % | 100 % | 100 % |
+
+No command from the non-matching interface reached either vehicle in any of
+the four flights.
 
 ## Findings
 
@@ -39,11 +58,11 @@ vehicle actually did. The GCS commit was `67d1dcf` and the driver commit was
   The GCS warned first in its pre-arm dialog and showed the rejection. The
   second attempt armed.
 - **Fixed:** the top-strip Battery cell printed `-- %` when the vehicle has no
-  battery monitor. It now prints `--`.
+  battery monitor. It now prints `--`, confirmed in every flight-2 sample.
 
 ## Not covered
 
-This test used SITL, not hardware: no wind, ideal GPS, one run per airframe.
+This test used SITL, not hardware: no wind, ideal GPS, two runs per airframe.
 It did not cover:
 
 - the Plan screen's commands checked per airframe;
