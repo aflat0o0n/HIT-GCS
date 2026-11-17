@@ -4382,6 +4382,28 @@ SCREEN_MARGIN_W = 60
 SCREEN_MARGIN_H = 80
 
 
+def dark_window_css():
+    """Stylesheet for a top-level window: the dark background, plus the
+    message boxes that inherit it.
+
+    A bare "background-color" on a window reaches every child, including
+    the QMessageBox confirmations parented to it (Arm, Disarm, Takeoff,
+    Go To...). Their text keeps the platform's default colour - black on a
+    light-mode desktop - so the safety prompts read dark-on-dark. The
+    dialogs get their own panel colour and theme text here."""
+    return (
+        f"* {{ background-color: {BG}; }}"
+        f"QMessageBox {{ background-color: {PANEL}; }}"
+        f"QMessageBox QLabel {{ color: {TEXT}; background: transparent;"
+        f" font-size: 13px; }}"
+        f"QMessageBox QPushButton {{ background-color: #2A2624; color: {TEXT};"
+        f" border: 1px solid {PANEL_EDGE}; border-radius: 4px;"
+        f" padding: 5px 16px; min-width: 64px; }}"
+        f"QMessageBox QPushButton:hover {{ border: 1px solid {TEXT_MUTED}; }}"
+        f"QMessageBox QPushButton:default {{ border: 1px solid {HIT_GOLD}; }}"
+    )
+
+
 def screen_of(win, ref=None):
     """The screen this window will appear on, preferring the one `ref` is on."""
     for candidate in (ref, win):
@@ -4480,7 +4502,7 @@ class ToolWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(content)
         self.setCentralWidget(holder)
-        self.setStyleSheet(f"background-color: {BG};")
+        self.setStyleSheet(dark_window_css())
 
     def closeEvent(self, event):
         # The operator clicking X should only HIDE this window: the built
@@ -7864,7 +7886,7 @@ class GroundControlStation(QMainWindow):
         if not self.leaflet_available:
             status_parts.append("No offline map library - run download_leaflet.py once")
         self.statusBar().showMessage("  |  ".join(status_parts))
-        self.setStyleSheet(f"background-color: {BG};")
+        self.setStyleSheet(dark_window_css())
         # A theme rebuild re-creates this bar while the Plan window may still
         # be open; re-apply the open-window marks to the new buttons.
         self._refresh_tab_highlights()
