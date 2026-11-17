@@ -117,6 +117,7 @@ class Observer(threading.Thread):
                       "lon": None, "alt": None, "vtol": None, "climb": None,
                       "throttle": None, "airspeed": None, "landed": None}
         self.events, self.track = [], []
+        self.rc = None
         self.ready = threading.Event()
         self._stop = threading.Event()
 
@@ -130,6 +131,9 @@ class Observer(threading.Thread):
         # Ask for the streams this observer needs on its own port.
         m.mav.request_data_stream_send(m.target_system, m.target_component,
                                        0, 5, 1)
+        rc = m.recv_match(type="RC_CHANNELS", blocking=True, timeout=10)
+        if rc is not None:
+            self.rc = [getattr(rc, f"chan{i}_raw") for i in range(1, 9)]
         self.ready.set()
         self.ev("observer attached")
         while not self._stop.is_set():
@@ -170,6 +174,38 @@ class Observer(threading.Thread):
         self._stop.set()
 
 
+class Sticks(threading.Thread):
+    """The pilot's RC transmitter, fed to SITL's RC input (UDP 5501).
+
+    Loiter / QLoiter / AltHold / PosHold are pilot-assisted: the throttle
+    stick commands climb rate, and SITL with no transmitter holds it at
+    minimum - so those modes descend to the ground. A pilot flying them
+    holds the stick at centre. Every channel is sent at the value SITL
+    already had (read from RC_CHANNELS), so no mode switch moves; only the
+    throttle changes, and only when the sortie says so."""
+    daemon = True
+
+    def __init__(self, pwm):
+        super().__init__()
+        self.pwm = list(pwm[:8])
+        self._stop = threading.Event()
+
+    def throttle(self, value, why=""):
+        self.pwm[2] = int(value)
+        note(f"RC throttle stick -> {value}{' (' + why + ')' if why else ''}")
+
+    def run(self):
+        import socket
+        import struct
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        while not self._stop.is_set():
+            sock.sendto(struct.pack("<8H", *self.pwm), ("127.0.0.1", 5501))
+            time.sleep(0.05)
+
+    def stop(self):
+        self._stop.set()
+
+
 def pump(seconds):
     loop = QEventLoop()
     QTimer.singleShot(int(seconds * 1000), loop.quit)
@@ -193,6 +229,12 @@ def main():
     if not obs.ready.wait(60):
         print("observer could not attach to SITL on", OBSERVER)
         return 99
+
+    sticks = None
+    if obs.rc and os.environ.get("RC_STICKS", "1") == "1":
+        sticks = Sticks(obs.rc)
+        sticks.start()
+        note(f"RC transmitter attached: {obs.rc}")
 
     app = QApplication(sys.argv)
 
@@ -369,6 +411,8 @@ def main():
                        120)
     check(f"takeoff to {CFG['takeoff_alt']:.0f} m", climbed,
           f"alt {vstate('alt'):.1f} m after {time.time() - t_to:.0f} s")
+    if sticks is not None:
+        sticks.throttle(1500, "pilot centres the stick once airborne")
     if VEHICLE == "copter":
         strip = win.flight_boxes["copter"].value_labels
         check("copter strip shows VS and Throttle in flight",
@@ -400,6 +444,9 @@ def main():
         pump(8)
         drift = haversine(a0[0], a0[1], vstate("lat"), vstate("lon"))
         note(f"{name}: drift {drift:.1f} m, alt {a0[2]:.1f}->{vstate('alt'):.1f}")
+        check(f"{name} holds altitude (within 3 m over 8 s)",
+              abs(vstate("alt") - a0[2]) <= 3.0,
+              f"{a0[2]:.1f} -> {vstate('alt'):.1f} m, drift {drift:.1f} m")
         hl = "background-color: " + g.HIT_RED in p.styleSheet()
         check(f"{name} button lit as the active mode", hl)
     shot("hold")
@@ -426,6 +473,8 @@ def main():
     phase("return + land")
     act = CFG["home_action"]
     btn = win.mode_buttons_by_profile[VEHICLE][act][0]
+    if sticks is not None:
+        sticks.throttle(1000, "pilot lowers the stick for the landing")
     check(f"{act} action button enabled", btn.isEnabled())
     btn.click()
     check(f"{act} engaged", wait_for(lambda: vstate("mode") == act, 15),
@@ -474,6 +523,8 @@ def main():
 
     timer.stop()
     obs.stop()
+    if sticks is not None:
+        sticks.stop()
     win.toggle_connection()
     pump(1)
     log = [list(r) for r in (list(getattr(win, "_pending_log", []))
