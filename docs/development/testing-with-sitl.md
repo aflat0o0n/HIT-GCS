@@ -188,6 +188,12 @@ or Copter (`VEHICLE=copter`, ArduCopter `--model quad`) interface and checks
 each step against an observer link on TCP 5761. The latest results are in
 [SITL flight report](sitl-flight-report.md).
 
+### Copter interface, every control
+
+[`tools/copter_function_test.py`](../../tools/copter_function_test.py) exercises
+every Copter mode, action and safeguard on ArduCopter SITL. Results:
+[Copter functional test](copter-function-test.md).
+
 ## End-to-end flight test
 
 [`GCS/test_flight.py`](../../GCS/test_flight.py) is a full regression that drives
