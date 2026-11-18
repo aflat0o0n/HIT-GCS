@@ -2081,7 +2081,8 @@ class AttitudeIndicator(QWidget):
         painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
         painter.drawText(QRectF(4, h - bottom_h, w / 2, bottom_h),
                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.mode or "--")
-        batt_text = f"{self.battery}%" if self.battery is not None else "--"
+        batt_text = (f"{self.battery}%"
+                     if isinstance(self.battery, (int, float)) else "--")
         gps_short = self.gps_text if self.gps_text and self.gps_text != "--" else ""
         right_text = f"{batt_text} {gps_short}".strip()
         painter.drawText(QRectF(w / 2, h - bottom_h, w / 2 - 4, bottom_h),
@@ -7621,6 +7622,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_sats = None
         self.last_hdop = None
         self.last_battery = None
+        # False when the FC reads no pack voltage (on USB, no flight battery)
+        self.battery_present = None
         self.last_gps_fix = None      # fix type text, for the pre-arm check
         self.last_ekf_ok = None       # None = not reported yet, not "fine"
         self.last_known_params = {}     # what the VEHICLE last confirmed
@@ -10662,6 +10665,8 @@ class GroundControlStation(QMainWindow):
         self.last_gps_sats = None
         self.last_hdop = None
         self.last_battery = None
+        # False when the FC reads no pack voltage (on USB, no flight battery)
+        self.battery_present = None
         self.last_gps_fix = None
         self.last_ekf_ok = None
         # Link down: re-detect the vehicle from its next heartbeat. This
@@ -10751,7 +10756,10 @@ class GroundControlStation(QMainWindow):
             warnings.append("No GPS accuracy (HDOP) received yet")
         elif self.last_hdop > MAX_HDOP_FOR_ARM:
             warnings.append(f"Poor GPS accuracy (HDOP {self.last_hdop}, recommended \u2264 {MAX_HDOP_FOR_ARM})")
-        if not isinstance(self.last_battery, (int, float)):
+        if self.battery_present is False:
+            warnings.append("No flight battery detected - the flight "
+                            "controller reads no pack voltage")
+        elif not isinstance(self.last_battery, (int, float)):
             warnings.append("No battery level received yet")
         elif self.last_battery < MIN_BATTERY_FOR_ARM:
             warnings.append(f"Low battery: {self.last_battery}% (recommended \u2265 {MIN_BATTERY_FOR_ARM}%)")
@@ -10867,6 +10875,11 @@ class GroundControlStation(QMainWindow):
             # nothing while it climbs on all four lift motors.
             self._flight_value(
                 "Current", "--" if a is None else f"{a * 1000:.0f} mA")
+        if "battery_present" in data:
+            if data["battery_present"] is False and self.battery_present is not False:
+                self.log_message("No flight battery detected (no pack voltage) - "
+                                 "battery %, volts and current shown as --", "warning")
+            self.battery_present = data["battery_present"]
         if "battery" in data:
             pct = data["battery"]
             # No battery monitor fitted reports "--"; "-- %" read as a value.

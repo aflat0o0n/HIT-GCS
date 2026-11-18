@@ -268,6 +268,8 @@ mode        str      armed        bool
 vehicle     str Bridge family ("plane"|"vtol"|"copter"|"type_<n>") or None
 sysid, mav_type  int — vehicle identity (same aircraft vs a different one)
 climb       float m/s (VFR_HUD)   throttle     int percent
+battery_present  bool - False when the FC reads < 2 V or 65.535 V (no pack,
+            e.g. FC on USB); battery / battery_v / battery_a are then --/None
 home_lat, home_lon, home_alt   float or None
 lat, lon    float (only when a fix exists)
 alt         float relative        alt_amsl     float or None

@@ -82,6 +82,23 @@ INTERFACE_FOR_FAMILY = {"plane": "vtol", "vtol": "vtol", "copter": "copter"}
 INTERFACE_NAMES = {"vtol": "VTOL", "copter": "Copter"}
 
 
+# A flight battery is only taken to be connected when the FC actually
+# measures one. With the FC on USB and no battery, ArduPilot's monitor
+# still runs: the voltage pin reads ~0 V, but the current sensor's zero
+# offset reads as a few amps and the "remaining" figure, estimated from
+# capacity minus integrated mAh, stays at a believable 90-100 %. A fully
+# flat 1S LiPo still reads ~3 V, so anything under this is no battery.
+# 65.535 V is UINT16_MAX: the FC is not measuring voltage at all.
+BATTERY_PRESENT_MIN_V = 2.0
+BATTERY_NOT_MEASURED_V = 65.0
+
+
+def battery_present(volts):
+    """True when the FC reports a pack voltage only a real battery gives."""
+    return (volts is not None
+            and BATTERY_PRESENT_MIN_V <= volts < BATTERY_NOT_MEASURED_V)
+
+
 def interface_for_vehicle(family):
     """"vtol" / "copter" for a Bridge vehicle family, None if neither."""
     return INTERFACE_FOR_FAMILY.get(family)
@@ -331,7 +348,13 @@ class MavlinkThread(QThread):
         # forwarded. The flight box across the top of the map wants all
         # three.
         volts = snap.get("battery_v")
-        out["battery_v"] = None if not volts else round(volts, 2)
+        present = battery_present(volts)
+        out["battery_present"] = present
+        out["battery_v"] = round(volts, 2) if present else None
+        if not present:
+            # No pack on the FC: its percentage and current are artefacts
+            # of the monitor (see BATTERY_PRESENT_MIN_V), not readings.
+            out["battery"] = "--"
 
         # ArduPilot reports current as -1 when no current sensor is
         # fitted, and the Bridge only stores readings >= 0 - so the field
@@ -341,10 +364,11 @@ class MavlinkThread(QThread):
         # dash. Latch the first real reading and send None until one
         # arrives.
         amps = snap.get("battery_a")
-        if amps:
+        if amps and present:
             self._saw_current = True
         out["battery_a"] = (round(amps, 3)
-                            if getattr(self, "_saw_current", False) else None)
+                            if present and getattr(self, "_saw_current", False)
+                            else None)
 
         # Distance to the active waypoint, only while a leg is actually
         # being flown (see _NAV_MODES).

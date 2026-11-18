@@ -22,6 +22,7 @@ Last updated: 2026-11-18, branch `dev+copter`.
 | Fix: battery cell showed `-- %` with no battery monitor | frontend | `2432366` |
 | Fix: confirmation dialogs unreadable (dark on dark) on light-mode desktops | frontend, `dark_window_css()` | `c72e4d7` |
 | Fix: Set Home dialog said "m above home" for an AMSL altitude | frontend | `e5987a2` |
+| Fix: battery %, current shown with no flight battery connected (FC on USB) | `mavlink_thread.battery_present()`, frontend, `tools/battery_display_check.py` | next commit after `d78f5c2` |
 | Test reports | `docs/development/sitl-flight-report.md`, `docs/development/copter-function-test.md` | `2432366`, `ec0f19e`, `6290a83` |
 | User guide for the selector | `docs/user-guide/vehicle-selector.md` | `67d1dcf` |
 | Tutorial and both test reports as offline HTML pages | `docs/reports/` (index in `README.md`) | after `d7a3d55` |
@@ -77,6 +78,15 @@ Test results at the time of writing:
 - **A copter on the ground refuses AUTO** without a TAKEOFF mission item ("Auto: Missing Takeoff Cmd"). The tested flow is the Takeoff button, then Auto.
 - **Smart RTL retraces the path backwards.** Its first leg can lead away from home.
 - **At the end of a mission ArduPlane switches itself to RTL.** In the dataflash `MODE` messages, `Rsn 8` is mission end and `Rsn 2` is GCS command; use the reason to attribute a mode change.
+- **A flight controller on USB with no flight battery still reports
+  battery numbers.** Its monitor reads ~0 V, but the current sensor's offset
+  shows as a few amps, and "remaining" (capacity minus integrated mAh) stays
+  at 90-100 %. This was seen on real hardware: "Battery 91 %, Current 1980 mA"
+  with only the FC on the PC. `mavlink_thread.battery_present()` now treats
+  < 2 V (a flat 1S cell still reads ~3 V) or 65.535 V (UINT16_MAX, not
+  measured) as no battery. Battery %, volts and current then show `--`, and
+  the pre-arm check says "No flight battery detected". The check is
+  `tools/battery_display_check.py`.
 - **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.
 - **The Copter's first Arm is often refused** with "Need Position Estimate" while the EKF settles; it arms about 10 s later.
 - A **QuadPlane GCS takeoff in GUIDED** and a **VTOL return** need `Q_GUIDED_MODE 1` and `Q_RTL_MODE 1`.
