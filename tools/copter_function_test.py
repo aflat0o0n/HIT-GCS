@@ -61,7 +61,8 @@ OBSERVER = os.environ.get("OBSERVER", "tcp:127.0.0.1:5761")
 HOME = (33.675, 72.95)
 PLAN = os.path.join(HERE, "plans", "taxila_copter_box.json")
 GOTO = (33.6762, 72.9514)
-PARAM = ("WPNAV_SPEED", 750.0)       # a harmless, verifiable write
+PARAM = ("WP_SPD", 12.0)        # waypoint speed, m/s (WPNAV_SPEED before 4.7)
+BAD_PARAM = "WPNAV_SPEED"       # gone in ArduCopter 4.7: a write must FAIL
 
 T0 = time.time()
 CHECKS, TIMELINE, DIALOGS, SAMPLES, PHASES = [], [], [], [], []
@@ -460,6 +461,10 @@ def main():
     check("D. Parameters", f"{PARAM[0]} read matches the vehicle",
           orig is not None and abs(win.last_known_params.get(PARAM[0], -1) - orig) < 1e-3,
           f"GCS {win.last_known_params.get(PARAM[0])} / vehicle {orig}")
+    if orig is None:
+        check("D. Parameters", f"{PARAM[0]} write and restore", False,
+              f"{PARAM[0]} not found on this firmware - write skipped")
+        orig = PARAM[1]
     win.pending_params = {PARAM[0]: PARAM[1]}
     win.write_pending_parameters()
     obs_val = lambda: obs.params.get(PARAM[0])   # noqa: E731
@@ -477,6 +482,18 @@ def main():
     wait_for(lambda: obs_val() is not None, 10)
     check("D. Parameters", f"restore {PARAM[0]} = {orig:g}",
           obs_val() is not None and abs(obs_val() - orig) < 1e-3, f"vehicle {obs_val()}")
+    # a parameter the firmware does not have must be reported as FAILED
+    n_dlg = len(DIALOGS)
+    win.pending_params = {BAD_PARAM: 750.0}
+    win.write_pending_parameters()
+    wait_for(lambda: any(d["title"] == "Some Parameters Were Not Written"
+                         for d in DIALOGS[n_dlg:]), 20)
+    bad = [d for d in DIALOGS[n_dlg:] if d["title"] == "Some Parameters Were Not Written"]
+    check("D. Parameters", f"writing a parameter the firmware lacks ({BAD_PARAM}) "
+          "is reported as failed", bool(bad) and BAD_PARAM in win.pending_params,
+          (bad[0]["text"].replace("\n", " / ")[:160] if bad else "no failure dialog"))
+    win.pending_params.clear()
+    win._update_pending_label()
     for w_ in list(getattr(win, "_tool_windows", {}).values()):
         w_.hide()
     # ArduPlane Fail Safe page must not write to a copter
