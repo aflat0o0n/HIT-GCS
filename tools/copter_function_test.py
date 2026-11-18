@@ -655,13 +655,20 @@ def main():
     check("G. Modes in flight", "Auto flies every waypoint", reached == len(plan),
           f"{reached}/{len(plan)} in {time.time() - t_a:.0f} s")
     shot("auto_done")
+    # Smart RTL retraces the recorded path backwards, so from the last
+    # waypoint its first leg is back toward the one before it - which on
+    # this box is AWAY from home. Check it closes on that waypoint.
+    prev = (plan[-2]["lat"], plan[-2]["lon"])
+    p0 = haversine(v("lat"), v("lon"), *prev)
     d0 = haversine(v("lat"), v("lon"), *HOME)
     ok = press_mode("SMART_RTL")
     pump(12)
+    p1 = haversine(v("lat"), v("lon"), *prev)
     d1 = haversine(v("lat"), v("lon"), *HOME)
-    check("G. Modes in flight", "Smart RTL heads back along the flown path",
-          ok and v("mode") == "SMART_RTL", f"{d0:.0f} m -> {d1:.0f} m from home "
-          "in 12 s (retracing the route)")
+    check("G. Modes in flight", "Smart RTL retraces the flown path (back toward WP3)",
+          ok and v("mode") == "SMART_RTL" and p1 < p0 - 20,
+          f"to WP{len(plan) - 1}: {p0:.0f} -> {p1:.0f} m in 12 s "
+          f"(to home {d0:.0f} -> {d1:.0f} m)")
     press_mode("BRAKE")
     pump(3)
     land_pt = (v("lat"), v("lon"))
@@ -732,14 +739,16 @@ def main():
            "hdg_err_deg": stat(hdg_e), "vs_err_ms": stat(vs_e),
            "mode_agree_pct": round(100 * mode_ok / max(1, n_mode), 1),
            "throttle_agree_pct": round(100 * thr_ok / max(1, n_thr), 1)}
-    check("H. Fidelity", "altitude: median error < 0.5 m", (fid["alt_err_m"][0] or 9) < 0.5,
+    def under(pair, lim):
+        return pair[0] is not None and pair[0] < lim
+    check("H. Fidelity", "altitude: median error < 0.5 m", under(fid["alt_err_m"], 0.5),
           fid["alt_err_m"])
-    check("H. Fidelity", "position: median error < 1 m", (fid["pos_err_m"][0] or 9) < 1,
+    check("H. Fidelity", "position: median error < 1 m", under(fid["pos_err_m"], 1.0),
           fid["pos_err_m"])
-    check("H. Fidelity", "heading: median error < 3 deg", (fid["hdg_err_deg"][0] or 99) < 3,
+    check("H. Fidelity", "heading: median error < 3 deg", under(fid["hdg_err_deg"], 3.0),
           fid["hdg_err_deg"])
     check("H. Fidelity", "vertical speed: median error < 0.3 m/s",
-          (fid["vs_err_ms"][0] or 9) < 0.3, fid["vs_err_ms"])
+          under(fid["vs_err_ms"], 0.3), fid["vs_err_ms"])
     check("H. Fidelity", "flight mode matches in >= 95% of samples",
           fid["mode_agree_pct"] >= 95, fid["mode_agree_pct"])
     check("H. Fidelity", "throttle within 3% in >= 95% of samples",
