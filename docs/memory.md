@@ -24,6 +24,7 @@ Last updated: 2026-11-18, branch `dev+copter`.
 | Fix: Set Home dialog said "m above home" for an AMSL altitude | frontend | `e5987a2` |
 | Test reports | `docs/development/sitl-flight-report.md`, `docs/development/copter-function-test.md` | `2432366`, `ec0f19e`, `6290a83` |
 | User guide for the selector | `docs/user-guide/vehicle-selector.md` | `67d1dcf` |
+| Tutorial and both test reports as offline HTML pages | `docs/reports/` (index in `README.md`) | after `d7a3d55` |
 
 Test results at the time of writing:
 

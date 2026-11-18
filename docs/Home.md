@@ -12,6 +12,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ## Contents
 
 ### Overview
+- [Reports and tutorial (HTML)](reports/README.md) — the operator tutorial and
+  the SITL test reports, as self-contained pages that open offline.
 - [Project memory](memory.md) — decisions, pitfalls found the hard way, how to
   test, and open items. Read this before changing the code, and add to it.
 - [Getting started](getting-started.md) — install, run, and make your first connection.

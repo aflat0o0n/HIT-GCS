@@ -1,0 +1,26 @@
+# Reports and tutorial (HTML)
+
+[← Documentation home](../Home.md)
+
+Self-contained HTML pages: every screenshot and chart is embedded, so each
+file opens directly in a browser with no internet and no server. Download or
+clone the repository and double-click a file. On GitHub, open the file and use
+**Download raw file**, because GitHub shows HTML as source.
+
+| File | What it is |
+| --- | --- |
+| [`hit-gcs-tutorial.html`](hit-gcs-tutorial.html) | **HIT GCS Tutorial.** Basic terms, the screen at a glance, setting up with Mission Planner (simulation and real aircraft), connecting a VTOL or Copter, adding waypoints, and flying the mission step by step. There is a VTOL / Copter switch for the flight steps, plus troubleshooting. |
+| [`sitl-flight-test-report.html`](sitl-flight-test-report.html) | **SITL flight test: VTOL and Copter interfaces.** A full sortie per airframe on ArduPilot 4.7.2 SITL, flown twice each (VTOL 27/27, Copter 32/32), with tracks, altitude fidelity and a flight 1 vs flight 2 comparison. |
+| [`copter-function-test-report.html`](copter-function-test-report.html) | **Quad copter functional test.** Every Copter control and safeguard exercised on ArduCopter 4.7.2 SITL (57/57): a coverage table, a flight timeline, results by area, telemetry fidelity, and findings. |
+
+Plain-text summaries of the two test reports live in
+[`../development/sitl-flight-report.md`](../development/sitl-flight-report.md) and
+[`../development/copter-function-test.md`](../development/copter-function-test.md).
+
+These pages were also published as private claude.ai artifacts on 2026-11-17/18.
+The files here are copies of those versions, so they don't need a claude.ai
+account. The pages load their fonts from Google Fonts when online and fall back
+to system fonts offline.
+
+They are snapshots of the GCS at commit `6290a83` and before. When the GCS
+changes, regenerate them, or note here which version they describe.
