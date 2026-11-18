@@ -1,0 +1,122 @@
+# Project memory
+
+[← Documentation home](Home.md)
+
+A running record of decisions, lessons and open items: what you need to know
+before changing this GCS that the code alone does not tell you. Read it
+together with [`PROJECT_CONTEXT.md`](../PROJECT_CONTEXT.md), which describes the
+architecture. **Add to this file whenever you learn something the hard way.**
+
+Last updated: 2026-11-18, branch `dev+copter`.
+
+---
+
+## 1. What the `dev+copter` branch added
+
+| Work | Where | Commit |
+| --- | --- | --- |
+| VTOL / Copter interface selector in the header, a full Copter interface, and the command lock | `GCS_Project/gcs_frontend_pyqt6.py`, `GCS_Project/mavlink_thread.py`, `GCS/mavlink_bridge.py` | `67d1dcf` |
+| Copter map icon | `GCS_Project/assets/copter.svg` | `67d1dcf` |
+| SITL sortie driver for both airframes | `tools/sitl_interface_flight.py` | `b904438`, `59fcbf7` |
+| Copter functional test (57 checks) | `tools/copter_function_test.py` | `90c9a9d` … `68cafb4` |
+| Fix: battery cell showed `-- %` with no battery monitor | frontend | `2432366` |
+| Fix: confirmation dialogs unreadable (dark on dark) on light-mode desktops | frontend, `dark_window_css()` | `c72e4d7` |
+| Fix: Set Home dialog said "m above home" for an AMSL altitude | frontend | `e5987a2` |
+| Test reports | `docs/development/sitl-flight-report.md`, `docs/development/copter-function-test.md` | `2432366`, `ec0f19e`, `6290a83` |
+| User guide for the selector | `docs/user-guide/vehicle-selector.md` | `67d1dcf` |
+
+Test results at the time of writing:
+
+- `tools/vehicle_selector_check.py`: 43/43.
+- `tools/sitl_interface_flight.py`: VTOL 27/27 and Copter 32/32, each flown twice.
+- `tools/copter_function_test.py`: 57/57.
+- `tools/button_audit.py` phase A: 75 buttons, 0 errors.
+
+---
+
+## 2. Design decisions (and why)
+
+### VTOL / Copter interface selection
+
+- **Three separate state fields** on `GroundControlStation`:
+  - `detected_vehicle_type` (`"vtol"`, `"copter"`, `"unsupported"` or `None`) comes from the HEARTBEAT and is **authoritative for commands**;
+  - `selected_interface` is what is displayed;
+  - `selection_mode` is `"auto"` or `"manual"`.
+- **A manual choice is tied to a vehicle.** `_manual_vehicle_id = (sysid, mav_type)` is recorded at the click. A re-dial of the same aircraft keeps the manual choice; a different aircraft returns to automatic. A manual choice made with nothing connected counts as "no vehicle", so the first connection always goes automatic.
+- **Plane and QuadPlane both map to the VTOL interface.** A QuadPlane usually reports `MAV_TYPE_FIXED_WING`, and plain ArduPlane uses the same mode table. Every multirotor MAV_TYPE (2, 3, 4, 13, 14, 15, 29, 35, 43) maps to Copter. Anything else is `"unsupported"`, and no interface may fly it.
+- **Mode numbers always come from the interface's own table** (`VEHICLE_PROFILES[iface]["modes"]`), never a global table. Plane and Copter numbers overlap with different meanings: 20 is QLAND on Plane and GUIDED_NOGPS on Copter.
+- **The command lock is enforced twice:**
+  1. `GroundControlStation.flight_command_allowed()` in the GUI (buttons disabled, a log line);
+  2. `MavlinkThread._interface_refusal()` at send time, against `bridge.state["vehicle"]`.
+
+  Every flight command passes `interface=` to the queue.
+- **Disarm is never locked.** It is safe for every airframe and must always be one click away.
+- **Selecting an interface never writes to the flight controller.** It changes the display only.
+- **The map icon shows the detected airframe when one is known**, even while the other interface is previewed. It is live telemetry of a real aircraft.
+
+### Look and feel
+
+- The header has exactly one red control (Arm). Gold means "this is the one that is up". The interface-mismatch warning uses amber (`INTERFACE_WARN`), so it never competes with Arm.
+- Top-level windows use `dark_window_css()`, never a bare `background-color` stylesheet. A bare declaration cascades into `QMessageBox`es, whose text keeps the platform colour (black on light-mode Windows).
+
+---
+
+## 3. Pitfalls found the hard way
+
+### Files and code
+
+- **`GCS_Project/gcs_frontend_pyqt6.py` uses CRLF line endings.** Editing it with Python `open(..., 'r')` and writing it back converts the whole file to LF, and the diff becomes all 11 000 lines. Edit in binary mode, or check `git diff --stat` before committing. The other source files are LF.
+- **A column flexbox stretches small images** in the artifact/report pages; use `align-self: flex-start`. (This matters only for generated HTML reports.)
+- **`value or default` treats `0.0` as missing.** A perfect 0.0 error was once scored as a failure. Test with `is None`.
+
+### ArduPilot / SITL
+
+- **ArduCopter 4.7 renamed `WPNAV_SPEED` to `WP_SPD`** (now in m/s). Expect other `WPNAV_*` names to move as well. The GCS reports a write to a missing name as failed, which is correct.
+- **AltHold, Loiter, PosHold, Stabilize (Copter) and QLoiter, QHover (VTOL) take the RC throttle stick as the climb rate.** SITL with no transmitter holds the throttle at minimum, so these modes descend to the ground. The SITL test tools feed SITL's RC input (UDP 5501) with SITL's own channel values and only move the throttle. Never change the other channels: channel 5 (Copter) or 8 (Plane) is the flight-mode switch.
+- **A copter on the ground refuses AUTO** without a TAKEOFF mission item ("Auto: Missing Takeoff Cmd"). The tested flow is the Takeoff button, then Auto.
+- **Smart RTL retraces the path backwards.** Its first leg can lead away from home.
+- **At the end of a mission ArduPlane switches itself to RTL.** In the dataflash `MODE` messages, `Rsn 8` is mission end and `Rsn 2` is GCS command; use the reason to attribute a mode change.
+- **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.
+- **The Copter's first Arm is often refused** with "Need Position Estimate" while the EKF settles; it arms about 10 s later.
+- A **QuadPlane GCS takeoff in GUIDED** and a **VTOL return** need `Q_GUIDED_MODE 1` and `Q_RTL_MODE 1`.
+
+### Running the GUI headless
+
+- Linux needs `libegl1`, `libgl1`, `libxkbcommon0`, `libnss3` and related packages for PyQt6-WebEngine. Use `QT_QPA_PLATFORM=offscreen` and `QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox`.
+- `win.grab()` captures the main window only. The Plan window and dialogs are separate top-level windows; grab them individually.
+- Patch `QMessageBox.question` / `warning` to answer automatically in tests. The GCS uses the static helpers everywhere.
+
+---
+
+## 4. How to test
+
+```bash
+QT_QPA_PLATFORM=offscreen python tools/vehicle_selector_check.py      # no SITL needed
+```
+
+```bash
+./arducopter -w --model quad --home 33.675,72.95,520,0 --defaults copter.parm \
+    --serial0 tcp:0 --serial1 tcp:1 --serial2 tcp:2 &
+QT_QPA_PLATFORM=offscreen python tools/copter_function_test.py
+```
+
+```bash
+./arduplane -w --model quadplane --home 33.675,72.95,520,0 --defaults quadplane.parm \
+    --serial0 tcp:0 --serial1 tcp:1 --serial2 tcp:2 &
+QT_QPA_PLATFORM=offscreen VEHICLE=vtol python tools/sitl_interface_flight.py
+```
+
+The prebuilt SITL binaries come from `firmware.ardupilot.org` (see
+[Testing with SITL](development/testing-with-sitl.md), Option D). The GCS
+connects on TCP 5762 (SERIAL2) and the test observer on 5761 (SERIAL1).
+`quadplane.parm` is ArduPilot's default with `Q_GUIDED_MODE 1` and
+`Q_RTL_MODE 1` appended.
+
+---
+
+## 5. Open items
+
+- **No Copter fail-safe page.** Settings → Fail Safe is ArduPlane-only. Its Write is refused unless a VTOL is connected, because Copter's `BATT_FS_LOW_ACT` list differs.
+- **The Plan screen is shared** and does not check mission commands against the airframe (`VTOL_TAKEOFF` / `VTOL_LAND` are QuadPlane-only).
+- **Not yet tested on SITL:** real fail-safe triggers (RC, GCS or battery loss), serial and UDP links, the camera and gimbal, wind and GPS errors, and a manual VTOL transition command.
+- **No pull request** has been opened from `dev+copter` yet.

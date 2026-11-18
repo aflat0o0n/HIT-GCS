@@ -12,6 +12,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ## Contents
 
 ### Overview
+- [Project memory](memory.md) — decisions, pitfalls found the hard way, how to
+  test, and open items. Read this before changing the code, and add to it.
 - [Getting started](getting-started.md) — install, run, and make your first connection.
 - [Architecture overview](architecture.md) — the single-process design, and how the
   frontend and backend fit together.
