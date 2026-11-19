@@ -267,6 +267,7 @@ class MavlinkThread(QThread):
                     continue
             self._emit_telemetry(snap)
             self._emit_home(snap)
+            self._report_other_components(snap)
             self.msleep(int(TELEMETRY_POLL_S * 1000))
 
         self.bridge.teardown()
@@ -402,6 +403,19 @@ class MavlinkThread(QThread):
         self.telemetry.emit(delta)
         if ("lat" in delta or "lon" in delta) and (lat or lon):
             self.position.emit(lat, lon)
+
+    def _report_other_components(self, snap):
+        """One status line per non-autopilot device heard on the vehicle's
+        link (companion computer, gimbal, camera...), so the operator knows
+        it is there and that the GCS is not treating it as the aircraft."""
+        seen = getattr(self, "_comps_reported", set())
+        for desc in snap.get("other_components") or ():
+            if desc not in seen:
+                seen.add(desc)
+                self.status.emit(
+                    f"Also on the vehicle link: {desc} - not the flight "
+                    "controller; ignored for vehicle type and mode")
+        self._comps_reported = seen
 
     def _emit_home(self, snap):
         lat, lon = snap["home_lat"], snap["home_lon"]

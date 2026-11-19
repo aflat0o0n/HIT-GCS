@@ -204,6 +204,14 @@ link_alive       # derived in snapshot()
 ### Threading and locking
 
 - `_rx_loop` runs on a daemon thread and owns all message parsing → `self.state`.
+- **Only the flight controller's HEARTBEAT drives vehicle type, mode and armed.**
+  `is_autopilot_heartbeat()` rejects GCS, companion computer
+  (ONBOARD_CONTROLLER), gimbal, camera, ADS-B, battery, OSD and similar types, and
+  `MAV_AUTOPILOT_INVALID`. `connect()` waits for an autopilot heartbeat, then sets
+  `master.target_system/target_component` and `_autopilot_comp` from it. The RX loop
+  ignores heartbeats from any other component, and lists them in
+  `state["other_components"]`, which `mavlink_thread` reports once each as a
+  status line.
 - `_lock` serialises outgoing sends.
 - `_subs` / `_subscribe()` / `_unsubscribe()` give mission and parameter protocol
   handlers their own message queues so they don't race the RX loop.

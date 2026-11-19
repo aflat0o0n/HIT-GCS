@@ -120,6 +120,45 @@ _VEHICLE_FAMILY = {
 }
 
 
+# Heartbeats from things on the vehicle's link that are NOT the vehicle: a
+# companion computer (ONBOARD_CONTROLLER), gimbal, camera, ADS-B, smart
+# battery, OSD... They share the autopilot's system ID, so filtering on the
+# system ID alone let them overwrite the vehicle's type and mode - an
+# ONBOARD_CONTROLLER on a real copter turned the GCS's view of it into
+# "MAV_TYPE 18: not supported" with mode "Mode(0)".
+_NON_VEHICLE_TYPES = frozenset(
+    getattr(mavutil.mavlink, name) for name in (
+        "MAV_TYPE_GCS", "MAV_TYPE_ONBOARD_CONTROLLER", "MAV_TYPE_GIMBAL",
+        "MAV_TYPE_ADSB", "MAV_TYPE_CAMERA", "MAV_TYPE_CHARGING_STATION",
+        "MAV_TYPE_FLARM", "MAV_TYPE_SERVO", "MAV_TYPE_ODID",
+        "MAV_TYPE_BATTERY", "MAV_TYPE_PARACHUTE", "MAV_TYPE_LOG",
+        "MAV_TYPE_OSD", "MAV_TYPE_IMU", "MAV_TYPE_GPS", "MAV_TYPE_WINCH",
+        "MAV_TYPE_ILLUMINATOR", "MAV_TYPE_GRIPPER",
+        "MAV_TYPE_ANTENNA_TRACKER")
+    if hasattr(mavutil.mavlink, name))
+
+
+def is_autopilot_heartbeat(msg) -> bool:
+    """True for a HEARTBEAT sent by a flight controller, not by another
+    component (companion computer, gimbal, camera...) on the same link."""
+    if msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
+        return False
+    if msg.type in _NON_VEHICLE_TYPES:
+        return False
+    return msg.get_srcComponent() != mavutil.mavlink.MAV_COMP_ID_GIMBAL
+
+
+def describe_heartbeat(msg) -> str:
+    """'ONBOARD_CONTROLLER (system 1, component 191)' for log lines."""
+    try:
+        name = mavutil.mavlink.enums["MAV_TYPE"][msg.type].name
+        name = name.replace("MAV_TYPE_", "")
+    except (KeyError, AttributeError):
+        name = f"type {msg.type}"
+    return (f"{name} (system {msg.get_srcSystem()}, "
+            f"component {msg.get_srcComponent()})")
+
+
 def vehicle_family(mav_type):
     """The family name for a HEARTBEAT's MAV_TYPE ("type_<n>" if unknown)."""
     return _VEHICLE_FAMILY.get(mav_type, f"type_{mav_type}")
@@ -274,6 +313,7 @@ class Bridge:
             "ekf_ok": False, "ekf_flags": 0,
             "vehicle": None,          # "copter" | "plane" | "vtol"
             "mav_type": None,         # raw HEARTBEAT.type behind "vehicle"
+            "other_components": [],   # non-autopilot heartbeats seen (descriptions)
             "sysid": None,            # the vehicle's MAVLink system ID
             "vtol_state": None,       # "mc" | "fw" | "transition_*"
             "landed_state": None,     # 1 on ground, 2 in air (EXT_SYS_STATE)
@@ -303,12 +343,42 @@ class Bridge:
         self.master = mavutil.mavlink_connection(
             connection, baud=baud, source_system=GCS_SOURCE_SYSTEM)
         _harden_udp(self.master)
-        hb = self.master.wait_heartbeat(timeout=15)
+        # Wait for the FLIGHT CONTROLLER's heartbeat. A companion computer,
+        # gimbal or camera on the same link may well speak first; taking the
+        # first heartbeat of any kind identified the vehicle as whatever that
+        # was.
+        hb, others = None, {}
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            msg = self.master.recv_match(type="HEARTBEAT", blocking=True,
+                                         timeout=max(0.1, deadline - time.time()))
+            if msg is None:
+                break
+            if is_autopilot_heartbeat(msg):
+                hb = msg
+                break
+            others[(msg.get_srcSystem(), msg.get_srcComponent())] = msg
         if hb is None:
             self.master = None
+            heard = ", ".join(describe_heartbeat(m) for m in others.values())
+            if heard:
+                raise ConnectionError(
+                    f"No flight controller heartbeat on '{connection}' - only "
+                    f"{heard}. Check the FC is powered and connected to this "
+                    "link.")
             raise ConnectionError(
                 f"No heartbeat on '{connection}'. Check the port/address, "
                 "baud rate, and that the FC is powered.")
+        # Address the flight controller from now on, and remember which
+        # component it is: only its heartbeats may drive vehicle state.
+        self.master.target_system = hb.get_srcSystem()
+        self.master.target_component = hb.get_srcComponent()
+        self._autopilot_comp = hb.get_srcComponent()
+        self._other_components = set(others)
+        self.state["other_components"] = sorted(
+            describe_heartbeat(m) for m in others.values())
+        for m in others.values():
+            self._push_event(6, f"Also on the link: {describe_heartbeat(m)}")
         self.state["last_heartbeat"] = time.time()   # wait_heartbeat saw one
         # Identify the vehicle from the heartbeat that opened the link. The
         # Bridge object outlives a reconnect, so without this the previous
@@ -316,13 +386,12 @@ class Bridge:
         # and a different airframe on the same port would briefly be
         # reported as the old one.
         self.state["sysid"] = self.master.target_system
-        if getattr(hb, "type", None) not in (None,
-                                             mavutil.mavlink.MAV_TYPE_GCS):
-            self.state["mav_type"] = hb.type
-            self.state["vehicle"] = vehicle_family(hb.type)
-        else:
-            self.state["mav_type"] = None
-            self.state["vehicle"] = None
+        self.state["mav_type"] = hb.type
+        self.state["vehicle"] = vehicle_family(hb.type)
+        # The mode too, so the GCS never shows "no mode" for the second
+        # until the RX loop's first heartbeat. (Armed is left to the RX loop:
+        # its arm edge is what starts the flight log.)
+        self.state["mode"] = mavutil.mode_string_v10(hb)
         # After the heartbeat identifies the vehicle's peer, pin outgoing
         # packets to it so shared-port UDP doesn't send every command twice
         # (the other cause of MAV_MISSION_INVALID_SEQUENCE on mission upload).
@@ -399,6 +468,20 @@ class Bridge:
                 if (not from_vehicle or
                         msg.type == mavutil.mavlink.MAV_TYPE_GCS):
                     continue   # another ground station's heartbeat — ignore
+                if (not is_autopilot_heartbeat(msg) or msg.get_srcComponent()
+                        != getattr(self, "_autopilot_comp",
+                                   msg.get_srcComponent())):
+                    # a companion computer, gimbal, camera... on the vehicle
+                    key = (msg.get_srcSystem(), msg.get_srcComponent())
+                    others = getattr(self, "_other_components", set())
+                    if key not in others:
+                        others.add(key)
+                        self._other_components = others
+                        desc = describe_heartbeat(msg)
+                        self.state["other_components"] = sorted(
+                            set(self.state.get("other_components") or ()) | {desc})
+                        self._push_event(6, f"Also on the link: {desc}")
+                    continue
                 self.state["mode"] = mavutil.mode_string_v10(msg)
                 armed = bool(msg.base_mode &
                              mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)

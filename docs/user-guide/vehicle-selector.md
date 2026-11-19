@@ -90,6 +90,21 @@ on the link.
 
 To fly, select the matching interface or press **AUTO**.
 
+### Companion computers and other devices on the link
+
+A drone's link often carries more than the flight controller, such as a
+companion computer, a gimbal, a camera or a smart telemetry unit. Each sends
+its own heartbeat. The GCS takes the vehicle type and flight mode only from
+the flight controller. Each other device is noted once in the log, for
+example:
+
+    Also on the vehicle link: ONBOARD_CONTROLLER (system 1, component 191) -
+    not the flight controller; ignored for vehicle type and mode
+
+If **only** such devices answer, Connect fails with "No flight controller
+heartbeat … only ONBOARD_CONTROLLER (…)". Check the flight controller is
+powered and wired to that link.
+
 ### Unsupported vehicles
 
 A vehicle that is neither a VTOL nor a Copter (a rover, say) shows as

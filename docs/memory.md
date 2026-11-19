@@ -23,6 +23,7 @@ Last updated: 2026-11-18, branch `dev+copter`.
 | Fix: confirmation dialogs unreadable (dark on dark) on light-mode desktops | frontend, `dark_window_css()` | `c72e4d7` |
 | Fix: Set Home dialog said "m above home" for an AMSL altitude | frontend | `e5987a2` |
 | Fix: battery %, current shown with no flight battery connected (FC on USB) | `mavlink_thread.battery_present()`, frontend, `tools/battery_display_check.py` | next commit after `d78f5c2` |
+| Fix: a companion computer's heartbeat (MAV_TYPE 18) was taken for the vehicle | `mavlink_bridge.is_autopilot_heartbeat()`, `connect()`, `_rx_loop`; `tools/companion_heartbeat_check.py` | after `2e0c387` |
 | Test reports | `docs/development/sitl-flight-report.md`, `docs/development/copter-function-test.md` | `2432366`, `ec0f19e`, `6290a83` |
 | User guide for the selector | `docs/user-guide/vehicle-selector.md` | `67d1dcf` |
 | Tutorial and both test reports as offline HTML pages | `docs/reports/` (index in `README.md`) | after `d7a3d55` |
@@ -87,6 +88,18 @@ Test results at the time of writing:
   measured) as no battery. Battery %, volts and current then show `--`, and
   the pre-arm check says "No flight battery detected". The check is
   `tools/battery_display_check.py`.
+- **Not every heartbeat on the link is the vehicle.** A companion computer
+  (MAV_TYPE 18 ONBOARD_CONTROLLER), gimbal, camera, ADS-B or smart battery
+  sends HEARTBEATs with the vehicle's system ID. The Bridge used to believe
+  all of them. This was seen on real hardware: a copter showed
+  "MAV_TYPE 18: not supported" and mode "Mode(0)", with every control
+  locked. `mavlink_bridge.is_autopilot_heartbeat()` now filters them, and
+  `connect()` waits for the flight controller's own heartbeat, then locks
+  `target_component` and `_autopilot_comp` to it. Other devices are listed
+  once in the log ("Also on the vehicle link: ..."). If only such devices
+  answer, Connect fails and names them. The check is
+  `tools/companion_heartbeat_check.py`, which reproduces the bug on the old
+  code.
 - **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.
 - **The Copter's first Arm is often refused** with "Need Position Estimate" while the EKF settles; it arms about 10 s later.
 - A **QuadPlane GCS takeoff in GUIDED** and a **VTOL return** need `Q_GUIDED_MODE 1` and `Q_RTL_MODE 1`.
