@@ -257,6 +257,15 @@ def main():
           res == ["OK", "OK", "OK"], res)
     check("2. RTL altitudes 30 / 35 / 40 m on the vehicles",
           [round(alts[s][1]) for s in (1, 2, 3)] == [30, 35, 40], alts)
+    # The automatic re-check after the writes must agree, with nothing
+    # "not read": overlapping reads of one parameter used to time out.
+    pump(6)
+    wait_for(lambda: sw.ready_table.rowCount() == 3 and all(
+        sw.ready_table.item(r, 4) for r in range(3)), 20)
+    pump(2)
+    res2 = [sw.ready_table.item(r, 4).text() for r in range(sw.ready_table.rowCount())]
+    check("2. automatic re-check after the writes: all OK, nothing 'not read'",
+          res2 == ["OK", "OK", "OK"], res2)
     shot("readiness_after")
 
     # ------------------------------------------------ 3. arm + takeoff

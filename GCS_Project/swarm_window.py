@@ -318,6 +318,9 @@ class SwarmWindow(QMainWindow):
         self.readiness = {}
         self._link_chips = {}
 
+        self._recheck = QTimer(self)
+        self._recheck.setSingleShot(True)
+        self._recheck.timeout.connect(self.check_readiness)
         self.thread = SwarmThread()
         self.thread.fleet.connect(self._on_fleet)
         self.thread.event.connect(self._on_event)
@@ -977,7 +980,9 @@ class SwarmWindow(QMainWindow):
                 self._log(f"{who}readiness check failed: {r['result']}", "error")
             return
         if r["job"] in ("failsafe", "param") and r["accepted"]:
-            QTimer.singleShot(500, self.check_readiness)
+            # One re-check after the LAST write, not one per drone: parallel
+            # checks only add load on a shared link.
+            self._recheck.start(1200)
         if r["job"] == "link" and r["accepted"]:
             self._log(f"Link {r['result']} open: {r['label']}", "success")
             return

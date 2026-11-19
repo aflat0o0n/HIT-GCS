@@ -387,17 +387,35 @@ class SwarmEngine:
         elif t == "STATUSTEXT":
             self._event(sid, "vehicle", msg.text)
         elif t == "COMMAND_ACK":
-            with self._wlock:
-                w = self._acks.get((sid, msg.command))
-            if w is not None:
-                w[1].append(msg.result)
-                w[0].set()
+            self._fulfil(self._acks, (sid, msg.command), msg.result)
         elif t == "PARAM_VALUE":
-            with self._wlock:
-                w = self._params.get((sid, msg.param_id))
-            if w is not None:
-                w[1].append(msg.param_value)
-                w[0].set()
+            self._fulfil(self._params, (sid, msg.param_id), msg.param_value)
+
+    # Waiters: {key: [(Event, box), ...]}. A LIST per key, because two jobs
+    # can wait for the same answer at once (two readiness checks reading the
+    # same parameter of the same drone). With one slot per key the second
+    # wait replaced the first, which then timed out: the readiness table
+    # showed "not read" for parameters the drone had answered.
+    def _wait_add(self, table, key):
+        ev, box = threading.Event(), []
+        with self._wlock:
+            table.setdefault(key, []).append((ev, box))
+        return ev, box
+
+    def _wait_drop(self, table, key, ev):
+        with self._wlock:
+            lst = [w for w in table.get(key, []) if w[0] is not ev]
+            if lst:
+                table[key] = lst
+            else:
+                table.pop(key, None)
+
+    def _fulfil(self, table, key, value):
+        with self._wlock:
+            waiters = list(table.get(key, []))
+        for ev, box in waiters:
+            box.append(value)
+            ev.set()
 
     def _on_heartbeat(self, link, msg, sid, comp):
         now = time.time()
@@ -476,9 +494,7 @@ class SwarmEngine:
     def command_long(self, sysid, cmd, params, timeout=ACK_TIMEOUT_S):
         """COMMAND_LONG to one vehicle; blocks for its COMMAND_ACK."""
         v, lk = self._target(sysid)
-        ev, box = threading.Event(), []
-        with self._wlock:
-            self._acks[(sysid, cmd)] = (ev, box)
+        ev, box = self._wait_add(self._acks, (sysid, cmd))
         try:
             p = list(params) + [0] * (7 - len(params))
             lk.send(lambda mav: mav.command_long_send(sysid, v["comp"], cmd, 0, *p))
@@ -489,8 +505,7 @@ class SwarmEngine:
             name = entry.name.replace("MAV_RESULT_", "") if entry else f"result {res}"
             return {"accepted": res == MAV.MAV_RESULT_ACCEPTED, "result": name}
         finally:
-            with self._wlock:
-                self._acks.pop((sysid, cmd), None)
+            self._wait_drop(self._acks, (sysid, cmd), ev)
 
     def set_mode(self, sysid, name):
         v, _ = self._target(sysid)
@@ -522,9 +537,7 @@ class SwarmEngine:
     # ----------------------------------------------------------- parameters
     def param_get(self, sysid, name, timeout=4.5):
         v, lk = self._target(sysid)
-        ev, box = threading.Event(), []
-        with self._wlock:
-            self._params[(sysid, name)] = (ev, box)
+        ev, box = self._wait_add(self._params, (sysid, name))
         try:
             # Three tries: on a shared link several drones answer at once,
             # and one lost request is not a missing parameter.
@@ -535,15 +548,12 @@ class SwarmEngine:
                     return box[0]
             return None
         finally:
-            with self._wlock:
-                self._params.pop((sysid, name), None)
+            self._wait_drop(self._params, (sysid, name), ev)
 
     def param_set(self, sysid, name, value, timeout=3.0):
         """Write and confirm by the vehicle's own PARAM_VALUE echo."""
         v, lk = self._target(sysid)
-        ev, box = threading.Event(), []
-        with self._wlock:
-            self._params[(sysid, name)] = (ev, box)
+        ev, box = self._wait_add(self._params, (sysid, name))
         try:
             lk.send(lambda mav: mav.param_set_send(
                 sysid, v["comp"], name.encode(), float(value),
@@ -553,8 +563,7 @@ class SwarmEngine:
             ok = abs(box[0] - float(value)) < 1e-3 * max(1.0, abs(float(value)))
             return {"accepted": ok, "result": f"vehicle holds {box[0]:g}"}
         finally:
-            with self._wlock:
-                self._params.pop((sysid, name), None)
+            self._wait_drop(self._params, (sysid, name), ev)
 
     def readiness(self, sysid):
         """Read the swarm-relevant parameters. {key: (name, value_SI)}"""
