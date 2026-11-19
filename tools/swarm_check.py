@@ -289,7 +289,7 @@ def main():
     # sideways. Limits are set clearly either side of that 5 m: altitude
     # reads wander by centimetres, so a limit AT 5 m would flip on noise.
     def settle():
-        pump(1.2)                      # several supervisor cycles (5 Hz)
+        pump(3.8)                      # past the 3 s alarm hold (no flicker)
 
     def pairs():
         return sorted(k[1] for k in sw._alarm_keys if k[0] == "separation")
@@ -305,10 +305,10 @@ def main():
           not sw.alarm_banner.isHidden() and sw.cards[2].alarm, sw.alarm_banner.text()[:120])
     shot("separation_alarm")
     sw.min_v.setValue(4.0)
-    pump(4.0)                          # alarms clear after 3 s clear (no flicker)
+    settle()
     check("4. alarms clear when the limit is lowered again",
           pairs() == [] and sw.alarm_banner.isHidden(), pairs())
-    sw.min_v.setValue(5.0)
+    sw.min_v.setValue(3.0)
 
     # ----------------------------------------------- 5. hold one drone
     for s, c in sw.cards.items():

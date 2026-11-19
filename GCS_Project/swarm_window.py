@@ -561,7 +561,9 @@ class SwarmWindow(QMainWindow):
 
         box, b = self._section("SAFETY LIMITS")
         self.min_h = self._spin(10, 1, 200, 1, " m")
-        self.min_v = self._spin(5, 0, 100, 0.5, " m", 1)
+        # 3 m, not 5: the default takeoff step is 5 m, and a limit equal to
+        # the stagger alarms on every normal staggered takeoff.
+        self.min_v = self._spin(3, 0, 100, 0.5, " m", 1)
         self.lost_s = self._spin(5, 2, 60, 1, " s")
         self.low_batt = self._spin(25, 0, 90, 1, " %")
         self._row(b, "Min horizontal separation", self.min_h)

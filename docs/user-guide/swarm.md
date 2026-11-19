@@ -41,7 +41,7 @@ fleet stays supervised.
 | **Selected drones** | Arm, Takeoff, Guided, Hold, Auto, Disarm, RTL selected and Land selected. Each drone is checked separately: link, ID conflict, airframe type, armed state, and pre-arm checks for Arm. One confirmation lists who gets the command and who doesn't, and why. Disarm is refused for drones in the air. |
 | **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
 | **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
-| **Safety limits** | Minimum horizontal and vertical separation, link-lost timeout and low-battery warning. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
+| **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout and low-battery warning. A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
 | **Event log (bottom)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
 
 Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
