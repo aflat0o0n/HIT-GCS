@@ -266,6 +266,7 @@ class SwarmEngine:
     def __init__(self):
         self.links = {}
         self._next_link = 1
+        self._llock = threading.Lock()
         self.vehicles = {}                   # sysid -> state dict
         self._vlock = threading.Lock()
         self._acks = {}                      # (sysid, cmd) -> (Event, box)
@@ -277,13 +278,27 @@ class SwarmEngine:
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
-        """Open a link. Vehicles on it appear as their heartbeats arrive."""
-        lk = SwarmLink(self, self._next_link, connection, baud)
-        lk.open()                            # raises if the port cannot open
-        self.links[lk.id] = lk
-        self._next_link += 1
-        self._event(None, "info", f"Link {lk.id} opened: {connection}")
-        return lk.id
+        """Open a link. Vehicles on it appear as their heartbeats arrive.
+
+        Safe to call from several threads at once. The link gets its ID, and
+        is registered, BEFORE its receive thread starts: links opened in
+        parallel once shared an ID, so one overwrote the other and its
+        drones were credited to the wrong link - commands to them would have
+        gone out on the wrong radio. And a heartbeat arriving before
+        registration found no link to request that drone's telemetry on."""
+        with self._llock:
+            lid = self._next_link
+            self._next_link += 1
+            lk = SwarmLink(self, lid, connection, baud)
+            self.links[lid] = lk
+        try:
+            lk.open()                        # raises if the port cannot open
+        except Exception:
+            with self._llock:
+                self.links.pop(lid, None)
+            raise
+        self._event(None, "info", f"Link {lid} opened: {connection}")
+        return lid
 
     def remove_link(self, link_id):
         lk = self.links.pop(link_id, None)

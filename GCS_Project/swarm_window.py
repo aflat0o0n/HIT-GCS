@@ -67,7 +67,9 @@ class SwarmThread(QThread):
         def done(f, job=job, sysid=sysid, label=label):
             try:
                 r = f.result()
-                if not isinstance(r, dict):
+                # Engine commands answer {"accepted", "result"}; anything
+                # else (a readiness dict, a link ID) is a successful value.
+                if not (isinstance(r, dict) and "accepted" in r):
                     r = {"accepted": True, "result": r}
             except Exception as e:
                 r = {"accepted": False, "result": str(e)}
