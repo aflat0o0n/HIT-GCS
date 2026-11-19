@@ -1,0 +1,1005 @@
+"""
+swarm_window.py - the Swarm screen: several drones from one GCS.
+
+Opened from the header's Swarm tab. Layout:
+
+    links bar   - one or more MAVLink links (UDP listen / TCP / Serial)
+    left        - fleet: one card per drone, with a live heartbeat light, link
+                  state (LIVE / STALE / LOST / CONFLICT) and its telemetry
+    centre      - map with every drone in its own colour, plus fleet alarms
+    right       - swarm control: group commands for the selected drones,
+                  RTL ALL / LAND ALL, staggered altitudes, safety limits,
+                  the swarm readiness check, live alarms
+    bottom      - event log (link, vehicle STATUSTEXT, command results)
+
+All MAVLink work is in GCS/swarm_engine.py, on worker threads owned by
+SwarmThread; this module only displays snapshots and queues commands.
+The window keeps running when hidden, so the fleet stays supervised.
+"""
+
+import concurrent.futures
+import html
+import json
+import queue
+import sys
+import time
+
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+
+import backend_link  # noqa: F401  (puts GCS/ on sys.path)
+from swarm_engine import (ACTION_LABELS, ACTIONS, INTERFACE_NAMES, SwarmEngine,
+                          fleet_alarms, haversine_m, prearm_warnings, stagger)
+
+# One colour per drone, assigned in join order and kept for the session.
+DRONE_COLORS = ["#4FA3D8", "#E8892B", "#4FBF72", "#C77DDB", "#E2463F",
+                "#5ED1C6", "#F07FB0", "#B9C24A"]
+STATE_STYLE = {"ok": ("LIVE", "#4FBF72"), "stale": ("STALE", "#E8892B"),
+               "lost": ("LOST", "#E2463F"), "conflict": ("ID CONFLICT", "#E2463F")}
+POLL_MS = 200
+
+
+class SwarmThread(QThread):
+    """Owns the engine. Emits a fleet snapshot 5x a second, engine events,
+    and the result of every queued job; runs jobs on a small worker pool so
+    a slow acknowledgement from one drone never stalls the others."""
+    fleet = pyqtSignal(dict)
+    event = pyqtSignal(dict)
+    result = pyqtSignal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self.engine = SwarmEngine()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        self._done = queue.Queue()
+        self._seq = 0
+        self.running = True
+        self.lost_after = 5.0
+
+    def submit(self, job, sysid, label, fn, *args):
+        fut = self.pool.submit(fn, *args)
+
+        def done(f, job=job, sysid=sysid, label=label):
+            try:
+                r = f.result()
+                if not isinstance(r, dict):
+                    r = {"accepted": True, "result": r}
+            except Exception as e:
+                r = {"accepted": False, "result": str(e)}
+            r.update(job=job, sysid=sysid, label=label)
+            self._done.put(r)
+        fut.add_done_callback(done)
+
+    def run(self):
+        while self.running:
+            try:
+                self.fleet.emit(self.engine.snapshot(self.lost_after))
+                for e in self.engine.events_since(self._seq):
+                    self._seq = e["seq"]
+                    self.event.emit(e)
+                while True:
+                    self.result.emit(self._done.get_nowait())
+            except queue.Empty:
+                pass
+            self.msleep(POLL_MS)
+
+    def stop(self):
+        self.running = False
+        self.wait(2000)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.engine.shutdown()
+
+
+class DroneCard(QFrame):
+    """One drone in the fleet list."""
+    clicked = pyqtSignal(int)
+
+    FIELDS = [("Alt", "alt"), ("VS", "vs"), ("GS", "gs"), ("Home", "home"),
+              ("Batt", "batt"), ("Volts", "volts"), ("GPS", "gps"), ("HDOP", "hdop"),
+              ("EKF", "ekf"), ("Thr", "thr")]
+
+    def __init__(self, g, sysid, color):
+        super().__init__()
+        self.g, self.sysid, self.color = g, sysid, color
+        self.focused = False
+        self.alarm = False
+        self._hb = -1
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.check = QCheckBox()
+        self.check.setChecked(True)
+        self.check.setToolTip("Include in group commands")
+        top.addWidget(self.check)
+        sw = QLabel()
+        sw.setFixedSize(12, 12)
+        sw.setStyleSheet(f"background:{color}; border-radius:6px; border:none;")
+        top.addWidget(sw)
+        self.title = QLabel(f"Drone {sysid}")
+        self.title.setStyleSheet(f"color:{g.TEXT}; font-size:14px; font-weight:bold; border:none;")
+        top.addWidget(self.title)
+        self.kind = QLabel("")
+        self.kind.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
+        top.addWidget(self.kind)
+        top.addStretch()
+        self.state = QLabel("")
+        top.addWidget(self.state)
+        lay.addLayout(top)
+
+        hb = QHBoxLayout()
+        hb.setSpacing(6)
+        self.beat = QLabel("♥")
+        self.beat.setFixedWidth(14)
+        hb.addWidget(self.beat)
+        self.hbtext = QLabel("")
+        self.hbtext.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
+        hb.addWidget(self.hbtext, stretch=1)
+        lay.addLayout(hb)
+
+        mode = QHBoxLayout()
+        self.mode = QLabel("--")
+        self.mode.setStyleSheet(f"color:{g.HIT_GOLD}; font-size:13px; font-weight:bold; border:none;")
+        mode.addWidget(self.mode)
+        mode.addStretch()
+        self.armed = QLabel("")
+        mode.addWidget(self.armed)
+        lay.addLayout(mode)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(1)
+        self.vals = {}
+        for i, (cap, key) in enumerate(self.FIELDS):
+            c = QLabel(cap)
+            c.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:10px; border:none;")
+            val = QLabel("--")
+            val.setStyleSheet(f"color:{g.TEXT}; font-size:11.5px; font-family:monospace; border:none;")
+            grid.addWidget(c, i // 2, (i % 2) * 2)
+            grid.addWidget(val, i // 2, (i % 2) * 2 + 1)
+            self.vals[key] = val
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        lay.addLayout(grid)
+        self._restyle()
+
+    def mousePressEvent(self, e):
+        self.clicked.emit(self.sysid)
+        super().mousePressEvent(e)
+
+    def _restyle(self):
+        g = self.g
+        edge = "#E2463F" if self.alarm else (g.HIT_GOLD if self.focused else g.PANEL_EDGE)
+        self.setStyleSheet(f"DroneCard {{ background:{g.PANEL}; border:1px solid {edge};"
+                           f" border-left:4px solid {self.color}; border-radius:6px; }}")
+
+    def set_focus(self, on):
+        if on != self.focused:
+            self.focused = on
+            self._restyle()
+
+    def set_alarm(self, on):
+        if on != self.alarm:
+            self.alarm = on
+            self._restyle()
+
+    def update_from(self, v):
+        g = self.g
+        self.kind.setText(INTERFACE_NAMES.get(v["interface"], f"unsupported ({v['family']})"))
+        text, col = STATE_STYLE[v["link_state"]]
+        self.state.setText(text)
+        self.state.setStyleSheet(f"color:{col}; border:1px solid {col}; border-radius:3px;"
+                                 f" padding:0 5px; font-size:10px; font-weight:bold;")
+        # The heart lights gold on every new heartbeat and fades to grey; a
+        # drone whose link is down shows a red heart.
+        fresh = v["hb_count"] != self._hb
+        self._hb = v["hb_count"]
+        heart = ("#E2463F" if v["link_state"] in ("lost", "conflict")
+                 else g.HIT_GOLD if fresh else "#6E6762")
+        self.beat.setStyleSheet(f"color:{heart}; font-size:13px; border:none;")
+        self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {v['link_name']}")
+        self.mode.setText(v["mode"] or "--")
+        if v["armed"]:
+            self.armed.setText("ARMED")
+            self.armed.setStyleSheet("color:#FF6B6B; font-weight:bold; font-size:11px; border:none;")
+        else:
+            self.armed.setText("disarmed")
+            self.armed.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
+
+        def f(x, fmt, unit=""):
+            return "--" if x is None else (fmt.format(x) + unit)
+        home = None
+        if v.get("home") and v.get("lat") is not None:
+            home = haversine_m(v["lat"], v["lon"], v["home"][0], v["home"][1])
+        fix = {0: "none", 1: "no fix", 2: "2D", 3: "3D", 4: "DGPS", 5: "RTK fl", 6: "RTK"}
+        vals = {
+            "alt": f(v.get("alt_rel"), "{:.1f}", " m"), "vs": f(v.get("climb"), "{:+.1f}", " m/s"),
+            "gs": f(v.get("gs"), "{:.1f}", " m/s"), "home": f(home, "{:.0f}", " m"),
+            "batt": f(v.get("batt_pct"), "{}", " %") if v.get("batt_present") else "--",
+            "volts": f(v.get("batt_v"), "{:.1f}", " V") if v.get("batt_present") else "--",
+            "gps": ("--" if v.get("gps_fix") is None else
+                    f"{fix.get(v['gps_fix'], '?')} {v.get('sats') or 0}"),
+            "hdop": f(v.get("hdop"), "{:.1f}"),
+            "ekf": "--" if v.get("ekf_ok") is None else ("ok" if v["ekf_ok"] else "BAD"),
+            "thr": f(v.get("throttle"), "{}", " %"),
+        }
+        for k, t in vals.items():
+            self.vals[k].setText(t)
+        bad = vals["ekf"] == "BAD"
+        self.vals["ekf"].setStyleSheet(
+            f"color:{'#E2463F' if bad else g.TEXT}; font-size:11.5px; font-family:monospace; border:none;")
+
+
+SWARM_JS = """
+(function () {
+  if (window.swarm) return;
+  try { map.removeLayer(marker); } catch (e) {}
+  try { map.removeLayer(pathLine); } catch (e) {}
+  try { map.off('contextmenu'); } catch (e) {}
+  var V = {}, fitted = false;
+  function icon(color, label, hdg, focus, alarm) {
+    var ring = alarm ? '0 0 0 3px #E2463F' : (focus ? '0 0 0 3px #D4B02E' : '0 0 0 1px #12100F');
+    return L.divIcon({className: '', iconSize: [34, 46], iconAnchor: [17, 17], html:
+      '<div class="sw-rot" style="width:34px;height:34px;transform:rotate(' + hdg + 'deg);">' +
+      '<svg viewBox="0 0 34 34" width="34" height="34"><circle cx="17" cy="17" r="11" fill="' + color +
+      '" fill-opacity="0.9"/><path d="M17 2 L23 13 L11 13 Z" fill="' + color + '" stroke="#12100F" stroke-width="1"/></svg></div>' +
+      '<div class="sw-ring" style="position:absolute;left:6px;top:6px;width:22px;height:22px;border-radius:11px;box-shadow:' + ring + ';"></div>' +
+      '<div style="position:absolute;left:0;top:34px;width:34px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
+      'text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
+  }
+  window.swarm = {
+    update: function (list) {
+      var seen = {};
+      list.forEach(function (d) {
+        seen[d.id] = true;
+        var o = V[d.id];
+        var key = d.color + d.focus + d.alarm;
+        if (!o) {
+          o = V[d.id] = {m: L.marker([d.lat, d.lon], {icon: icon(d.color, d.label, d.hdg, d.focus, d.alarm),
+                         zIndexOffset: 1000}).addTo(map),
+                         t: L.polyline([], {color: d.color, weight: 2, opacity: 0.8}).addTo(map), pts: [], key: key};
+        } else if (o.key !== key) {
+          o.m.setIcon(icon(d.color, d.label, d.hdg, d.focus, d.alarm)); o.key = key;
+        }
+        o.m.setLatLng([d.lat, d.lon]);
+        var el = o.m.getElement(); var r = el && el.querySelector('.sw-rot');
+        if (r) r.style.transform = 'rotate(' + d.hdg + 'deg)';
+        var last = o.pts[o.pts.length - 1];
+        if (!last || Math.abs(last[0] - d.lat) > 1e-6 || Math.abs(last[1] - d.lon) > 1e-6) {
+          o.pts.push([d.lat, d.lon]); if (o.pts.length > 1500) o.pts.shift(); o.t.setLatLngs(o.pts);
+        }
+      });
+      Object.keys(V).forEach(function (id) {
+        if (!seen[id]) { map.removeLayer(V[id].m); map.removeLayer(V[id].t); delete V[id]; }
+      });
+      if (!fitted && list.length) { window.swarm.fit(); fitted = true; }
+    },
+    fit: function () {
+      var pts = []; Object.keys(V).forEach(function (id) { pts.push(V[id].m.getLatLng()); });
+      if (pts.length === 1) map.setView(pts[0], 18);
+      else if (pts.length > 1) map.fitBounds(L.latLngBounds(pts).pad(0.6), {maxZoom: 18});
+    },
+    focus: function (lat, lon) { map.panTo([lat, lon]); }
+  };
+})();
+"""
+
+
+class SwarmWindow(QMainWindow):
+    def __init__(self, main_app):
+        super().__init__()
+        self.main_app = main_app
+        self.g = g = sys.modules[type(main_app).__module__]
+        self.setWindowTitle("HIT - Swarm")
+        self.setWindowIcon(g.app_icon())
+        self.setWindowFlags(g.SUBWINDOW_FLAGS)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        g.fit_to_screen(self, 1560, 940, ref=main_app)
+        self.setStyleSheet(g.dark_window_css())
+        self._force_close = False
+        self.cards = {}
+        self.colors = {}
+        self.snap = {"vehicles": [], "links": []}
+        self.focus_id = None
+        self.map_ready = False
+        self._alarm_keys = {}
+        self.readiness = {}
+        self._link_chips = {}
+
+        self.thread = SwarmThread()
+        self.thread.fleet.connect(self._on_fleet)
+        self.thread.event.connect(self._on_event)
+        self.thread.result.connect(self._on_result)
+        self._build()
+        self.thread.start()
+
+    # ================================================================ build
+    def _btn(self, text, handler, kind="neutral", tip=""):
+        g = self.g
+        b = QPushButton(text)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setMinimumHeight(30)
+        if kind == "danger":
+            css = (f"QPushButton {{ background:{g.HIT_RED}; color:white; border:none; border-radius:4px;"
+                   f" font-weight:bold; font-size:12px; padding:0 10px; }}"
+                   f"QPushButton:hover {{ background:{g.HIT_RED_HOVER}; }}")
+        elif kind == "warn":
+            css = (f"QPushButton {{ background:transparent; color:{g.INTERFACE_WARN};"
+                   f" border:1px solid {g.INTERFACE_WARN}; border-radius:4px; font-weight:bold;"
+                   f" font-size:12px; padding:0 10px; }}"
+                   f"QPushButton:hover {{ background:rgba(232,137,43,40); }}")
+        else:
+            css = self.main_app._neutral_button_style() + \
+                " QPushButton { padding: 0 10px; } QPushButton:disabled { color:#5E5853; }"
+        b.setStyleSheet(css)
+        if tip:
+            b.setToolTip(tip)
+        b.clicked.connect(handler)
+        return b
+
+    def _section(self, title):
+        g = self.g
+        box = QFrame()
+        box.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE};"
+                          f" border-radius:6px; }} QLabel {{ border:none; }}")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(6)
+        h = QLabel(title)
+        h.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
+        lay.addWidget(h)
+        return box, lay
+
+    def _spin(self, value, lo, hi, step, suffix, decimals=0):
+        g = self.g
+        s = QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setDecimals(decimals)
+        s.setSingleStep(step)
+        s.setValue(value)
+        s.setSuffix(suffix)
+        s.setStyleSheet(f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
+                        f" border-radius:4px; padding:3px 6px; font-size:12px; }}")
+        return s
+
+    def _row(self, lay, text, widget):
+        g = self.g
+        r = QHBoxLayout()
+        lab = QLabel(text)
+        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11.5px;")
+        r.addWidget(lab, stretch=1)
+        widget.setFixedWidth(100)
+        r.addWidget(widget)
+        lay.addLayout(r)
+
+    def _build(self):
+        g = self.g
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(8)
+        root.addWidget(self._build_links_bar())
+
+        mid = QHBoxLayout()
+        mid.setSpacing(8)
+        mid.addWidget(self._build_fleet_panel())
+        centre = QVBoxLayout()
+        centre.setSpacing(6)
+        self.alarm_banner = QLabel("")
+        self.alarm_banner.setWordWrap(True)
+        self.alarm_banner.setStyleSheet(
+            "background:rgba(120,20,20,230); color:#FFDADA; border:1px solid #E2463F;"
+            " border-radius:6px; padding:6px 12px; font-weight:bold; font-size:12.5px;")
+        self.alarm_banner.hide()
+        centre.addWidget(self.alarm_banner)
+        self.map_view = QWebEngineView()
+        self.map_view.setHtml(g.build_map_html())
+        self.map_view.loadFinished.connect(self._on_map_loaded)
+        centre.addWidget(self.map_view, stretch=1)
+        fit = self._btn("Fit all drones", lambda: self._js("window.swarm && swarm.fit();"))
+        fit.setMaximumWidth(140)
+        centre.addWidget(fit, alignment=Qt.AlignmentFlag.AlignRight)
+        cw = QWidget()
+        cw.setLayout(centre)
+        mid.addWidget(cw, stretch=1)
+        mid.addWidget(self._build_control_panel())
+        root.addLayout(mid, stretch=1)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(2000)
+        self.log.setFixedHeight(130)
+        self.log.setStyleSheet(f"QPlainTextEdit {{ background:{g.PANEL}; color:{g.TEXT};"
+                               f" border:1px solid {g.PANEL_EDGE}; border-radius:6px;"
+                               f" font-family:monospace; font-size:11.5px; }}")
+        root.addWidget(self.log)
+        self._log("Swarm ready. Add a link; each drone appears when its flight "
+                  "controller's heartbeat arrives.", "info")
+
+    def _build_links_bar(self):
+        g = self.g
+        bar = QFrame()
+        bar.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE};"
+                          f" border-radius:6px; }} QLabel {{ border:none; }}")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(8)
+        t = QLabel("LINKS")
+        t.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
+        lay.addWidget(t)
+        self.link_type = QComboBox()
+        self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)", "TCP client", "Serial (COM + Baud)"])
+        self.link_type.setStyleSheet(self.main_app._combo_style())
+        self.link_type.setFixedWidth(250)
+        lay.addWidget(self.link_type)
+        self.link_fields = QStackedWidget()
+        e = self.main_app._edit_style()
+
+        def page(*pairs):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(6)
+            edits = []
+            for label, default, width in pairs:
+                lab = QLabel(label)
+                lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+                ed = QLineEdit(default)
+                ed.setFixedWidth(width)
+                ed.setStyleSheet(e)
+                h.addWidget(lab)
+                h.addWidget(ed)
+                edits.append(ed)
+            return w, edits
+        p0, (self.udp_port,) = page(("Port", "14550", 70))
+        p1, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
+        p2, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
+        for p in (p0, p1, p2):
+            self.link_fields.addWidget(p)
+        self.link_type.currentIndexChanged.connect(self.link_fields.setCurrentIndex)
+        lay.addWidget(self.link_fields)
+        lay.addWidget(self._btn("Add link", self.add_link_from_fields))
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(6)
+        lay.addLayout(self.chips)
+        lay.addStretch()
+        self.fleet_count = QLabel("0 drones")
+        self.fleet_count.setStyleSheet(f"color:{g.TEXT}; font-size:12px; font-weight:bold;")
+        lay.addWidget(self.fleet_count)
+        return bar
+
+    def _build_fleet_panel(self):
+        g = self.g
+        panel = QFrame()
+        panel.setFixedWidth(330)
+        panel.setStyleSheet("QFrame { border:none; }")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        t = QLabel("FLEET")
+        t.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
+        head.addWidget(t)
+        head.addStretch()
+        head.addWidget(self._btn("All", lambda: self._select_all(True)))
+        head.addWidget(self._btn("None", lambda: self._select_all(False)))
+        lay.addLayout(head)
+        self.sel_label = QLabel("")
+        self.sel_label.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        lay.addWidget(self.sel_label)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(f"QScrollArea {{ background:{g.BG}; border:none; }}")
+        holder = QWidget()
+        self.cards_lay = QVBoxLayout(holder)
+        self.cards_lay.setContentsMargins(0, 0, 4, 0)
+        self.cards_lay.setSpacing(8)
+        self.empty = QLabel("No drones yet.\n\nAdd a link above. Each drone appears here "
+                            "when its flight controller's heartbeat arrives.\n\nEvery drone "
+                            "needs its own MAV_SYSID (1, 2, 3 ...).")
+        self.empty.setWordWrap(True)
+        self.empty.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:12px; padding:12px;")
+        self.cards_lay.addWidget(self.empty)
+        self.cards_lay.addStretch()
+        scroll.setWidget(holder)
+        lay.addWidget(scroll, stretch=1)
+        return panel
+
+    def _build_control_panel(self):
+        g = self.g
+        scroll = QScrollArea()
+        scroll.setFixedWidth(330)
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(f"QScrollArea {{ background:{g.BG}; border:none; }}")
+        holder = QWidget()
+        lay = QVBoxLayout(holder)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(8)
+
+        box, b = self._section("SELECTED DRONES")
+        self.takeoff_alt = self._spin(20, 2, 120, 1, " m")
+        self.takeoff_step = self._spin(5, 0, 30, 1, " m")
+        self._row(b, "Takeoff altitude (lowest ID)", self.takeoff_alt)
+        self._row(b, "Height step per drone", self.takeoff_step)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for i, (text, h, tip) in enumerate([
+                ("Arm", lambda: self.group("arm"), "Arm the selected drones (pre-arm checked per drone)"),
+                ("Takeoff", lambda: self.group("takeoff"), "Guided takeoff, staggered altitudes"),
+                ("Guided", lambda: self.group("guided"), ""),
+                ("Hold", lambda: self.group("hold"), "Copter: Brake  /  VTOL: QLoiter"),
+                ("Auto", lambda: self.group("auto"), "Fly the mission already on each drone"),
+                ("Disarm", lambda: self.group("disarm"), "Only drones on the ground")]):
+            grid.addWidget(self._btn(text, h, tip=tip), i // 2, i % 2)
+        grid.addWidget(self._btn("RTL selected", lambda: self.group("rtl"), "warn"), 3, 0)
+        grid.addWidget(self._btn("Land selected", lambda: self.group("land"), "warn"), 3, 1)
+        b.addLayout(grid)
+        lay.addWidget(box)
+
+        box, b = self._section("WHOLE FLEET")
+        r = QHBoxLayout()
+        r.addWidget(self._btn("RTL ALL", lambda: self.group("rtl", everyone=True), "danger",
+                              "Every connected drone returns home (never locked)"))
+        r.addWidget(self._btn("LAND ALL", lambda: self.group("land", everyone=True), "danger",
+                              "Every connected drone lands where it is (never locked)"))
+        b.addLayout(r)
+        lay.addWidget(box)
+
+        box, b = self._section("SAFETY LIMITS")
+        self.min_h = self._spin(10, 1, 200, 1, " m")
+        self.min_v = self._spin(5, 0, 100, 0.5, " m", 1)
+        self.lost_s = self._spin(5, 2, 60, 1, " s")
+        self.low_batt = self._spin(25, 0, 90, 1, " %")
+        self._row(b, "Min horizontal separation", self.min_h)
+        self._row(b, "Min vertical separation", self.min_v)
+        self._row(b, "Link lost after", self.lost_s)
+        self._row(b, "Low battery warning", self.low_batt)
+        lay.addWidget(box)
+
+        box, b = self._section("RETURN ALTITUDES")
+        self.rtl_base = self._spin(30, 5, 300, 1, " m")
+        self.rtl_step = self._spin(5, 0, 50, 1, " m")
+        self._row(b, "RTL altitude (lowest ID)", self.rtl_base)
+        self._row(b, "Step per drone", self.rtl_step)
+        b.addWidget(self._btn("Write staggered RTL altitudes", self.write_rtl_altitudes,
+                              tip="RTL_ALT_M (Copter) / Q_RTL_ALT (VTOL), one per drone"))
+        lay.addWidget(box)
+
+        box, b = self._section("SWARM READINESS")
+        self.ready_table = QTableWidget(0, 5)
+        self.ready_table.setHorizontalHeaderLabels(["Drone", "GCS ID", "GCS FS", "RTL alt", "Result"])
+        self.ready_table.setStyleSheet(self.main_app._table_style())
+        self.ready_table.verticalHeader().setVisible(False)
+        self.ready_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.ready_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.ready_table.setMinimumHeight(130)
+        b.addWidget(self.ready_table)
+        r = QHBoxLayout()
+        r.addWidget(self._btn("Check", self.check_readiness, tip="Read each drone's swarm parameters"))
+        r.addWidget(self._btn("Apply fail-safe", self.apply_failsafe,
+                              tip="Let each drone hear this GCS (ID 254) and turn on its GCS-loss fail-safe"))
+        b.addLayout(r)
+        self.ready_note = QLabel("")
+        self.ready_note.setWordWrap(True)
+        self.ready_note.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        b.addWidget(self.ready_note)
+        lay.addWidget(box)
+
+        box, b = self._section("ALARMS")
+        self.alarm_list = QLabel("None")
+        self.alarm_list.setWordWrap(True)
+        self.alarm_list.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:12px;")
+        b.addWidget(self.alarm_list)
+        lay.addWidget(box)
+        lay.addStretch()
+        scroll.setWidget(holder)
+        return scroll
+
+    # ================================================================ links
+    def add_link_from_fields(self):
+        i = self.link_type.currentIndex()
+        try:
+            if i == 0:
+                conn, baud = f"udpin:0.0.0.0:{int(self.udp_port.text())}", 57600
+            elif i == 1:
+                conn, baud = f"tcp:{self.tcp_host.text().strip()}:{int(self.tcp_port.text())}", 57600
+            else:
+                conn, baud = self.ser_port.text().strip(), int(self.ser_baud.text())
+        except ValueError:
+            self._log("Link not added: the port and baud must be numbers", "error")
+            return
+        self.add_link(conn, baud)
+
+    def add_link(self, conn, baud=57600):
+        if any(l["connection"] == conn for l in self.snap["links"]):
+            self._log(f"{conn} is already open", "warning")
+            return
+        self._log(f"Opening link {conn} ...", "info")
+        self.thread.submit("link", None, conn, self.thread.engine.add_link, conn, baud)
+
+    def _remove_link(self, link_id):
+        self.thread.submit("unlink", None, f"link {link_id}",
+                           self.thread.engine.remove_link, link_id)
+
+    def _refresh_link_chips(self, links):
+        g = self.g
+        ids = {l["id"] for l in links}
+        for lid in list(self._link_chips):
+            if lid not in ids:
+                self._link_chips.pop(lid).deleteLater()
+        for l in links:
+            chip = self._link_chips.get(l["id"])
+            if chip is None:
+                chip = QFrame()
+                h = QHBoxLayout(chip)
+                h.setContentsMargins(8, 2, 4, 2)
+                h.setSpacing(4)
+                chip.lab = QLabel()
+                h.addWidget(chip.lab)
+                x = QPushButton("✕")
+                x.setFixedSize(20, 20)
+                x.setToolTip("Close this link")
+                x.setStyleSheet(f"QPushButton {{ background:transparent; color:{g.TEXT_MUTED}; border:none; }}"
+                                f"QPushButton:hover {{ color:{g.TEXT}; }}")
+                x.clicked.connect(lambda _=False, lid=l["id"]: self._remove_link(lid))
+                h.addWidget(x)
+                self._link_chips[l["id"]] = chip
+                self.chips.addWidget(chip)
+            alive = l["rx_age"] is not None and l["rx_age"] < 3 and not l["error"]
+            col = "#4FBF72" if alive else ("#E2463F" if l["error"] else g.TEXT_MUTED)
+            chip.setStyleSheet(f"QFrame {{ border:1px solid {col}; border-radius:10px; background:transparent; }}"
+                               f" QLabel {{ color:{col}; font-size:11px; border:none; }}")
+            chip.lab.setText(f"L{l['id']} {l['connection']} · {l['vehicles']} drone"
+                             f"{'' if l['vehicles'] == 1 else 's'} · {l['rate']:.0f} msg/s"
+                             + (f" · {l['error']}" if l["error"] else ""))
+
+    # ================================================================ fleet
+    def _cfg(self):
+        return {"min_h_m": self.min_h.value(), "min_v_m": self.min_v.value(),
+                "lost_after_s": self.lost_s.value(), "low_batt_pct": self.low_batt.value()}
+
+    def _on_fleet(self, snap):
+        self.snap = snap
+        self.thread.lost_after = self.lost_s.value()
+        vs = snap["vehicles"]
+        self._refresh_link_chips(snap["links"])
+        for v in vs:
+            sid = v["sysid"]
+            if sid not in self.cards:
+                color = DRONE_COLORS[len(self.colors) % len(DRONE_COLORS)]
+                self.colors[sid] = color
+                card = DroneCard(self.g, sid, color)
+                card.clicked.connect(self.set_focus)
+                card.check.stateChanged.connect(lambda _=0: self._update_selection_label())
+                self.cards[sid] = card
+                self.cards_lay.insertWidget(self.cards_lay.count() - 1, card)
+                self.empty.hide()
+            self.cards[sid].update_from(v)
+        self.fleet_count.setText(f"{len(vs)} drone{'' if len(vs) == 1 else 's'}")
+        self._update_selection_label()
+
+        alarms = fleet_alarms(vs, self._cfg())
+        flagged = {sid for a in alarms for sid in a["sysids"]}
+        for sid, card in self.cards.items():
+            card.set_alarm(sid in flagged)
+        # Log each alarm once when it starts and once when it clears. Keyed
+        # by kind + drones, so a changing distance does not re-log it.
+        now_alarms = {(a["kind"], a["sysids"]): a["text"] for a in alarms}
+        for k, text in now_alarms.items():
+            if k not in self._alarm_keys:
+                self._log("ALARM " + text, "error")
+        for k in set(self._alarm_keys) - set(now_alarms):
+            drones = " and ".join(f"drone {s}" for s in k[1])
+            self._log(f"Cleared: {k[0]} alarm, {drones}", "success")
+        self._alarm_keys = now_alarms
+        if alarms:
+            self.alarm_banner.setText("⚠  " + "   •   ".join(a["text"] for a in alarms[:4])
+                                      + (f"   (+{len(alarms) - 4} more)" if len(alarms) > 4 else ""))
+            self.alarm_banner.show()
+            self.alarm_list.setText("<br>".join(f"<span style='color:#FF8A80'>●</span> {html.escape(a['text'])}"
+                                                for a in alarms))
+        else:
+            self.alarm_banner.hide()
+            self.alarm_list.setText("None")
+
+        if self.map_ready:
+            pts = [{"id": v["sysid"], "lat": v["lat"], "lon": v["lon"],
+                    "hdg": round(v.get("heading") or 0, 1), "color": self.colors[v["sysid"]],
+                    "label": f"D{v['sysid']}", "focus": v["sysid"] == self.focus_id,
+                    "alarm": v["sysid"] in flagged}
+                   for v in vs if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
+            self._js(f"window.swarm && swarm.update({json.dumps(pts)});")
+
+    def _update_selection_label(self):
+        n = len(self.cards)
+        k = sum(1 for c in self.cards.values() if c.check.isChecked())
+        self.sel_label.setText(f"{k} of {n} selected for group commands" if n else "")
+
+    def _select_all(self, on):
+        for c in self.cards.values():
+            c.check.setChecked(on)
+
+    def set_focus(self, sysid):
+        self.focus_id = sysid
+        for sid, c in self.cards.items():
+            c.set_focus(sid == sysid)
+        v = self._vehicle(sysid)
+        if v and v.get("lat"):
+            self._js(f"window.swarm && swarm.focus({v['lat']}, {v['lon']});")
+
+    def _vehicle(self, sysid):
+        return next((v for v in self.snap["vehicles"] if v["sysid"] == sysid), None)
+
+    # ============================================================= commands
+    def group(self, kind, everyone=False):
+        """One command to the selected drones (or the whole fleet): checked
+        per drone, one confirmation listing who gets it and who does not."""
+        vs = self.snap["vehicles"]
+        if not everyone:
+            vs = [v for v in vs if self.cards.get(v["sysid"]) and self.cards[v["sysid"]].check.isChecked()]
+        label = {"arm": "Arm", "disarm": "Disarm", "takeoff": "Takeoff"}.get(kind) or ACTION_LABELS[kind]
+        if not vs:
+            self._log(f"{label}: no drones {'connected' if everyone else 'selected'}", "warning")
+            return
+        ready, excluded, warned = [], [], {}
+        for v in vs:
+            sid = v["sysid"]
+            if v["link_state"] == "conflict":
+                excluded.append((sid, "duplicate system ID"))
+            elif v["link_state"] == "lost":
+                excluded.append((sid, "link lost"))
+            elif v["interface"] is None:
+                excluded.append((sid, f"unsupported type ({v['family']})"))
+            elif kind == "arm" and v["armed"]:
+                excluded.append((sid, "already armed"))
+            elif kind == "arm":
+                w = prearm_warnings(v)
+                if w:
+                    warned[sid] = w
+                ready.append(sid)
+            elif kind == "takeoff" and not v["armed"]:
+                excluded.append((sid, "not armed"))
+            elif kind == "disarm" and not v["armed"]:
+                excluded.append((sid, "already disarmed"))
+            elif kind == "disarm" and (v.get("alt_rel") or 0) > 1.0 and v.get("landed") != 1:
+                excluded.append((sid, f"in the air ({v['alt_rel']:.0f} m) - land it first"))
+            else:
+                ready.append(sid)
+        if not ready:
+            self._log(f"{label}: nothing to send - " + "; ".join(f"drone {s}: {r}" for s, r in excluded), "warning")
+            return
+        # Heights come from each drone's place in the whole selection, not
+        # among those that passed: an excluded drone 1 must not hand its
+        # height to drone 2, or a re-sent takeoff would stack two drones.
+        alts = (stagger([v["sysid"] for v in vs], self.takeoff_alt.value(),
+                        self.takeoff_step.value()) if kind == "takeoff" else {})
+        lines = []
+        for sid in ready:
+            v = self._vehicle(sid)
+            extra = f" to {alts[sid]:g} m" if kind == "takeoff" else ""
+            if kind in ACTION_LABELS:
+                extra = f" ({ACTIONS[v['interface']][kind]})"
+            warn = f"   ⚠ {', '.join(warned[sid])}" if sid in warned else ""
+            lines.append(f"  • Drone {sid} {INTERFACE_NAMES[v['interface']]}{extra}{warn}")
+        text = f"{label} {len(ready)} drone{'s' if len(ready) != 1 else ''}:\n\n" + "\n".join(lines)
+        if excluded:
+            text += "\n\nNot sent to:\n" + "\n".join(f"  • Drone {s}: {r}" for s, r in excluded)
+        send = list(ready)
+        if kind == "arm" and warned:
+            clear = [s for s in ready if s not in warned]
+            box = QMessageBox(QMessageBox.Icon.Warning, "Swarm Arm",
+                              text + "\n\nSome drones fail pre-arm checks.", parent=self)
+            b_clear = box.addButton(f"Arm {len(clear)} clear", QMessageBox.ButtonRole.AcceptRole) if clear else None
+            b_all = box.addButton(f"Arm all {len(ready)}", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is b_all:
+                send = list(ready)
+            elif b_clear is not None and box.clickedButton() is b_clear:
+                send = clear
+            else:
+                return
+        else:
+            danger = kind in ("rtl", "land", "disarm")
+            reply = QMessageBox.question(
+                self, f"Swarm {label}", text + "\n\nSend?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes if danger else QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        eng = self.thread.engine
+        for sid in send:
+            if kind == "arm":
+                self.thread.submit("cmd", sid, "Arm", eng.arm, sid, True)
+            elif kind == "disarm":
+                self.thread.submit("cmd", sid, "Disarm", eng.arm, sid, False)
+            elif kind == "takeoff":
+                self.thread.submit("cmd", sid, f"Takeoff {alts[sid]:g} m", eng.takeoff, sid, alts[sid])
+            else:
+                self.thread.submit("cmd", sid, label, eng.action, sid, kind)
+        self._log(f"{label} sent to drone{'s' if len(send) > 1 else ''} "
+                  + ", ".join(str(s) for s in send), "info")
+
+    # =========================================================== parameters
+    def write_rtl_altitudes(self):
+        vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
+        if not vs:
+            self._log("RTL altitudes: no live drones", "warning")
+            return
+        alts = stagger([v["sysid"] for v in vs], self.rtl_base.value(), self.rtl_step.value())
+        text = "\n".join(f"  • Drone {s}: {a:g} m" for s, a in alts.items())
+        if QMessageBox.question(self, "Write RTL altitudes",
+                                f"Each drone returns home at its own height:\n\n{text}\n\nWrite?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        eng = self.thread.engine
+
+        def write(sid, alt):
+            name, raw = eng.rtl_alt_param(sid, alt)
+            r = eng.param_set(sid, name, raw)
+            r["result"] = f"{name} = {raw:g}: {r['result']}"
+            return r
+        for sid, alt in alts.items():
+            self.thread.submit("param", sid, f"RTL altitude {alt:g} m", write, sid, alt)
+
+    def check_readiness(self):
+        vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
+        if not vs:
+            self._log("Readiness: no live drones", "warning")
+            return
+        self.readiness = {}
+        self.ready_table.setRowCount(0)
+        self.ready_note.setText("Reading parameters from each drone ...")
+        for v in vs:
+            self.thread.submit("ready", v["sysid"], "Readiness", self.thread.engine.readiness, v["sysid"])
+
+    def _show_readiness(self):
+        g = self.g
+        rows = sorted(self.readiness.items())
+        self.ready_table.setRowCount(len(rows))
+        rtl = {}
+        for sid, r in rows:
+            alt = r.get("rtl_alt", (None, None))[1]
+            if alt is not None:
+                rtl.setdefault(round(alt, 1), []).append(sid)
+        issues_total = 0
+        for i, (sid, r) in enumerate(rows):
+            lo = r.get("gcs_lo", (None, None))[1]
+            hi = r.get("gcs_hi", (None, None))[1]
+            covered = lo is not None and (lo == 254 or (hi and lo <= 254 <= hi))
+            fs = r.get("fs_gcs", (None, None))[1]
+            alt = r.get("rtl_alt", (None, None))[1]
+            issues = []
+            if not covered:
+                issues.append("GCS 254 not heard")
+            if not fs:
+                issues.append("GCS fail-safe off")
+            if alt is not None and len(rtl.get(round(alt, 1), [])) > 1:
+                issues.append("same RTL alt")
+            issues_total += len(issues)
+            cells = [f"D{sid}",
+                     "254 ok" if covered else f"{lo:g}" + (f"-{hi:g}" if hi else "") if lo is not None else "?",
+                     ("on" if fs else "off") if fs is not None else "?",
+                     f"{alt:g} m" if alt is not None else "?",
+                     "OK" if not issues else ", ".join(issues)]
+            for c, t in enumerate(cells):
+                it = QTableWidgetItem(t)
+                if c == 4:
+                    it.setForeground(Qt.GlobalColor.green if not issues else Qt.GlobalColor.red)
+                self.ready_table.setItem(i, c, it)
+        self.ready_note.setText(
+            "All drones ready for swarm flight." if not issues_total else
+            "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes.")
+
+    def apply_failsafe(self):
+        vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
+        airborne = [v["sysid"] for v in vs if v["armed"]]
+        if airborne:
+            self._log("Apply fail-safe: disarm first - armed: " + ", ".join(map(str, airborne)), "warning")
+            return
+        if not vs:
+            return
+        if QMessageBox.question(
+                self, "Apply swarm fail-safe",
+                "On every live drone:\n\n"
+                "  1. Let it hear this GCS: MAV_GCS_SYSID = 254, MAV_GCS_SYSID_HI = 255\n"
+                "     (254 is this GCS, 255 Mission Planner)\n"
+                "  2. After 2.5 s, turn on its GCS-loss fail-safe\n"
+                "     (FS_GCS_ENABLE / FS_GCS_ENABL = 1: return home if this GCS goes silent)\n\n"
+                "The order matters: turning the fail-safe on before the drone hears this\n"
+                "GCS makes it declare the GCS lost at once.\n\nApply?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        eng = self.thread.engine
+
+        def apply(sid):
+            out = []
+            if eng.param_get(sid, "MAV_GCS_SYSID") is not None:
+                for name, val in (("MAV_GCS_SYSID", 254), ("MAV_GCS_SYSID_HI", 255)):
+                    r = eng.param_set(sid, name, val)
+                    out.append(f"{name}={val}: {r['result']}")
+                    if not r["accepted"]:
+                        return {"accepted": False, "result": "; ".join(out)}
+            else:
+                r = eng.param_set(sid, "SYSID_MYGCS", 254)
+                out.append(f"SYSID_MYGCS=254: {r['result']}")
+                if not r["accepted"]:
+                    return {"accepted": False, "result": "; ".join(out)}
+            time.sleep(2.5)            # let heartbeats arrive under the new ID
+            name = eng.fs_gcs_param(sid)
+            r = eng.param_set(sid, name, 1)
+            out.append(f"{name}=1: {r['result']}")
+            return {"accepted": r["accepted"], "result": "; ".join(out)}
+        for v in vs:
+            self.thread.submit("failsafe", v["sysid"], "Fail-safe", apply, v["sysid"])
+
+    # ============================================================== results
+    def _on_result(self, r):
+        sid = r["sysid"]
+        who = f"Drone {sid}: " if sid is not None else ""
+        if r["job"] == "ready":
+            if r["accepted"] and isinstance(r["result"], dict):
+                self.readiness[sid] = r["result"]
+                self._show_readiness()
+            else:
+                self._log(f"{who}readiness check failed: {r['result']}", "error")
+            return
+        if r["job"] in ("failsafe", "param") and r["accepted"]:
+            QTimer.singleShot(500, self.check_readiness)
+        if r["job"] == "link" and r["accepted"]:
+            self._log(f"Link {r['result']} open: {r['label']}", "success")
+            return
+        ok = "accepted" if r["accepted"] else "FAILED"
+        self._log(f"{who}{r['label']} {ok} ({r['result']})", "success" if r["accepted"] else "error")
+
+    def _on_event(self, e):
+        sev = {"vehicle": "info", "notice": "notice"}.get(e["severity"], e["severity"])
+        who = f"D{e['sysid']}: " if e["sysid"] is not None and e["severity"] == "vehicle" else ""
+        self._log(who + e["text"], sev)
+
+    # ================================================================ misc
+    def _log(self, text, sev="info"):
+        col = {"error": "#FF8A80", "warning": "#E8892B", "success": "#4FBF72",
+               "notice": "#D4B02E"}.get(sev, self.g.TEXT)
+        self.log.appendHtml(f"<span style='color:#8C857E'>{time.strftime('%H:%M:%S')}</span> "
+                            f"<span style='color:{col}'>{html.escape(text)}</span>")
+        if sev in ("error", "warning", "success", "notice"):
+            self.main_app.log_message("Swarm: " + text, sev)
+
+    def _js(self, code):
+        if self.map_ready:
+            self.map_view.page().runJavaScript(code)
+
+    def _on_map_loaded(self, ok):
+        self.map_ready = ok
+        if ok:
+            self.map_view.page().runJavaScript(SWARM_JS)
+
+    def closeEvent(self, event):
+        if self._force_close:
+            self.thread.stop()
+            event.accept()
+            return
+        # Hide only: the fleet stays connected and supervised.
+        event.ignore()
+        self.hide()
+        self.g._refresh_main_tabs(self.main_app)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.g._refresh_main_tabs(self.main_app)
+
+    def shutdown(self):
+        self._force_close = True
+        self.close()

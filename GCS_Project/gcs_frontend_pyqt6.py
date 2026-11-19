@@ -7940,7 +7940,7 @@ class GroundControlStation(QMainWindow):
         # ---- navigation ----------------------------------------------
         # Data / Plan / Parameter / Log, moved up from the deleted tab bar.
         self.tab_buttons = []
-        for i, name in enumerate(["Data", "Plan", "Parameter", "Log"]):
+        for i, name in enumerate(["Data", "Plan", "Parameter", "Log", "Swarm"]):
             btn = QPushButton(name)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(64)
@@ -8775,6 +8775,8 @@ class GroundControlStation(QMainWindow):
         """The window a tab launches, or None if it was never built."""
         if index == 1:
             return getattr(self, "mission_planner_window", None)
+        if index == 4:
+            return getattr(self, "_swarm_window", None)
         return getattr(self, "_tool_windows", {}).get(index)
 
     def _refresh_tab_highlights(self):
@@ -8795,6 +8797,9 @@ class GroundControlStation(QMainWindow):
             # Plan keeps its dedicated MissionPlannerWindow
             self.open_mission_planner()
             return
+        if index == 4:
+            self.open_swarm()
+            return
         win = self._tool_windows.get(index)
         if win is None:
             if index == 2:
@@ -8810,6 +8815,18 @@ class GroundControlStation(QMainWindow):
         present_window(win)
         if index == 2:
             self._auto_load_parameters()
+
+    def open_swarm(self):
+        """The Swarm window: several drones over their own links, separate
+        from the single-vehicle connection in this header. Built on first
+        use, then re-shown; it keeps running while hidden so the fleet stays
+        supervised (see swarm_window.py)."""
+        win = getattr(self, "_swarm_window", None)
+        if win is None:
+            from swarm_window import SwarmWindow   # imported on demand
+            win = SwarmWindow(self)
+            self._swarm_window = win
+        present_window(win)
 
     def _auto_load_parameters(self):
         """Pull the vehicle's parameters the first time the Parameter window is
@@ -11069,6 +11086,8 @@ class GroundControlStation(QMainWindow):
             win.close()
         if self.mission_planner_window is not None:
             self.mission_planner_window.close()
+        if getattr(self, "_swarm_window", None) is not None:
+            self._swarm_window.shutdown()      # closes every swarm link
         # a tile download can easily still be running - stop it or the app
         # hangs on exit waiting for the worker
         if self._area_tile_thread is not None and self._area_tile_thread.isRunning():
