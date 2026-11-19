@@ -1,6 +1,6 @@
 # Swarm control: how it will work
 
-[← Documentation home](../Home.md)
+[← Documentation home](../Home.md) · [Mesh link design](mesh-link.md)
 
 > **Design proposal, not built yet.** Flowcharts for flying several drones
 > from one HIT GCS. GitHub renders the diagrams below. The decisions
