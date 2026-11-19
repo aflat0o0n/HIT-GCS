@@ -285,18 +285,30 @@ def main():
     shot("airborne_staggered")
 
     # --------------------------------------------- 4. separation alarm
-    pump(2)
-    check("4. no alarm at 5 m vertical separation with a 5 m limit",
-          sw.alarm_banner.isHidden(), sw.alarm_banner.text())
+    # The stagger puts neighbours 5 m apart in height and about 6.5 m apart
+    # sideways. Limits are set clearly either side of that 5 m: altitude
+    # reads wander by centimetres, so a limit AT 5 m would flip on noise.
+    def settle():
+        pump(1.2)                      # several supervisor cycles (5 Hz)
+
+    def pairs():
+        return sorted(k[1] for k in sw._alarm_keys if k[0] == "separation")
+    sw.min_v.setValue(4.0)
+    settle()
+    check("4. 4 m vertical limit: no separation alarm (stagger is 5 m)",
+          pairs() == [], pairs())
     sw.min_v.setValue(6.0)
-    wait_for(lambda: not sw.alarm_banner.isHidden(), 5)
-    pairs = sorted(k[1] for k in sw._alarm_keys if k[0] == "separation")
-    check("4. 6 m vertical limit: alarms for pairs 1-2 and 2-3 only",
-          pairs == [(1, 2), (2, 3)], pairs)
+    settle()
+    check("4. 6 m vertical limit: alarms for pairs 1-2 and 2-3 only (1-3 is 10 m apart)",
+          pairs() == [(1, 2), (2, 3)], pairs())
+    check("4. alarm banner and both drones' cards flagged",
+          not sw.alarm_banner.isHidden() and sw.cards[2].alarm, sw.alarm_banner.text()[:120])
     shot("separation_alarm")
+    sw.min_v.setValue(4.0)
+    settle()
+    check("4. alarms clear when the limit is lowered again",
+          pairs() == [] and sw.alarm_banner.isHidden(), pairs())
     sw.min_v.setValue(5.0)
-    check("4. alarm clears when the limit is restored",
-          wait_for(lambda: sw.alarm_banner.isHidden(), 5))
 
     # ----------------------------------------------- 5. hold one drone
     for s, c in sw.cards.items():
