@@ -305,7 +305,7 @@ def main():
           not sw.alarm_banner.isHidden() and sw.cards[2].alarm, sw.alarm_banner.text()[:120])
     shot("separation_alarm")
     sw.min_v.setValue(4.0)
-    settle()
+    pump(4.0)                          # alarms clear after 3 s clear (no flicker)
     check("4. alarms clear when the limit is lowered again",
           pairs() == [] and sw.alarm_banner.isHidden(), pairs())
     sw.min_v.setValue(5.0)

@@ -520,16 +520,18 @@ class SwarmEngine:
                                  [0, 0, 0, 0, 0, 0, float(alt_m)])
 
     # ----------------------------------------------------------- parameters
-    def param_get(self, sysid, name, timeout=2.5):
+    def param_get(self, sysid, name, timeout=4.5):
         v, lk = self._target(sysid)
         ev, box = threading.Event(), []
         with self._wlock:
             self._params[(sysid, name)] = (ev, box)
         try:
-            for _ in range(2):
+            # Three tries: on a shared link several drones answer at once,
+            # and one lost request is not a missing parameter.
+            for _ in range(3):
                 lk.send(lambda mav: mav.param_request_read_send(
                     sysid, v["comp"], name.encode(), -1))
-                if ev.wait(timeout / 2):
+                if ev.wait(timeout / 3):
                     return box[0]
             return None
         finally:

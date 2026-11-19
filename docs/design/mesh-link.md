@@ -71,7 +71,7 @@ flowchart TB
   end
 ```
 
-*One GCS connection carries every drone. The system ID inside each MAVLink message, not the radio, says which drone it came from. That is why every drone must have a unique SYSID_THISMAV.*
+*One GCS connection carries every drone. The system ID inside each MAVLink message, not the radio, says which drone it came from. That is why every drone must have a unique MAV_SYSID (SYSID_THISMAV before ArduPilot 4.7).*
 
 ## 3. A command's journey: Arm drone 2
 
@@ -130,7 +130,7 @@ Rough planning figures. Measure on your radios before relying on them.
 
 ## 6. Setting it up
 
-1. Every flight controller: unique `SYSID_THISMAV` (1, 2, 3 …), MAVLink2 on the radio port.
+1. Every flight controller: unique `MAV_SYSID` (1, 2, 3 …; `SYSID_THISMAV` before ArduPilot 4.7), MAVLink2 on the radio port.
 2. Every radio on the same network and channel (net ID / mesh ID / key), each with its own node ID.
 3. Telemetry rates trimmed on each drone (`SRx_*` parameters) to fit the link budget.
 4. GCS-loss fail-safe on every drone, with staggered RTL altitudes.

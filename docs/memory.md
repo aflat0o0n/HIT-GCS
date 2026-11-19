@@ -100,6 +100,22 @@ Test results at the time of writing:
   answer, Connect fails and names them. The check is
   `tools/companion_heartbeat_check.py`, which reproduces the bug on the old
   code.
+- **ArduPilot 4.7 renamed the swarm-critical parameters.** `SYSID_THISMAV` is
+  now `MAV_SYSID`. Copter's `RTL_ALT` (cm) is now `RTL_ALT_M` (m), while the
+  QuadPlane uses `Q_RTL_ALT`. The GCS-loss fail-safe is `FS_GCS_ENABLE` on
+  Copter but `FS_GCS_ENABL` on Plane. `MAV_GCS_SYSID` defaults to 255, so a
+  fresh drone's GCS-loss fail-safe does not count this GCS (254) until
+  Swarm → Apply fail-safe sets 254–255. `swarm_engine.READINESS_PARAMS`
+  tries the new name first.
+- **Swarm pitfalls found in testing:**
+  - links opened in parallel once shared an ID, which credited a drone to
+    the wrong link; IDs are now taken under a lock;
+  - armed state reaches the GCS in the 1 Hz heartbeat, so act on the GCS's
+    own ARMED, not an external observer's;
+  - separation limits set exactly at the altitude stagger flicker on
+    centimetre noise, so alarms clear only after 3 s clear.
+- **SITL for several drones:** `arducopter -I<n> --sysid <id>`. Ports shift
+  by 10 per instance (SERIAL2 = 5762 + 10·n).
 - **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.
 - **The Copter's first Arm is often refused** with "Need Position Estimate" while the EKF settles; it arms about 10 s later.
 - A **QuadPlane GCS takeoff in GUIDED** and a **VTOL return** need `Q_GUIDED_MODE 1` and `Q_RTL_MODE 1`.
@@ -143,7 +159,11 @@ connects on TCP 5762 (SERIAL2) and the test observer on 5761 (SERIAL1).
 - **No Copter fail-safe page.** Settings → Fail Safe is ArduPlane-only. Its Write is refused unless a VTOL is connected, because Copter's `BATT_FS_LOW_ACT` list differs.
 - **The Plan screen is shared** and does not check mission commands against the airframe (`VTOL_TAKEOFF` / `VTOL_LAND` are QuadPlane-only).
 - **Not yet tested on SITL:** real fail-safe triggers (RC, GCS or battery loss), serial and UDP links, the camera and gimbal, wind and GPS errors, and a manual VTOL transition command.
-- **Swarm / multi-drone control** is designed but not built. The flowcharts and
+- **Swarm phases 1–2 are built** (Swarm tab: fleet, group commands, readiness,
+  safety supervisor; `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`,
+  `tools/swarm_check.py`). Still to do: per-drone mission upload from the
+  Swarm window, survey area split, and formation flight.
+- **Swarm / multi-drone control** design: The flowcharts and
   the four open decisions (fleet size and types, radio topology, main goal,
   onboard vs GCS logic) are in [`design/swarm-flow.md`](design/swarm-flow.md).
 - **No pull request** has been opened from `dev+copter` yet.

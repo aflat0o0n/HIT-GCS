@@ -42,6 +42,7 @@ DRONE_COLORS = ["#4FA3D8", "#E8892B", "#4FBF72", "#C77DDB", "#E2463F",
 STATE_STYLE = {"ok": ("LIVE", "#4FBF72"), "stale": ("STALE", "#E8892B"),
                "lost": ("LOST", "#E2463F"), "conflict": ("ID CONFLICT", "#E2463F")}
 POLL_MS = 200
+ALARM_HOLD_S = 3.0          # an alarm clears only after this long clear
 
 
 class SwarmThread(QThread):
@@ -313,6 +314,7 @@ class SwarmWindow(QMainWindow):
         self.focus_id = None
         self.map_ready = False
         self._alarm_keys = {}
+        self._alarm_seen = {}
         self.readiness = {}
         self._link_chips = {}
 
@@ -461,6 +463,7 @@ class SwarmWindow(QMainWindow):
                 h.addWidget(lab)
                 h.addWidget(ed)
                 edits.append(ed)
+            h.addStretch()
             return w, edits
         p0, (self.udp_port,) = page(("Port", "14550", 70))
         p1, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
@@ -683,13 +686,23 @@ class SwarmWindow(QMainWindow):
                 card.clicked.connect(self.set_focus)
                 card.check.stateChanged.connect(lambda _=0: self._update_selection_label())
                 self.cards[sid] = card
-                self.cards_lay.insertWidget(self.cards_lay.count() - 1, card)
+                # Keep the list in system-ID order, whatever order they join in.
+                pos = sorted(self.cards).index(sid) + 1     # +1: the empty-state label
+                self.cards_lay.insertWidget(pos, card)
                 self.empty.hide()
             self.cards[sid].update_from(v)
         self.fleet_count.setText(f"{len(vs)} drone{'' if len(vs) == 1 else 's'}")
         self._update_selection_label()
 
-        alarms = fleet_alarms(vs, self._cfg())
+        # An alarm stays up until it has been clear for ALARM_HOLD_S. Two
+        # drones sitting right at a limit would otherwise flicker on and off
+        # with centimetre altitude noise, and flood the log.
+        now = time.time()
+        for a in fleet_alarms(vs, self._cfg()):
+            self._alarm_seen[(a["kind"], a["sysids"])] = (now, a)
+        self._alarm_seen = {k: (t, a) for k, (t, a) in self._alarm_seen.items()
+                            if now - t < ALARM_HOLD_S}
+        alarms = [a for _, a in self._alarm_seen.values()]
         flagged = {sid for a in alarms for sid in a["sysids"]}
         for sid, card in self.cards.items():
             card.set_alarm(sid in flagged)
@@ -882,9 +895,13 @@ class SwarmWindow(QMainWindow):
             fs = r.get("fs_gcs", (None, None))[1]
             alt = r.get("rtl_alt", (None, None))[1]
             issues = []
-            if not covered:
+            if lo is None:
+                issues.append("GCS ID not read - Check again")
+            elif not covered:
                 issues.append("GCS 254 not heard")
-            if not fs:
+            if fs is None:
+                issues.append("fail-safe not read")
+            elif not fs:
                 issues.append("GCS fail-safe off")
             if alt is not None and len(rtl.get(round(alt, 1), [])) > 1:
                 issues.append("same RTL alt")

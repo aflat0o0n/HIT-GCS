@@ -14,6 +14,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ### Overview
 - [Reports and tutorial (HTML)](reports/README.md) — the operator tutorial and
   the SITL test reports, as self-contained pages that open offline.
+- [Swarm (user guide)](user-guide/swarm.md) — the Swarm window: links, fleet list,
+  group commands, readiness, safety limits.
 - [Swarm control design](design/swarm-flow.md) — proposed multi-drone flowcharts
   (not built yet): sortie, architecture, fleet join, group commands, formation, safety.
 - [Mesh link design](design/mesh-link.md) — how one shared radio network carries

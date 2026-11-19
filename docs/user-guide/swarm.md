@@ -1,0 +1,64 @@
+# Swarm: several drones from one GCS
+
+[← Documentation home](../Home.md) · [Design](../design/swarm-flow.md) · [Mesh link](../design/mesh-link.md)
+
+The **Swarm** tab (after Log in the header) opens a window that connects and
+flies several drones at once. It is separate from the single-vehicle
+connection in the main header, and it keeps running when you hide it, so the
+fleet stays supervised.
+
+## Before the first swarm flight
+
+1. **Give every drone its own system ID:** `MAV_SYSID` = 1, 2, 3 …
+   (`SYSID_THISMAV` before ArduPilot 4.7). Two drones on the same ID are
+   flagged **ID CONFLICT**, and every command to that ID is refused.
+2. **Connect the links** (top bar). Choose one of:
+   - **UDP listen** on one port, e.g. 14550, for drones sending over Wi-Fi
+     (companion computer or ESP32 bridge), a mesh radio or a MAVLink forward.
+     One link can carry any number of drones.
+   - **TCP client** or **Serial**: one per radio or connection.
+
+   Each drone appears in the fleet list when its flight controller's
+   heartbeat arrives. Companion computers and gimbals are noted in the log and
+   never listed as drones.
+3. **Swarm readiness → Check.** This reads each drone's GCS ID setting,
+   GCS-loss fail-safe and return altitude.
+4. **Apply fail-safe.** On every drone it sets `MAV_GCS_SYSID` = 254 and
+   `MAV_GCS_SYSID_HI` = 255, so the drone hears this GCS. 2.5 s later it
+   turns on the GCS-loss fail-safe (`FS_GCS_ENABLE` / `FS_GCS_ENABL` = 1).
+   The order matters: the other way round, the drone declares the GCS lost
+   at once.
+5. **Write staggered RTL altitudes,** e.g. 30 / 35 / 40 m, so the drones never
+   return home at the same height (`RTL_ALT_M` on Copter, `Q_RTL_ALT` on VTOL).
+6. **Check again.** Every drone should show **OK**.
+
+## The screen
+
+| Area | What it shows |
+| --- | --- |
+| **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % and volts, GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
+| **Map (centre)** | Every drone in its own colour, with a heading arrow, label and trail. A red banner lists live alarms. Use **Fit all drones** to see the whole fleet. |
+| **Selected drones** | Arm, Takeoff, Guided, Hold, Auto, Disarm, RTL selected and Land selected. Each drone is checked separately: link, ID conflict, airframe type, armed state, and pre-arm checks for Arm. One confirmation lists who gets the command and who doesn't, and why. Disarm is refused for drones in the air. |
+| **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
+| **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
+| **Safety limits** | Minimum horizontal and vertical separation, link-lost timeout and low-battery warning. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
+| **Event log (bottom)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
+
+Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
+on a Copter and **QRTL** on a VTOL. Each command uses that drone's own
+firmware mode numbers.
+
+## Tested
+
+[`tools/swarm_check.py`](../../tools/swarm_check.py) runs three ArduCopter 4.7
+SITL drones. Two share one UDP link through a relay that behaves like a Wi-Fi
+or mesh radio, and one is on its own TCP link. The test checks:
+
+- joining and telemetry;
+- readiness and the fixes;
+- arming, then takeoff to 20 / 25 / 30 m, each drone to its own height;
+- separation alarms;
+- Hold on one drone only;
+- link loss (the drones' own fail-safe brings them home);
+- RTL ALL (each lands at its own home);
+- a duplicate system ID.
