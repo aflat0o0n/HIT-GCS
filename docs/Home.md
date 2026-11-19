@@ -14,6 +14,8 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ### Overview
 - [Reports and tutorial (HTML)](reports/README.md) — the operator tutorial and
   the SITL test reports, as self-contained pages that open offline.
+- [Swarm control design](design/swarm-flow.md) — proposed multi-drone flowcharts
+  (not built yet): sortie, architecture, fleet join, group commands, formation, safety.
 - [Project memory](memory.md) — decisions, pitfalls found the hard way, how to
   test, and open items. Read this before changing the code, and add to it.
 - [Getting started](getting-started.md) — install, run, and make your first connection.

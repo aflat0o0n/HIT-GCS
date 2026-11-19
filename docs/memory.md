@@ -143,4 +143,7 @@ connects on TCP 5762 (SERIAL2) and the test observer on 5761 (SERIAL1).
 - **No Copter fail-safe page.** Settings → Fail Safe is ArduPlane-only. Its Write is refused unless a VTOL is connected, because Copter's `BATT_FS_LOW_ACT` list differs.
 - **The Plan screen is shared** and does not check mission commands against the airframe (`VTOL_TAKEOFF` / `VTOL_LAND` are QuadPlane-only).
 - **Not yet tested on SITL:** real fail-safe triggers (RC, GCS or battery loss), serial and UDP links, the camera and gimbal, wind and GPS errors, and a manual VTOL transition command.
+- **Swarm / multi-drone control** is designed but not built. The flowcharts and
+  the four open decisions (fleet size and types, radio topology, main goal,
+  onboard vs GCS logic) are in [`design/swarm-flow.md`](design/swarm-flow.md).
 - **No pull request** has been opened from `dev+copter` yet.
