@@ -269,6 +269,10 @@ def main():
         pump(2)
     check("3. Arm all: all three armed (observer)", all(obs[s].s["armed"] for s in (1, 2, 3)),
           f"after {attempt + 1} attempt(s)")
+    # Act on what the GCS shows, as an operator does: armed state arrives
+    # in the 1 Hz heartbeat, so the GCS can trail the observer by a second.
+    check("3. GCS shows all three ARMED",
+          wait_for(lambda: all(V(s).get("armed") for s in (1, 2, 3)), 5))
     sw.takeoff_alt.setValue(20)
     sw.takeoff_step.setValue(5)
     sw.group("takeoff")
@@ -352,6 +356,8 @@ def main():
           "duplicate system ID" in tail, tail[-160:])
     shot("conflict")
 
+    with open(os.path.join(WORK, "swarm_log.txt"), "w") as f:
+        f.write(sw.log.toPlainText())
     main_win.close()
     for p in PROCS:
         p.terminate()
