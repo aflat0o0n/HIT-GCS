@@ -7,7 +7,60 @@ before changing this GCS that the code alone does not tell you. Read it
 together with [`PROJECT_CONTEXT.md`](../PROJECT_CONTEXT.md), which describes the
 architecture. **Add to this file whenever you learn something the hard way.**
 
-Last updated: 2026-11-18, branch `dev+copter`.
+Last updated: 2026-11-20, branch `dev+copter`.
+
+---
+
+## 0. Start here (next session)
+
+**Where things stand.** Everything below is committed and pushed on `dev+copter`
+(no pull request opened yet). The work is verified in ArduPilot SITL only; **no flight
+on a real aircraft yet**. Advise props-off bench tests first.
+
+**Done on this branch:** VTOL / Copter interface selector and command lock; full Copter
+interface; two real-hardware fixes (battery shown with no battery; companion computer
+heartbeat taken for the vehicle); the **Swarm window** (several drones, phases 1–2).
+
+**Waiting on the user (ask before building):**
+
+1. **Swarm placement.** Swarm opens today as a *separate window* (like Plan / Parameter
+   / Log; closing it hides it, links keep running). I offered to embed it in the main
+   window instead (for example the Swarm tab swaps the Data view, with a way back). The
+   user has not chosen. If they choose embedding: move the `SwarmWindow` central widget
+   into the main window's `main_stack`, keep `shutdown()` in the main `closeEvent`,
+   re-run `tools/swarm_check.py`.
+2. **Fleet questions, still unanswered:** how many drones and which types; which radios
+   (the user has a RadioMaster RC linked to Mission Planner and three drones; they asked
+   how those mesh over radio or Wi-Fi; see `design/mesh-link.md`); companion computer
+   type; how the RadioMaster reaches Mission Planner.
+
+**Suggested next work (only when asked):** Swarm phase 3: per-drone mission upload from
+the Swarm window, survey-area split, then formation flight. Also open: a Copter
+fail-safe settings page, and airframe checks on the Plan screen (§5).
+
+**Session housekeeping.**
+
+- The SITL binaries live outside the repo (`/tmp/claude-0/sitl/`: `arducopter`,
+  `arduplane`, `copter.parm`, `quadplane_gcs.parm`) and **vanish with the container**.
+  Re-download them from `firmware.ardupilot.org` (see
+  [Testing with SITL](development/testing-with-sitl.md), Option D) before any flight
+  test; downloading needs the user's approval.
+- Run the GUI tests with `QT_QPA_PLATFORM=offscreen`; never run two at once (the tile
+  server's port 8765 clashes).
+- `GCS_Project/gcs_frontend_pyqt6.py` is **CRLF**: edit in binary mode or check
+  `git diff --stat` before committing.
+- Push only to `dev+copter`.
+
+**Published pages (claude.ai artifacts; offline copies in [`reports/`](reports/README.md)):**
+
+| Page | Link | Offline copy |
+| --- | --- | --- |
+| SITL flight test report (VTOL + Copter, v2) | https://claude.ai/artifact/QBxmwTzFQTHUndtffcDC6R | `reports/sitl-flight-test-report.html` |
+| Tutorial (connect, waypoints, fly, terms, Mission Planner) | https://claude.ai/artifact/LncryTWCTdUECL8irePUce | `reports/hit-gcs-tutorial.html` |
+| Copter function test (57 checks) | https://claude.ai/artifact/B23w8m9jWNWpSVKyVpE4bY | `reports/copter-function-test-report.html` |
+| Swarm control flowcharts (design) | https://claude.ai/artifact/XFyTvyXtAXD1K7gkkG4awt | `design/swarm-flow.md` |
+| Mesh link (design) | https://claude.ai/artifact/UbBQeN6smFhC1Pba7ci6g9 | `design/mesh-link.md` |
+| Swarm report (how it works + every screen) | https://claude.ai/artifact/VWcoAdjMgKXj1rgaUo8PsA | `reports/swarm-report.html` |
 
 ---
 
@@ -27,17 +80,41 @@ Last updated: 2026-11-18, branch `dev+copter`.
 | Test reports | `docs/development/sitl-flight-report.md`, `docs/development/copter-function-test.md` | `2432366`, `ec0f19e`, `6290a83` |
 | User guide for the selector | `docs/user-guide/vehicle-selector.md` | `67d1dcf` |
 | Tutorial and both test reports as offline HTML pages | `docs/reports/` (index in `README.md`) | after `d7a3d55` |
+| Swarm design: flowcharts and mesh link | `docs/design/swarm-flow.md`, `docs/design/mesh-link.md` | `b7f8e46` and after |
+| **Swarm window** (fleet cards with heartbeat, group commands, readiness, safety alarms) | `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`, Swarm tab in the frontend | `1c3f9f1` … `c327798` |
+| Swarm acceptance test (3 SITL copters) | `tools/swarm_check.py` | `1c3f9f1` … `b2bcc1d` |
+| Swarm user guide and report | `docs/user-guide/swarm.md`, `docs/reports/swarm-report.html` | `b8c844d`, `bb8e4a8` |
 
 Test results at the time of writing:
 
 - `tools/vehicle_selector_check.py`: 43/43.
 - `tools/sitl_interface_flight.py`: VTOL 27/27 and Copter 32/32, each flown twice.
 - `tools/copter_function_test.py`: 57/57.
+- `tools/battery_display_check.py`: 12/12.
+- `tools/companion_heartbeat_check.py`: 8/8.
+- `tools/swarm_check.py`: 27/27 (three ArduCopter SITL drones).
 - `tools/button_audit.py` phase A: 75 buttons, 0 errors.
 
 ---
 
 ## 2. Design decisions (and why)
+
+### Swarm window
+
+- **A separate top-level window**, opened by the fifth header tab, not a view inside
+  the main window (see §0 for the open question). Closing it hides it; links and
+  alarms keep running. `shutdown()` runs only when the GCS closes.
+- **Its own links, separate from the header connection.** The single-drone path
+  (`MavlinkThread` + `Bridge`) was left untouched so the swarm cannot break it.
+- **Drones are told apart by SYSID**, not by link. A link may carry several drones (a
+  shared radio or Wi-Fi). Every drone needs a unique `MAV_SYSID`; a duplicate is shown
+  as ID CONFLICT and commands to it are refused.
+- **Every command names one target and waits for that drone's ACK.** Group commands are
+  a loop over the ticked drones, never a broadcast (target 0).
+- **Altitudes are staggered** (base + step per drone, over the whole selection) for
+  takeoff and RTL, so drones never climb or return at the same height.
+- **One confirmation per group command**, after every drone has been checked; Disarm
+  is refused for an airborne drone.
 
 ### VTOL / Copter interface selection
 
@@ -146,6 +223,19 @@ QT_QPA_PLATFORM=offscreen python tools/copter_function_test.py
 QT_QPA_PLATFORM=offscreen VEHICLE=vtol python tools/sitl_interface_flight.py
 ```
 
+```bash
+QT_QPA_PLATFORM=offscreen SITL=/tmp/claude-0/sitl/arducopter PARM=/tmp/claude-0/sitl/copter.parm \
+    python tools/swarm_check.py     # starts its own three drones (SYSID 1-3)
+```
+
+```bash
+QT_QPA_PLATFORM=offscreen python tools/battery_display_check.py      # no SITL needed
+```
+
+```bash
+QT_QPA_PLATFORM=offscreen python tools/companion_heartbeat_check.py  # no SITL needed
+```
+
 The prebuilt SITL binaries come from `firmware.ardupilot.org` (see
 [Testing with SITL](development/testing-with-sitl.md), Option D). The GCS
 connects on TCP 5762 (SERIAL2) and the test observer on 5761 (SERIAL1).
@@ -162,7 +252,10 @@ connects on TCP 5762 (SERIAL2) and the test observer on 5761 (SERIAL1).
 - **Swarm phases 1–2 are built** (Swarm tab: fleet, group commands, readiness,
   safety supervisor; `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`,
   `tools/swarm_check.py`). Still to do: per-drone mission upload from the
-  Swarm window, survey area split, and formation flight.
+  Swarm window, survey area split, and formation flight. The Swarm window has
+  only been tested with ArduCopter SITL; a VTOL in the swarm is coded
+  (`ACTIONS["vtol"]`) but not flown.
+- **Nothing on this branch has flown on a real aircraft yet.**
 - **Swarm / multi-drone control** design: The flowcharts and
   the four open decisions (fleet size and types, radio topology, main goal,
   onboard vs GCS logic) are in [`design/swarm-flow.md`](design/swarm-flow.md).

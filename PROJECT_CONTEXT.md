@@ -45,6 +45,7 @@ HIT-integrated-GCS/
 ├── GCS_Project/              # ===== FRONTEND =====
 │   ├── gcs_frontend_pyqt6.py # 4.7k lines — the entire GUI. The main file.
 │   ├── mavlink_thread.py     # Qt worker: signals/queue API over the Bridge
+│   ├── swarm_window.py       # Swarm window: several drones at once (see §6.12)
 │   ├── backend_link.py       # sys.path shim so GCS/ is importable
 │   ├── download_tiles.py     # offline tile downloader (standalone script)
 │   ├── download_leaflet.py   # fetches leaflet.js/.css into leaflet/
@@ -57,6 +58,7 @@ HIT-integrated-GCS/
 │   └── Mission Planner/      # bundled MP config + SITL binaries (external tool)
 └── GCS/                      # ===== BACKEND =====
     ├── mavlink_bridge.py     # 979 lines — THE MAVLINK ENGINE (class Bridge)
+    ├── swarm_engine.py       # multi-drone MAVLink engine, no Qt (see §6.12)
     ├── GCS_backend_service.py# 480 lines — optional FastAPI REST + WebSocket
     ├── backend_inprocess.py  # starts FastAPI on a daemon thread
     ├── Drone_client.py       # Qt client that talks to the REST service over HTTP
@@ -485,6 +487,7 @@ hold the reference (`_tool_windows`, `mission_planner_window`), and each sets
 | Parameters | `ToolWindow` (index 2) | Parameter tab button |
 | Event Log | `ToolWindow` (index 3) | Log tab button |
 | Mission Planning | `MissionPlannerWindow` | Plan tab button |
+| Swarm | `SwarmWindow` (`swarm_window.py`, index 4) | Swarm tab button |
 
 `ToolWindow.closeEvent` **hides** rather than destroys, so the built content and its live
 signal wiring are reused on reopen; `_force_close = True` is set by the main window's
@@ -793,6 +796,49 @@ street and satellite. The coarse zooms finish first, so the maps reload early
 `TILE_SOURCES` holds the provider URL templates and a `needs_key` flag.
 `terrain_elevation(lat, lon)` reads SRTM `.hgt` files from `terrain/` if present.
 
+### 6.12 Swarm (several drones at once)
+
+Added on branch `dev+copter`. User guide: `docs/user-guide/swarm.md`; design:
+`docs/design/swarm-flow.md`, `docs/design/mesh-link.md`; history and pitfalls:
+`docs/memory.md`.
+
+**It is a separate top-level window, not part of the main screen.** The header's
+fifth tab (`["Data","Plan","Parameter","Log","Swarm"]`) calls `open_swarm()`, which
+imports `swarm_window.SwarmWindow` on demand and shows it with `present_window()`,
+like Plan / Parameter / Log (`SUBWINDOW_FLAGS`, `dark_window_css()`). Closing it
+**hides** it: links, heartbeats and alarms keep running. The main window's
+`closeEvent` calls `_swarm_window.shutdown()`. **The Swarm window has its own links;**
+the header connection (one drone, `MavlinkThread` + `Bridge`) is untouched. Never open
+the same UDP port in both.
+
+Two layers:
+
+- **`GCS/swarm_engine.py` — `SwarmEngine`, no Qt.** Several `SwarmLink`s (UDP listen,
+  TCP, serial), each with a receive thread and a 1 Hz GCS heartbeat (sysid 254).
+  Messages are sorted into one vehicle record per **SYSID**, autopilot heartbeats only;
+  the same SYSID seen on two links/types sets `conflict` and blocks commands. Link IDs
+  are taken under `_llock` and a link is registered before `open()`.
+  Commands: `command_long` (waits for the COMMAND_ACK from that SYSID), `set_mode`,
+  `action(kind)` (`ACTIONS`: copter hold/rtl/land = BRAKE/RTL/LAND, vtol =
+  QLOITER/QRTL/QLAND), `arm`, `takeoff`. Parameters: `param_get` (3 tries), `param_set`
+  (verified by the echoed value), `readiness`, `rtl_alt_param`, `fs_gcs_param`.
+  `READINESS_PARAMS` tries the ArduPilot 4.7 names first (`MAV_SYSID`, `RTL_ALT_M`,
+  `FS_GCS_ENABLE`/`FS_GCS_ENABL`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**
+  so two concurrent waits for the same reply both get it. Pure helpers, unit-testable:
+  `stagger()`, `link_state()`, `prearm_warnings()`, `fleet_alarms()`.
+- **`GCS_Project/swarm_window.py` — Qt.** `SwarmThread` polls `snapshot()` every 200 ms
+  and runs commands on an 8-worker pool. Layout: links bar (chips) on top; **fleet panel
+  on the left** with one `DroneCard` per drone in SYSID order (tick box, colour, LIVE /
+  STALE / LOST / ID CONFLICT, a heart that flashes on each heartbeat, mode, armed, Alt,
+  VS, GS, Home, Batt, Volts, GPS, HDOP, EKF, Thr); map in the centre (`SWARM_JS`, one
+  marker per drone, alarm banner, Fit all); control panel on the right (selected-drone
+  commands, RTL/LAND ALL, safety limits, return altitudes, readiness table, alarms);
+  event log at the bottom. `group(kind, everyone)` checks every drone first, asks one
+  confirmation, never disarms an airborne drone, and staggers altitudes over the whole
+  selection. Alarms clear only after `ALARM_HOLD_S` (3 s) clear.
+
+Acceptance test: `tools/swarm_check.py` (three ArduCopter SITL drones, 27 checks).
+
 ---
 
 ## 7. Colour theme and visual design system
@@ -1003,8 +1049,9 @@ Every command endpoint blocks until the FC acknowledges and returns the real res
 - `GCS_Project/Mission Planner/` contains third-party Mission Planner config and SITL
   binaries. It is not this project's code.
 - `awais.md`, `saad.md`, `aaaamd`, `read.md` are scratch files with no content of value.
-- There is no automated test suite; changes are verified by running the app or by
-  targeted stub-driven scripts.
+- There is no unit-test framework; changes are verified by running the app or by the
+  stand-alone check scripts in `tools/` (offscreen Qt, some driving ArduPilot SITL).
+  The list and last results are in `docs/memory.md` §4.
 
 ---
 
