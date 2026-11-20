@@ -10,3 +10,7 @@ dist/
 gcs_config.json
 GCS_Project/map_tiles/
 GCS_Project/mt11_logs
+
+# Swarm test outputs (written to the current directory)
+swarm_check/
+swarm_flight/

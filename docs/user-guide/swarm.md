@@ -62,3 +62,9 @@ or mesh radio, and one is on its own TCP link. The test checks:
 - link loss (the drones' own fail-safe brings them home);
 - RTL ALL (each lands at its own home);
 - a duplicate system ID.
+
+[`tools/swarm_mission_flight.py`](../../tools/swarm_mission_flight.py) flies two
+drones through their own missions at once over one emulated **ESP-NOW** link
+(one ground ESP32 on a serial port, 250-byte packets, 2 % loss), including Hold
+on one drone, one drone flying out of range, and RTL ALL. See
+[Swarm flight over ESP-NOW](../development/swarm-esp-now-flight.md).

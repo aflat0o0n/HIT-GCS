@@ -12,11 +12,13 @@ clone the repository and double-click a file. On GitHub, open the file and use
 | [`hit-gcs-tutorial.html`](hit-gcs-tutorial.html) | **HIT GCS Tutorial.** Basic terms, the screen at a glance, setting up with Mission Planner (simulation and real aircraft), connecting a VTOL or Copter, adding waypoints, and flying the mission step by step. There is a VTOL / Copter switch for the flight steps, plus troubleshooting. |
 | [`sitl-flight-test-report.html`](sitl-flight-test-report.html) | **SITL flight test: VTOL and Copter interfaces.** A full sortie per airframe on ArduPilot 4.7.2 SITL, flown twice each (VTOL 27/27, Copter 32/32), with tracks, altitude fidelity and a flight 1 vs flight 2 comparison. |
 | [`swarm-report.html`](swarm-report.html) | **Swarm: how it works, and every screen.** How the Swarm window flies several drones (four diagrams), how to operate it, an annotated tour of all 14 sections and a drone card, the window in each state, every screen and section built on dev+copter, and the 27/27 three-drone SITL test results. |
+| [`swarm-esp-now-flight-report.html`](swarm-esp-now-flight-report.html) | **Swarm flight over ESP-NOW.** Two ArduCopter SITL drones fly their own box missions at once from the Swarm window over one emulated ESP-NOW link (250-byte packets, 2 % loss): 21/21 checks, ground tracks, altitude and mode timelines, link statistics, findings and screenshots. |
 | [`copter-function-test-report.html`](copter-function-test-report.html) | **Quad copter functional test.** Every Copter control and safeguard exercised on ArduCopter 4.7.2 SITL (57/57): a coverage table, a flight timeline, results by area, telemetry fidelity, and findings. |
 
 Plain-text summaries of the two test reports live in
 [`../development/sitl-flight-report.md`](../development/sitl-flight-report.md) and
-[`../development/copter-function-test.md`](../development/copter-function-test.md).
+[`../development/copter-function-test.md`](../development/copter-function-test.md); the ESP-NOW swarm flight's in
+[`../development/swarm-esp-now-flight.md`](../development/swarm-esp-now-flight.md).
 
 These pages were also published as private claude.ai artifacts on 2026-11-17/18.
 The files here are copies of those versions, so they don't need a claude.ai

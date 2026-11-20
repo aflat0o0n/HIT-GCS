@@ -29,10 +29,25 @@ heartbeat taken for the vehicle); the **Swarm window** (several drones, phases 1
    user has not chosen. If they choose embedding: move the `SwarmWindow` central widget
    into the main window's `main_stack`, keep `shutdown()` in the main `closeEvent`,
    re-run `tools/swarm_check.py`.
-2. **Fleet questions, still unanswered:** how many drones and which types; which radios
+2. **Radio choice, partly answered:** the user plans **ESP32 + ESP-NOW** (one
+   ground ESP on USB, one per drone). Discussed (no code): it works as a
+   pass-through serial link into the Swarm window's Serial link; limits are
+   250-byte packets, short range (PCB antenna ~100–200 m), no retries or
+   encryption on broadcast, 2.4 GHz shared with an ELRS RC. Flown in SITL with an
+   emulated link (`tools/swarm_mission_flight.py`, 21/21). Still to learn:
+   which ESP32 boards and antennas, which bridge firmware (e.g. DroneBridge),
+   whether the RadioMaster is 2.4 GHz.
+3. **Fleet questions, still unanswered:** how many drones and which types; which radios
    (the user has a RadioMaster RC linked to Mission Planner and three drones; they asked
    how those mesh over radio or Wi-Fi; see `design/mesh-link.md`); companion computer
    type; how the RadioMaster reaches Mission Planner.
+
+**Known bug to fix next (from the ESP-NOW flight):** on a lossy link a lost
+COMMAND_ACK is reported as "FAILED (TIMEOUT_NO_ACK)" even when the command
+worked. `SwarmEngine.command_long` should resend once (MAVLink confirmation
+field +1; safe for mode, arm and disarm, but not for takeoff, which a flying
+copter refuses), and on a timeout check the drone's reported mode or armed state
+before logging FAILED.
 
 **Suggested next work (only when asked):** Swarm phase 3: per-drone mission upload from
 the Swarm window, survey-area split, then formation flight. Also open: a Copter
@@ -61,6 +76,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm control flowcharts (design) | https://claude.ai/artifact/XFyTvyXtAXD1K7gkkG4awt | `design/swarm-flow.md` |
 | Mesh link (design) | https://claude.ai/artifact/UbBQeN6smFhC1Pba7ci6g9 | `design/mesh-link.md` |
 | Swarm report (how it works + every screen) | https://claude.ai/artifact/VWcoAdjMgKXj1rgaUo8PsA | `reports/swarm-report.html` |
+| Swarm flight over ESP-NOW (2 drones, 21/21) | https://claude.ai/artifact/GESovKUgRE2Z1zsCrQ5Z6e | `reports/swarm-esp-now-flight-report.html` |
 
 ---
 
@@ -83,6 +99,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm design: flowcharts and mesh link | `docs/design/swarm-flow.md`, `docs/design/mesh-link.md` | `b7f8e46` and after |
 | **Swarm window** (fleet cards with heartbeat, group commands, readiness, safety alarms) | `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`, Swarm tab in the frontend | `1c3f9f1` … `c327798` |
 | Swarm acceptance test (3 SITL copters) | `tools/swarm_check.py` | `1c3f9f1` … `b2bcc1d` |
+| Swarm two-drone mission flight over an emulated ESP-NOW link | `tools/swarm_mission_flight.py`, `docs/development/swarm-esp-now-flight.md`, `docs/reports/swarm-esp-now-flight-report.html` | after `cd4aae0` |
 | Swarm user guide and report | `docs/user-guide/swarm.md`, `docs/reports/swarm-report.html` | `b8c844d`, `bb8e4a8` |
 
 Test results at the time of writing:
@@ -93,6 +110,7 @@ Test results at the time of writing:
 - `tools/battery_display_check.py`: 12/12.
 - `tools/companion_heartbeat_check.py`: 8/8.
 - `tools/swarm_check.py`: 27/27 (three ArduCopter SITL drones).
+- `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).
 - `tools/button_audit.py` phase A: 75 buttons, 0 errors.
 
 ---
