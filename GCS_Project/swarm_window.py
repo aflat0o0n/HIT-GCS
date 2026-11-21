@@ -47,6 +47,7 @@ ALARM_HOLD_S = 3.0          # an alarm clears only after this long clear
 # px). The map takes everything else, and grows when the window does.
 SIDE_SHARE, SIDE_MIN, SIDE_MAX = 0.2, 250, 330
 LOG_HEIGHT = 84            # the event log's starting height; drag to resize
+BTN_H, FIELD_H = 24, 22    # compact controls: more of the panel fits without scrolling
 
 
 class SwarmThread(QThread):
@@ -377,19 +378,19 @@ class SwarmWindow(QMainWindow):
         g = self.g
         b = QPushButton(text)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.setMinimumHeight(26)
+        b.setFixedHeight(BTN_H)
         if kind == "danger":
             css = (f"QPushButton {{ background:{g.HIT_RED}; color:white; border:none; border-radius:4px;"
-                   f" font-weight:bold; font-size:12px; padding:0 6px; }}"
+                   f" font-weight:bold; font-size:11.5px; padding:0 6px; }}"
                    f"QPushButton:hover {{ background:{g.HIT_RED_HOVER}; }}")
         elif kind == "warn":
             css = (f"QPushButton {{ background:transparent; color:{g.INTERFACE_WARN};"
                    f" border:1px solid {g.INTERFACE_WARN}; border-radius:4px; font-weight:bold;"
-                   f" font-size:12px; padding:0 6px; }}"
+                   f" font-size:11.5px; padding:0 6px; }}"
                    f"QPushButton:hover {{ background:rgba(232,137,43,40); }}")
         else:
             css = self.main_app._neutral_button_style() + \
-                " QPushButton { padding: 0 6px; } QPushButton:disabled { color:#5E5853; }"
+                " QPushButton { padding: 0 6px; font-size: 11.5px; } QPushButton:disabled { color:#5E5853; }"
         b.setStyleSheet(css)
         if tip:
             b.setToolTip(tip)
@@ -402,8 +403,8 @@ class SwarmWindow(QMainWindow):
         box.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE};"
                           f" border-radius:6px; }} QLabel {{ border:none; }}")
         lay = QVBoxLayout(box)
-        lay.setContentsMargins(8, 6, 8, 8)
-        lay.setSpacing(5)
+        lay.setContentsMargins(8, 5, 8, 7)
+        lay.setSpacing(4)
         h = QLabel(title)
         h.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
         lay.addWidget(h)
@@ -417,19 +418,36 @@ class SwarmWindow(QMainWindow):
         s.setSingleStep(step)
         s.setValue(value)
         s.setSuffix(suffix)
+        s.setFixedHeight(FIELD_H)
         s.setStyleSheet(f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
-                        f" border-radius:4px; padding:1px 4px; font-size:12px; }}")
+                        f" border-radius:4px; padding:0 4px; font-size:11.5px; }}")
         return s
 
     def _row(self, lay, text, widget):
         g = self.g
         r = QHBoxLayout()
         lab = QLabel(text)
-        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11.5px;")
+        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
         lab.setWordWrap(True)           # wraps in a narrow panel instead of widening it
         r.addWidget(lab, stretch=1)
-        widget.setFixedWidth(82)
+        widget.setFixedWidth(70)
         r.addWidget(widget)
+        lay.addLayout(r)
+
+    def _pair(self, lay, text1, w1, text2, w2, tip=""):
+        """Two short fields on one line: '<text1> [w1]  <text2> [w2]'."""
+        g = self.g
+        r = QHBoxLayout()
+        r.setSpacing(4)
+        for text, w, width in ((text1, w1, 64), (text2, w2, 56)):
+            lab = QLabel(text)
+            lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+            if tip:
+                lab.setToolTip(tip)
+                w.setToolTip(tip)
+            w.setFixedWidth(width)
+            r.addWidget(lab, stretch=1)
+            r.addWidget(w)
         lay.addLayout(r)
 
     def _splitter_css(self):
@@ -616,30 +634,36 @@ class SwarmWindow(QMainWindow):
         holder = QWidget()
         lay = QVBoxLayout(holder)
         lay.setContentsMargins(0, 0, 6, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         box, b = self._section("SELECTED DRONES")
         self.takeoff_alt = self._spin(20, 2, 120, 1, " m")
         self.takeoff_step = self._spin(5, 0, 30, 1, " m")
-        self._row(b, "Takeoff altitude (lowest ID)", self.takeoff_alt)
-        self._row(b, "Height step per drone", self.takeoff_step)
+        self._pair(b, "Takeoff", self.takeoff_alt, "step", self.takeoff_step,
+                   "Takeoff height of the lowest-ID drone, plus this step for each next drone")
         grid = QGridLayout()
-        grid.setSpacing(6)
+        grid.setSpacing(4)
         for i, (text, h, tip) in enumerate([
                 ("Arm", lambda: self.group("arm"), "Arm the selected drones (pre-arm checked per drone)"),
                 ("Takeoff", lambda: self.group("takeoff"), "Guided takeoff, staggered altitudes"),
-                ("Guided", lambda: self.group("guided"), ""),
+                ("Guided", lambda: self.group("guided"), "Switch the selected drones to Guided"),
                 ("Hold", lambda: self.group("hold"), "Copter: Brake  /  VTOL: QLoiter"),
                 ("Auto", lambda: self.group("auto"), "Fly the mission already on each drone"),
                 ("Disarm", lambda: self.group("disarm"), "Only drones on the ground")]):
-            grid.addWidget(self._btn(text, h, tip=tip), i // 2, i % 2)
-        grid.addWidget(self._btn("RTL selected", lambda: self.group("rtl"), "warn"), 3, 0)
-        grid.addWidget(self._btn("Land selected", lambda: self.group("land"), "warn"), 3, 1)
+            grid.addWidget(self._btn(text, h, tip=tip), i // 3, i % 3)
         b.addLayout(grid)
+        r = QHBoxLayout()
+        r.setSpacing(4)
+        r.addWidget(self._btn("RTL", lambda: self.group("rtl"), "warn",
+                              "Return the selected drones home"))
+        r.addWidget(self._btn("Land", lambda: self.group("land"), "warn",
+                              "Land the selected drones where they are"))
+        b.addLayout(r)
         lay.addWidget(box)
 
         box, b = self._section("WHOLE FLEET")
         r = QHBoxLayout()
+        r.setSpacing(4)
         r.addWidget(self._btn("RTL ALL", lambda: self.group("rtl", everyone=True), "danger",
                               "Every connected drone returns home (never locked)"))
         r.addWidget(self._btn("LAND ALL", lambda: self.group("land", everyone=True), "danger",
@@ -654,31 +678,41 @@ class SwarmWindow(QMainWindow):
         self.min_v = self._spin(3, 0, 100, 0.5, " m", 1)
         self.lost_s = self._spin(5, 2, 60, 1, " s")
         self.low_batt = self._spin(25, 0, 90, 1, " %")
-        self._row(b, "Min horizontal separation", self.min_h)
-        self._row(b, "Min vertical separation", self.min_v)
+        self._row(b, "Min horizontal gap", self.min_h)
+        self._row(b, "Min vertical gap", self.min_v)
         self._row(b, "Link lost after", self.lost_s)
-        self._row(b, "Low battery warning", self.low_batt)
+        self._row(b, "Low battery at", self.low_batt)
+        self.min_h.setToolTip("Alarm when two airborne drones are closer than this sideways "
+                              "AND closer than the vertical gap")
+        self.min_v.setToolTip("Alarm when two airborne drones are closer than this in height "
+                              "AND closer than the horizontal gap")
         lay.addWidget(box)
 
         box, b = self._section("RETURN ALTITUDES")
         self.rtl_base = self._spin(30, 5, 300, 1, " m")
         self.rtl_step = self._spin(5, 0, 50, 1, " m")
-        self._row(b, "RTL altitude (lowest ID)", self.rtl_base)
-        self._row(b, "Step per drone", self.rtl_step)
+        self._pair(b, "RTL alt", self.rtl_base, "step", self.rtl_step,
+                   "RTL height of the lowest-ID drone, plus this step for each next drone")
         b.addWidget(self._btn("Write staggered RTL altitudes", self.write_rtl_altitudes,
                               tip="RTL_ALT_M (Copter) / Q_RTL_ALT (VTOL), one per drone"))
         lay.addWidget(box)
 
         box, b = self._section("SWARM READINESS")
         self.ready_table = QTableWidget(0, 5)
-        self.ready_table.setHorizontalHeaderLabels(["Drone", "GCS ID", "GCS FS", "RTL alt", "Result"])
+        self.ready_table.setHorizontalHeaderLabels(["Drone", "GCS", "FS", "RTL", "Result"])
+        for i, tip in enumerate(["", "Does the drone accept this GCS (ID 254)?", "GCS-loss fail-safe",
+                                 "Return (RTL) altitude", ""]):
+            if tip:
+                self.ready_table.horizontalHeaderItem(i).setToolTip(tip)
         self.ready_table.setStyleSheet(self.main_app._table_style())
         self.ready_table.verticalHeader().setVisible(False)
         self.ready_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ready_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.ready_table.setMinimumHeight(110)
+        self.ready_table.verticalHeader().setDefaultSectionSize(20)
+        self.ready_table.setMinimumHeight(84)
         b.addWidget(self.ready_table)
         r = QHBoxLayout()
+        r.setSpacing(4)
         r.addWidget(self._btn("Check", self.check_readiness, tip="Read each drone's swarm parameters"))
         r.addWidget(self._btn("Apply fail-safe", self.apply_failsafe,
                               tip="Let each drone hear this GCS (ID 254) and turn on its GCS-loss fail-safe"))
