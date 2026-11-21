@@ -1105,8 +1105,28 @@ class SwarmWindow(QMainWindow):
         if r["job"] == "link" and r["accepted"]:
             self._log(f"Link {r['result']} open: {r['label']}", "success")
             return
-        ok = "accepted" if r["accepted"] else "FAILED"
-        self._log(f"{who}{r['label']} {ok} ({r['result']})", "success" if r["accepted"] else "error")
+        res = r["result"]
+        if r["job"] != "cmd":           # parameter writes, link jobs: as before
+            ok = "accepted" if r["accepted"] else "FAILED"
+            self._log(f"{who}{r['label']} {ok} ({res})", "success" if r["accepted"] else "error")
+        elif r.get("confirmed"):
+            # The reply was lost on the radio, but the drone's own state
+            # shows the command took effect.
+            self._log(f"{who}{r['label']} done - reply lost on the radio, the drone's state "
+                      "confirms it", "success")
+        elif r["accepted"]:
+            again = " (sent twice: first reply lost)" if r.get("sends", 1) > 1 else ""
+            self._log(f"{who}{r['label']} accepted{again}", "success")
+        elif res == "TIMEOUT_NO_ACK":
+            sends = r.get("sends", 1)
+            self._log(f"{who}{r['label']} FAILED - no reply after {sends} "
+                      f"attempt{'s' if sends > 1 else ''}, and the drone's state shows it did not "
+                      "happen. Check the link, then send again.", "error")
+        elif res in ("FAILED", "DENIED", "TEMPORARILY_REJECTED", "UNSUPPORTED") or str(res).startswith("GUIDED "):
+            why = f": {r['reason']}" if r.get("reason") else ""
+            self._log(f"{who}{r['label']} refused by the drone ({res}){why}", "error")
+        else:
+            self._log(f"{who}{r['label']} FAILED ({res})", "error")
 
     def _on_event(self, e):
         sev = {"vehicle": "info", "notice": "notice"}.get(e["severity"], e["severity"])

@@ -46,8 +46,9 @@ talking **ESP-NOW**.
    the first run they were 10 m apart. Drones climbing and landing side by
    side triggered the separation alarm (correctly). With 15 m spacing, no
    alarm fired.
-4. **Still open:** near the edge of range, a lost reply shows a command as
-   failed even when it worked (see `docs/memory.md` §0).
+4. **Fixed:** near the edge of range a lost reply used to show a command as
+   failed even when it worked. The GCS now resends once and then checks the
+   drone's own state (see `docs/memory.md` §0, `tools/swarm_ack_check.py`).
 5. **Not simulated:** real antennas and mounting, bursty loss, 2.4 GHz
    interference from the RC link, real ESP32 firmware.
 

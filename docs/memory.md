@@ -42,12 +42,17 @@ heartbeat taken for the vehicle); the **Swarm window** (several drones, phases 1
    how those mesh over radio or Wi-Fi; see `design/mesh-link.md`); companion computer
    type; how the RadioMaster reaches Mission Planner.
 
-**Known bug to fix next (from the ESP-NOW flight):** on a lossy link a lost
-COMMAND_ACK is reported as "FAILED (TIMEOUT_NO_ACK)" even when the command
-worked. `SwarmEngine.command_long` should resend once (MAVLink confirmation
-field +1; safe for mode, arm and disarm, but not for takeoff, which a flying
-copter refuses), and on a timeout check the drone's reported mode or armed state
-before logging FAILED.
+**Fixed (2026-11-21): lost replies shown as FAILED.** On a lossy link a lost
+COMMAND_ACK used to read "FAILED (TIMEOUT_NO_ACK)" even when the drone obeyed.
+Now `SwarmEngine.command_long(..., resends=1)` sends mode changes, arm and
+disarm a second time (MAVLink confirmation field 1) when no reply comes.
+With still no reply, `set_mode` / `arm` / `takeoff` check the drone's own
+state (mode or armed state from its heartbeat; climbing for takeoff) and
+return `CONFIRMED`. Takeoff is never resent, because a climbing copter refuses
+a second takeoff. A refusal carries the drone's own STATUSTEXT as `reason`. The
+event log now separates "accepted", "done - reply lost on the radio", "refused
+by the drone (FAILED): <reason>" and "FAILED - no reply ... did not happen".
+Test: `tools/swarm_ack_check.py` (8/8, drops chosen messages on purpose).
 
 **Suggested next work (only when asked):** Swarm phase 3: per-drone mission upload from
 the Swarm window, survey-area split, then formation flight. Also open: a Copter
@@ -113,6 +118,7 @@ Test results at the time of writing:
 - `tools/battery_display_check.py`: 12/12.
 - `tools/companion_heartbeat_check.py`: 8/8.
 - `tools/swarm_check.py`: 27/27 (three ArduCopter SITL drones).
+- `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
 - `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).
 - `tools/button_audit.py` phase A: 75 buttons, 0 errors.

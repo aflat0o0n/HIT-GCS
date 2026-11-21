@@ -275,6 +275,9 @@ class SwarmEngine:
         self.events = collections.deque(maxlen=500)
         self._eseq = 0
         self._others = set()                 # non-autopilot components noted
+        # Recent STATUSTEXT per drone, so a refused command can carry the
+        # drone's own reason ("Arm: Need Position Estimate").
+        self._texts = collections.defaultdict(lambda: collections.deque(maxlen=20))
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
@@ -385,6 +388,7 @@ class SwarmEngine:
         elif t == "HOME_POSITION":
             v["home"] = (msg.latitude / 1e7, msg.longitude / 1e7, msg.altitude / 1000.0)
         elif t == "STATUSTEXT":
+            self._texts[sid].append((time.time(), msg.text))
             self._event(sid, "vehicle", msg.text)
         elif t == "COMMAND_ACK":
             self._fulfil(self._acks, (sid, msg.command), msg.result)
@@ -491,29 +495,96 @@ class SwarmEngine:
             raise ValueError(f"Drone {sysid}: its link is closed")
         return v, lk
 
-    def command_long(self, sysid, cmd, params, timeout=ACK_TIMEOUT_S):
-        """COMMAND_LONG to one vehicle; blocks for its COMMAND_ACK."""
+    # A radio link that drops packets (ESP-NOW near the edge of range, a
+    # busy shared channel) loses replies as well as commands. Before this,
+    # a lost COMMAND_ACK was reported as "FAILED (TIMEOUT_NO_ACK)" even when
+    # the drone had obeyed - seen in the ESP-NOW flight test, where Auto
+    # took effect but the log said FAILED. Now:
+    #   * a command the drone can safely receive twice (mode change, arm,
+    #     disarm) is sent again once when no reply comes, with the MAVLink
+    #     confirmation field counting up, as the protocol intends;
+    #   * if there is still no reply, the drone's own reported state decides:
+    #     mode / armed state from its heartbeat, climbing for a takeoff.
+    #     Only when that state shows the command did NOT happen is it FAILED.
+    #   * a refusal carries the drone's own reason, from its STATUSTEXT.
+    CONFIRM_WAIT_S = 2.5        # heartbeats come at 1 Hz; allow two to arrive
+    REASON_WAIT_S = 0.8         # a refusal's STATUSTEXT can trail its ACK
+
+    def command_long(self, sysid, cmd, params, timeout=ACK_TIMEOUT_S, resends=0):
+        """COMMAND_LONG to one vehicle; blocks for its COMMAND_ACK.
+
+        resends: extra copies to send if no reply comes (only for commands
+        that are safe to receive twice). Returns {"accepted", "result",
+        "sends"} and, on a refusal, "reason" (the drone's last message)."""
         v, lk = self._target(sysid)
         ev, box = self._wait_add(self._acks, (sysid, cmd))
+        t_sent = time.time()
         try:
             p = list(params) + [0] * (7 - len(params))
-            lk.send(lambda mav: mav.command_long_send(sysid, v["comp"], cmd, 0, *p))
-            if not ev.wait(timeout):
-                return {"accepted": False, "result": "TIMEOUT_NO_ACK"}
+            for n in range(resends + 1):
+                # The 5th field of COMMAND_LONG is 'confirmation': 0 the first
+                # time, then 1, 2 ... for each resend of the same command.
+                lk.send(lambda mav, c=n: mav.command_long_send(sysid, v["comp"], cmd, c, *p))
+                if ev.wait(timeout):
+                    break
+            else:
+                return {"accepted": False, "result": "TIMEOUT_NO_ACK", "sends": resends + 1}
             res = box[0]
             entry = MAV.enums["MAV_RESULT"].get(res)
             name = entry.name.replace("MAV_RESULT_", "") if entry else f"result {res}"
-            return {"accepted": res == MAV.MAV_RESULT_ACCEPTED, "result": name}
+            out = {"accepted": res == MAV.MAV_RESULT_ACCEPTED, "result": name, "sends": n + 1}
+            if not out["accepted"]:
+                # ArduPilot queues its STATUSTEXT but sends the ACK at once,
+                # so on a shared link the reason often lands just after the
+                # refusal. Give it a moment.
+                why, end = None, time.time() + self.REASON_WAIT_S
+                while True:
+                    why = self._reason_since(sysid, t_sent - 0.5)
+                    if why or time.time() >= end:
+                        break
+                    time.sleep(0.05)
+                if why:
+                    out["reason"] = why
+            return out
         finally:
             self._wait_drop(self._acks, (sysid, cmd), ev)
+
+    def _reason_since(self, sysid, t0):
+        """The drone's latest message since t0 (its reason for a refusal)."""
+        texts = [txt for t, txt in list(self._texts.get(sysid, ())) if t >= t0]
+        return texts[-1] if texts else None
+
+    def _state(self, sysid):
+        with self._vlock:
+            v = self.vehicles.get(sysid)
+            return dict(v) if v else {}
+
+    def _confirm(self, sysid, done, wait=None):
+        """Poll the drone's reported state until done(state) or the wait ends."""
+        end = time.time() + (self.CONFIRM_WAIT_S if wait is None else wait)
+        while True:
+            if done(self._state(sysid)):
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(0.2)
+
+    @staticmethod
+    def _confirmed(r):
+        r = dict(r)
+        r.update(accepted=True, result="CONFIRMED", confirmed=True)
+        return r
 
     def set_mode(self, sysid, name):
         v, _ = self._target(sysid)
         num = _MODES[v["interface"]].get(name)
         if num is None:
             raise ValueError(f"{name} is not a {INTERFACE_NAMES[v['interface']]} mode")
-        return self.command_long(sysid, MAV.MAV_CMD_DO_SET_MODE,
-                                 [MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, num])
+        r = self.command_long(sysid, MAV.MAV_CMD_DO_SET_MODE,
+                              [MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, num], resends=1)
+        if r["result"] == "TIMEOUT_NO_ACK" and self._confirm(sysid, lambda st: st.get("mode") == name):
+            return self._confirmed(r)
+        return r
 
     def action(self, sysid, kind):
         """'guided' / 'hold' / 'auto' / 'rtl' / 'land' for this airframe."""
@@ -521,8 +592,12 @@ class SwarmEngine:
         return self.set_mode(sysid, ACTIONS[v["interface"]][kind])
 
     def arm(self, sysid, on=True):
-        return self.command_long(sysid, MAV.MAV_CMD_COMPONENT_ARM_DISARM,
-                                 [1 if on else 0])
+        # Arming an armed drone (or disarming a disarmed one) is accepted by
+        # ArduPilot, so one resend is safe.
+        r = self.command_long(sysid, MAV.MAV_CMD_COMPONENT_ARM_DISARM, [1 if on else 0], resends=1)
+        if r["result"] == "TIMEOUT_NO_ACK" and self._confirm(sysid, lambda st: st.get("armed") == on):
+            return self._confirmed(r)
+        return r
 
     def takeoff(self, sysid, alt_m):
         """GUIDED, then NAV_TAKEOFF to alt_m (vertical for a QuadPlane)."""
@@ -530,9 +605,18 @@ class SwarmEngine:
         if v["mode"] != "GUIDED":
             r = self.set_mode(sysid, "GUIDED")
             if not r["accepted"]:
-                return {"accepted": False, "result": f"GUIDED {r['result']}"}
-        return self.command_long(sysid, MAV.MAV_CMD_NAV_TAKEOFF,
-                                 [0, 0, 0, 0, 0, 0, float(alt_m)])
+                return {"accepted": False, "result": f"GUIDED {r['result']}",
+                        **({"reason": r["reason"]} if r.get("reason") else {})}
+        alt0 = v.get("alt_rel") or 0.0
+        # Not resent: a drone already climbing refuses a second takeoff, which
+        # would turn a takeoff that worked into a FAILED. With no reply, the
+        # drone climbing is the proof that it is taking off.
+        r = self.command_long(sysid, MAV.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, float(alt_m)])
+        if r["result"] == "TIMEOUT_NO_ACK" and self._confirm(
+                sysid, lambda st: (st.get("alt_rel") or 0) > alt0 + 0.5 or (st.get("climb") or 0) > 0.3,
+                wait=3.0):
+            return self._confirmed(r)
+        return r
 
     # ----------------------------------------------------------- parameters
     def param_get(self, sysid, name, timeout=4.5):

@@ -51,8 +51,9 @@ Total traffic for both drones was 0.92 KB/s. No message needed splitting.
 
 ## Findings
 
-1. **To fix: a lost acknowledgement shows as FAILED although the command
-   worked.** Auto to drone 2 at 92 s reached the drone, which resumed its
+1. **Fixed since this test: a lost acknowledgement shows as FAILED although the command
+   worked.** (Fixed 2026-11-21: resend once, then confirm from the drone's own state; see
+   `tools/swarm_ack_check.py`.) Auto to drone 2 at 92 s reached the drone, which resumed its
    mission, but the ACK was lost. The log said "Auto FAILED (TIMEOUT_NO_ACK)".
    `SwarmEngine.command_long` should resend once when no reply comes, and on a
    timeout the GCS should check the drone's reported mode or armed state before

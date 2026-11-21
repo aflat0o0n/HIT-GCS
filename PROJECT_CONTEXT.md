@@ -818,9 +818,13 @@ Two layers:
   Messages are sorted into one vehicle record per **SYSID**, autopilot heartbeats only;
   the same SYSID seen on two links/types sets `conflict` and blocks commands. Link IDs
   are taken under `_llock` and a link is registered before `open()`.
-  Commands: `command_long` (waits for the COMMAND_ACK from that SYSID), `set_mode`,
+  Commands: `command_long` (waits for the COMMAND_ACK from that SYSID; `resends=1`
+  sends it again with the confirmation field counting up), `set_mode`,
   `action(kind)` (`ACTIONS`: copter hold/rtl/land = BRAKE/RTL/LAND, vtol =
-  QLOITER/QRTL/QLAND), `arm`, `takeoff`. Parameters: `param_get` (3 tries), `param_set`
+  QLOITER/QRTL/QLAND), `arm`, `takeoff`. Mode changes, arm and disarm are resent once;
+  with still no reply, the drone's reported state decides (`_confirm`, result
+  `CONFIRMED`). Takeoff is never resent, only confirmed by a climb. A refusal
+  carries the drone's latest STATUSTEXT as `reason`. Parameters: `param_get` (3 tries), `param_set`
   (verified by the echoed value), `readiness`, `rtl_alt_param`, `fs_gcs_param`.
   `READINESS_PARAMS` tries the ArduPilot 4.7 names first (`MAV_SYSID`, `RTL_ALT_M`,
   `FS_GCS_ENABLE`/`FS_GCS_ENABL`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**

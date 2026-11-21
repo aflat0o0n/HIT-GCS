@@ -50,6 +50,21 @@ Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
 on a Copter and **QRTL** on a VTOL. Each command uses that drone's own
 firmware mode numbers.
 
+## Reading command results in the event log
+
+| Log line | Meaning |
+| --- | --- |
+| `Drone 2: Auto accepted` | The drone replied that it obeyed. |
+| `… accepted (sent twice: first reply lost)` | The first try got no reply over the radio; the GCS sent it again and the drone confirmed. |
+| `… done - reply lost on the radio, the drone's state confirms it` | No reply came back at all, but the drone's own telemetry shows the command took effect (the new mode, armed state, or climbing after Takeoff). Nothing to do. |
+| `… refused by the drone (FAILED): Arm: Need Position Estimate` | The drone got the command and said no. The text after the colon is the drone's own reason. Fix that (here: wait for GPS / EKF) and send again. |
+| `… FAILED - no reply after 2 attempts, and the drone's state shows it did not happen` | The command did not reach the drone, usually because the link is weak or out of range. Check the drone's card and link, then send again. |
+
+Mode changes, Arm and Disarm are sent a second time automatically when no reply
+comes; they are safe to receive twice. Takeoff is not sent twice, because a
+drone that is already climbing would refuse it; it is confirmed by the drone
+climbing instead.
+
 ## Tested
 
 [`tools/swarm_check.py`](../../tools/swarm_check.py) runs three ArduCopter 4.7
