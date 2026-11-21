@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+    QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
@@ -43,6 +43,10 @@ STATE_STYLE = {"ok": ("LIVE", "#4FBF72"), "stale": ("STALE", "#E8892B"),
                "lost": ("LOST", "#E2463F"), "conflict": ("ID CONFLICT", "#E2463F")}
 POLL_MS = 200
 ALARM_HOLD_S = 3.0          # an alarm clears only after this long clear
+# Side panels: a share of the window width, within these limits (logical
+# px). The map takes everything else, and grows when the window does.
+SIDE_SHARE, SIDE_MIN, SIDE_MAX = 0.2, 250, 330
+LOG_HEIGHT = 84            # the event log's starting height; drag to resize
 
 
 class SwarmThread(QThread):
@@ -114,8 +118,8 @@ class DroneCard(QFrame):
         self._hb = -1
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(4)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(3)
 
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -292,6 +296,27 @@ SWARM_JS = """
     },
     focus: function (lat, lon) { map.panTo([lat, lon]); }
   };
+  // "Fit all drones" lives on the map, with the map's other square buttons,
+  // so the map keeps the full height of its column.
+  var FitControl = L.Control.extend({
+    options: { position: 'bottomright' },
+    onAdd: function () {
+      var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
+      wrap.style.border = '1px solid #D4B02E'; wrap.style.borderRadius = '6px';
+      wrap.style.overflow = 'hidden'; wrap.style.marginBottom = '4px';
+      var a = L.DomUtil.create('a', 'sw-fit', wrap);
+      a.href = '#'; a.title = 'Fit all drones';
+      a.style.cssText = 'width:34px;height:34px;display:flex;align-items:center;' +
+        'justify-content:center;background:rgba(30,27,26,0.92);text-decoration:none;';
+      a.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#D4B02E" ' +
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><circle cx="12" cy="12" r="2.5"/></svg>';
+      L.DomEvent.on(a, 'click', function (e) { L.DomEvent.stop(e); window.swarm.fit(); });
+      L.DomEvent.disableClickPropagation(wrap);
+      return wrap;
+    }
+  });
+  map.addControl(new FitControl());
 })();
 """
 
@@ -333,19 +358,19 @@ class SwarmWindow(QMainWindow):
         g = self.g
         b = QPushButton(text)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.setMinimumHeight(30)
+        b.setMinimumHeight(26)
         if kind == "danger":
             css = (f"QPushButton {{ background:{g.HIT_RED}; color:white; border:none; border-radius:4px;"
-                   f" font-weight:bold; font-size:12px; padding:0 10px; }}"
+                   f" font-weight:bold; font-size:12px; padding:0 6px; }}"
                    f"QPushButton:hover {{ background:{g.HIT_RED_HOVER}; }}")
         elif kind == "warn":
             css = (f"QPushButton {{ background:transparent; color:{g.INTERFACE_WARN};"
                    f" border:1px solid {g.INTERFACE_WARN}; border-radius:4px; font-weight:bold;"
-                   f" font-size:12px; padding:0 10px; }}"
+                   f" font-size:12px; padding:0 6px; }}"
                    f"QPushButton:hover {{ background:rgba(232,137,43,40); }}")
         else:
             css = self.main_app._neutral_button_style() + \
-                " QPushButton { padding: 0 10px; } QPushButton:disabled { color:#5E5853; }"
+                " QPushButton { padding: 0 6px; } QPushButton:disabled { color:#5E5853; }"
         b.setStyleSheet(css)
         if tip:
             b.setToolTip(tip)
@@ -358,8 +383,8 @@ class SwarmWindow(QMainWindow):
         box.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE};"
                           f" border-radius:6px; }} QLabel {{ border:none; }}")
         lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 8, 10, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setSpacing(5)
         h = QLabel(title)
         h.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
         lay.addWidget(h)
@@ -374,7 +399,7 @@ class SwarmWindow(QMainWindow):
         s.setValue(value)
         s.setSuffix(suffix)
         s.setStyleSheet(f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
-                        f" border-radius:4px; padding:3px 6px; font-size:12px; }}")
+                        f" border-radius:4px; padding:1px 4px; font-size:12px; }}")
         return s
 
     def _row(self, lay, text, widget):
@@ -382,10 +407,26 @@ class SwarmWindow(QMainWindow):
         r = QHBoxLayout()
         lab = QLabel(text)
         lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11.5px;")
+        lab.setWordWrap(True)           # wraps in a narrow panel instead of widening it
         r.addWidget(lab, stretch=1)
-        widget.setFixedWidth(100)
+        widget.setFixedWidth(82)
         r.addWidget(widget)
         lay.addLayout(r)
+
+    def _splitter_css(self):
+        g = self.g
+        return (f"QSplitter::handle {{ background:transparent; }}"
+                f" QSplitter::handle:hover {{ background:{g.PANEL_EDGE}; }}")
+
+    def _fit_panels(self):
+        """Side panels take a share of the width (within limits), the log
+        a few lines; the map gets the rest. Run once, at first show, so a
+        panel the operator has dragged keeps its size afterwards."""
+        w = max(self.hsplit.width(), self.width() - 20)
+        side = max(SIDE_MIN, min(SIDE_MAX, int(w * SIDE_SHARE)))
+        self.hsplit.setSizes([side, max(320, w - 2 * side), side])
+        h = max(self.vsplit.height(), 300)
+        self.vsplit.setSizes([h - LOG_HEIGHT, LOG_HEIGHT])
 
     def _build(self):
         g = self.g
@@ -396,10 +437,16 @@ class SwarmWindow(QMainWindow):
         root.setSpacing(8)
         root.addWidget(self._build_links_bar())
 
-        mid = QHBoxLayout()
-        mid.setSpacing(8)
-        mid.addWidget(self._build_fleet_panel())
+        # Fleet | map | controls in a splitter: the map takes all the spare
+        # width, and the operator can drag a handle to resize a side panel
+        # or collapse it to give the map the whole window.
+        self.hsplit = QSplitter(Qt.Orientation.Horizontal)
+        self.hsplit.setHandleWidth(6)
+        self.hsplit.setChildrenCollapsible(True)
+        self.hsplit.setStyleSheet(self._splitter_css())
+        self.hsplit.addWidget(self._build_fleet_panel())
         centre = QVBoxLayout()
+        centre.setContentsMargins(0, 0, 0, 0)
         centre.setSpacing(6)
         self.alarm_banner = QLabel("")
         self.alarm_banner.setWordWrap(True)
@@ -411,24 +458,34 @@ class SwarmWindow(QMainWindow):
         self.map_view = QWebEngineView()
         self.map_view.setHtml(g.build_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
+        self.map_view.setMinimumSize(320, 240)
         centre.addWidget(self.map_view, stretch=1)
-        fit = self._btn("Fit all drones", lambda: self._js("window.swarm && swarm.fit();"))
-        fit.setMaximumWidth(140)
-        centre.addWidget(fit, alignment=Qt.AlignmentFlag.AlignRight)
         cw = QWidget()
         cw.setLayout(centre)
-        mid.addWidget(cw, stretch=1)
-        mid.addWidget(self._build_control_panel())
-        root.addLayout(mid, stretch=1)
+        self.hsplit.addWidget(cw)
+        self.hsplit.addWidget(self._build_control_panel())
+        self.hsplit.setCollapsible(1, False)        # never collapse the map
+        for i, k in enumerate((0, 1, 0)):
+            self.hsplit.setStretchFactor(i, k)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
-        self.log.setFixedHeight(130)
+        self.log.setMinimumHeight(40)
         self.log.setStyleSheet(f"QPlainTextEdit {{ background:{g.PANEL}; color:{g.TEXT};"
                                f" border:1px solid {g.PANEL_EDGE}; border-radius:6px;"
                                f" font-family:monospace; font-size:11.5px; }}")
-        root.addWidget(self.log)
+        # Main area over a short event log; drag the handle to see more.
+        self.vsplit = QSplitter(Qt.Orientation.Vertical)
+        self.vsplit.setHandleWidth(6)
+        self.vsplit.setStyleSheet(self._splitter_css())
+        self.vsplit.addWidget(self.hsplit)
+        self.vsplit.addWidget(self.log)
+        self.vsplit.setCollapsible(0, False)
+        self.vsplit.setStretchFactor(0, 1)
+        self.vsplit.setStretchFactor(1, 0)
+        root.addWidget(self.vsplit, stretch=1)
+        self._sized = False
         self._log("Swarm ready. Add a link; each drone appears when its flight "
                   "controller's heartbeat arrives.", "info")
 
@@ -446,13 +503,17 @@ class SwarmWindow(QMainWindow):
         self.link_type = QComboBox()
         self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)", "TCP client", "Serial (COM + Baud)"])
         self.link_type.setStyleSheet(self.main_app._combo_style())
-        self.link_type.setFixedWidth(250)
+        self.link_type.setFixedWidth(230)
         lay.addWidget(self.link_type)
         self.link_fields = QStackedWidget()
         e = self.main_app._edit_style()
 
         def page(*pairs):
             w = QWidget()
+            # Transparent, or the window's dark background paints an empty
+            # box behind the shorter pages.
+            w.setObjectName("linkpage")
+            w.setStyleSheet("QWidget#linkpage { background:transparent; }")
             h = QHBoxLayout(w)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(6)
@@ -474,6 +535,10 @@ class SwarmWindow(QMainWindow):
         for p in (p0, p1, p2):
             self.link_fields.addWidget(p)
         self.link_type.currentIndexChanged.connect(self.link_fields.setCurrentIndex)
+        # QStackedWidget is a QFrame: without this it picks up the bar's
+        # framed style and stretches into an empty box.
+        self.link_fields.setStyleSheet("QStackedWidget { border:none; background:transparent; }")
+        self.link_fields.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.link_fields)
         lay.addWidget(self._btn("Add link", self.add_link_from_fields))
         self.chips = QHBoxLayout()
@@ -488,7 +553,7 @@ class SwarmWindow(QMainWindow):
     def _build_fleet_panel(self):
         g = self.g
         panel = QFrame()
-        panel.setFixedWidth(330)
+        panel.setMinimumWidth(SIDE_MIN - 20)
         panel.setStyleSheet("QFrame { border:none; }")
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -525,7 +590,8 @@ class SwarmWindow(QMainWindow):
     def _build_control_panel(self):
         g = self.g
         scroll = QScrollArea()
-        scroll.setFixedWidth(330)
+        scroll.setMinimumWidth(SIDE_MIN)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet(f"QScrollArea {{ background:{g.BG}; border:none; }}")
         holder = QWidget()
@@ -591,7 +657,7 @@ class SwarmWindow(QMainWindow):
         self.ready_table.verticalHeader().setVisible(False)
         self.ready_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ready_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.ready_table.setMinimumHeight(130)
+        self.ready_table.setMinimumHeight(110)
         b.addWidget(self.ready_table)
         r = QHBoxLayout()
         r.addWidget(self._btn("Check", self.check_readiness, tip="Read each drone's swarm parameters"))
@@ -1024,6 +1090,9 @@ class SwarmWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if not self._sized:
+            self._sized = True
+            QTimer.singleShot(0, self._fit_panels)
         self.g._refresh_main_tabs(self.main_app)
 
     def shutdown(self):

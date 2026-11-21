@@ -831,9 +831,14 @@ Two layers:
   on the left** with one `DroneCard` per drone in SYSID order (tick box, colour, LIVE /
   STALE / LOST / ID CONFLICT, a heart that flashes on each heartbeat, mode, armed, Alt,
   VS, GS, Home, Batt, Volts, GPS, HDOP, EKF, Thr); map in the centre (`SWARM_JS`, one
-  marker per drone, alarm banner, Fit all); control panel on the right (selected-drone
+  marker per drone, alarm banner, a Fit-all button on the map); control panel on the right (selected-drone
   commands, RTL/LAND ALL, safety limits, return altitudes, readiness table, alarms);
-  event log at the bottom. `group(kind, everyone)` checks every drone first, asks one
+  event log at the bottom. The three columns sit in `hsplit` and the log in `vsplit`
+  (QSplitters): the map has the only stretch, side panels start at `SIDE_SHARE` of the
+  width within `SIDE_MIN`..`SIDE_MAX` (`_fit_panels()`, once at first show), and the
+  operator can drag or collapse them. Keep fixed widths out of the panels: with
+  `QT_SCALE_FACTOR` 1.2 on top of Windows display scaling, a 1920 px screen is only
+  about 1280 logical px wide. `group(kind, everyone)` checks every drone first, asks one
   confirmation, never disarms an airborne drone, and staggers altitudes over the whole
   selection. Alarms clear only after `ALARM_HOLD_S` (3 s) clear.
 

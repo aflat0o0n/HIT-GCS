@@ -37,12 +37,14 @@ fleet stays supervised.
 | Area | What it shows |
 | --- | --- |
 | **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % and volts, GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
-| **Map (centre)** | Every drone in its own colour, with a heading arrow, label and trail. A red banner lists live alarms. Use **Fit all drones** to see the whole fleet. |
+| **Map (centre)** | Every drone in its own colour, with a heading arrow, label and trail. A red banner lists live alarms. The **Fit all drones** button (square-corners icon, bottom right of the map) zooms to the whole fleet. |
 | **Selected drones** | Arm, Takeoff, Guided, Hold, Auto, Disarm, RTL selected and Land selected. Each drone is checked separately: link, ID conflict, airframe type, armed state, and pre-arm checks for Arm. One confirmation lists who gets the command and who doesn't, and why. Disarm is refused for drones in the air. |
 | **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
 | **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
 | **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout and low-battery warning. A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
 | **Event log (bottom)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
+
+The window fits any screen size. The map takes all the spare space; the fleet panel and the control panel each take about a fifth of the width (250–330 px). Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap above the event log to make the log taller.
 
 Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
 on a Copter and **QRTL** on a VTOL. Each command uses that drone's own
