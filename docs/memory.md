@@ -230,6 +230,10 @@ Test results at the time of writing:
     `SafeSpin` / `SafeCombo` take the wheel only after a click. The window's
     `* { background }` rule also broke the native spin arrows; `_spin_css()`
     draws them. Check: `tools/swarm_wheel_check.py`.
+  - do not add right padding to a QSS-styled spin box for its buttons: the
+    style sheet already keeps the text clear of them, so the space is
+    reserved twice and Windows fonts clip the value ("10 r"). Box widths come
+    from the widest value (`_fit_width`). Check: `tools/swarm_spin_width_check.py`.
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

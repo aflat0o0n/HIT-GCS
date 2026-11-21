@@ -453,10 +453,12 @@ class SwarmWindow(QMainWindow):
         # The window's "* { background }" rule flattens the platform's spin
         # arrows (on Windows they were drawn over the number), so the two
         # buttons are drawn here: stacked at the right, with the app's own
-        # arrow icons, and the text kept clear of them.
+        # arrow icons. The style sheet already keeps the text clear of the
+        # buttons; extra right padding reserved that space twice and clipped
+        # the numbers on Windows ("10 r" for "10 m").
         g = self.g
         return (f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
-                f" border-radius:4px; padding:0 18px 0 5px; font-size:11.5px; }}"
+                f" border-radius:4px; padding:0 2px 0 5px; font-size:11.5px; }}"
                 f"QDoubleSpinBox QLineEdit {{ background:transparent; border:none; }}"
                 f"QDoubleSpinBox:focus {{ border:1px solid {g.HIT_GOLD}; }}"
                 f"QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right;"
@@ -492,6 +494,16 @@ class SwarmWindow(QMainWindow):
         s.setStyleSheet(self._spin_css())
         return s
 
+    @staticmethod
+    def _fit_width(s, want):
+        """At least `want` px, and never too narrow for the widest value
+        (fonts differ between Windows and Linux, and with display scaling)."""
+        s.ensurePolished()
+        widest = max((s.textFromValue(v) + s.suffix() for v in (s.minimum(), s.maximum())),
+                     key=len)
+        need = s.fontMetrics().horizontalAdvance(widest) + 5 + 2 + 16 + 10
+        s.setFixedWidth(max(want, need))
+
     def _row(self, lay, text, widget):
         g = self.g
         r = QHBoxLayout()
@@ -499,7 +511,7 @@ class SwarmWindow(QMainWindow):
         lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
         lab.setWordWrap(True)           # wraps in a narrow panel instead of widening it
         r.addWidget(lab, stretch=1)
-        widget.setFixedWidth(70)
+        self._fit_width(widget, 78)      # one width for every row's box
         r.addWidget(widget)
         lay.addLayout(r)
 
@@ -514,7 +526,7 @@ class SwarmWindow(QMainWindow):
             if tip:
                 lab.setToolTip(tip)
                 w.setToolTip(tip)
-            w.setFixedWidth(width)
+            self._fit_width(w, width)
             r.addWidget(lab, stretch=1)
             r.addWidget(w)
         lay.addLayout(r)
