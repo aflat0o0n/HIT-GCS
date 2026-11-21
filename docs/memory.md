@@ -213,7 +213,8 @@ Test results at the time of writing:
     GCS's own `QT_SCALE_FACTOR` 1.2) the window is only ~1280 logical px
     wide: two fixed 330 px side panels and a fixed 130 px log left the map
     small. The panels are now QSplitters sized as a share of the width, and
-    Fit all drones is a button on the map. Test layouts at 1280×680.
+    the map's buttons (zoom, Fit all drones, download, street/satellite) are
+    one column at the top right. Test layouts at 1280×680.
 - **SITL for several drones:** `arducopter -I<n> --sysid <id>`. Ports shift
   by 10 per instance (SERIAL2 = 5762 + 10·n).
 - **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.

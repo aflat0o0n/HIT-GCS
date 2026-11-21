@@ -296,19 +296,30 @@ SWARM_JS = """
     },
     focus: function (lat, lon) { map.panTo([lat, lon]); }
   };
-  // "Fit all drones" lives on the map, with the map's other square buttons,
-  // so the map keeps the full height of its column.
+  // Map buttons: one slim column in the top-right corner, all the same
+  // size and style (zoom, fit all drones, map/satellite, download), instead
+  // of the Data map's mixed row along the bottom.
+  var css = document.createElement('style');
+  css.textContent =
+    '.leaflet-top.leaflet-right .leaflet-control{margin:8px 8px 0 0 !important;float:right;clear:both;}' +
+    '.leaflet-top.leaflet-right .leaflet-bar{border:1px solid #D4B02E !important;border-radius:6px !important;' +
+      'overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.35);background:rgba(30,27,26,.92);}' +
+    '.leaflet-top.leaflet-right .leaflet-bar a{width:30px !important;height:30px !important;line-height:30px !important;' +
+      'display:flex !important;align-items:center;justify-content:center;background:rgba(30,27,26,.92) !important;' +
+      'color:#D4B02E !important;border:none !important;border-bottom:1px solid #3A302E !important;border-radius:0 !important;' +
+      'font:600 18px/30px sans-serif;text-decoration:none;}' +
+    '.leaflet-top.leaflet-right .leaflet-bar a:last-child{border-bottom:none !important;}' +
+    '.leaflet-top.leaflet-right .leaflet-bar a:hover{background:#2C2624 !important;}' +
+    '.leaflet-top.leaflet-right .leaflet-bar a.leaflet-disabled{color:#6E6762 !important;}' +
+    '.leaflet-top.leaflet-right .leaflet-bar svg{width:16px;height:16px;}';
+  document.head.appendChild(css);
   var FitControl = L.Control.extend({
-    options: { position: 'bottomright' },
+    options: { position: 'topright' },
     onAdd: function () {
-      var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
-      wrap.style.border = '1px solid #D4B02E'; wrap.style.borderRadius = '6px';
-      wrap.style.overflow = 'hidden'; wrap.style.marginBottom = '4px';
+      var wrap = L.DomUtil.create('div', 'leaflet-bar leaflet-control sw-fit-ctl');
       var a = L.DomUtil.create('a', 'sw-fit', wrap);
       a.href = '#'; a.title = 'Fit all drones';
-      a.style.cssText = 'width:34px;height:34px;display:flex;align-items:center;' +
-        'justify-content:center;background:rgba(30,27,26,0.92);text-decoration:none;';
-      a.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#D4B02E" ' +
+      a.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="#D4B02E" ' +
         'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
         '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><circle cx="12" cy="12" r="2.5"/></svg>';
       L.DomEvent.on(a, 'click', function (e) { L.DomEvent.stop(e); window.swarm.fit(); });
@@ -317,6 +328,14 @@ SWARM_JS = """
     }
   });
   map.addControl(new FitControl());
+  var tr = document.querySelector('.leaflet-top.leaflet-right');
+  var br = document.querySelector('.leaflet-bottom.leaflet-right');
+  if (tr && br) {
+    var zoom = br.querySelector('.leaflet-control-zoom');
+    var fitw = tr.querySelector('.sw-fit-ctl');
+    var rest = Array.prototype.slice.call(br.children).filter(function (n) { return n !== zoom; });
+    [zoom, fitw].concat(rest).forEach(function (n) { if (n) tr.appendChild(n); });
+  }
 })();
 """
 
