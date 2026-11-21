@@ -225,6 +225,11 @@ Test results at the time of writing:
     small. The panels are now QSplitters sized as a share of the width, and
     the map's buttons (zoom, Fit all drones, download, street/satellite) are
     one column at the top right. Test layouts at 1280×680.
+  - the mouse wheel used to change Swarm number boxes while the operator
+    scrolled the panel (seen on Windows: separation 10 -> 82 m, RTL 30 -> 139 m).
+    `SafeSpin` / `SafeCombo` take the wheel only after a click. The window's
+    `* { background }` rule also broke the native spin arrows; `_spin_css()`
+    draws them. Check: `tools/swarm_wheel_check.py`.
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

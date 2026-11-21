@@ -18,6 +18,7 @@ The window keeps running when hidden, so the fleet stays supervised.
 """
 
 import concurrent.futures
+import os
 import html
 import json
 import queue
@@ -101,6 +102,40 @@ class SwarmThread(QThread):
         self.wait(2000)
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.engine.shutdown()
+
+
+class SafeSpin(QDoubleSpinBox):
+    """A number box the mouse wheel cannot change by accident.
+
+    Scrolling the control panel with the wheel used to change whatever
+    limit happened to pass under the pointer (seen on a real screen:
+    separation 10 -> 82 m, RTL height 30 -> 139 m). The wheel now changes a
+    value only after the operator has clicked into that box; otherwise it
+    scrolls the panel as expected."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()              # let the panel scroll instead
+
+
+class SafeCombo(QComboBox):
+    """A drop-down the mouse wheel cannot change unless it has focus."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 class DroneCard(QFrame):
@@ -351,7 +386,7 @@ class SwarmWindow(QMainWindow):
         self.setWindowFlags(g.SUBWINDOW_FLAGS)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         g.fit_to_screen(self, 1560, 940, ref=main_app)
-        self.setStyleSheet(g.dark_window_css())
+        self.setStyleSheet(g.dark_window_css() + self._scrollbar_css())
         self._force_close = False
         self.cards = {}
         self.colors = {}
@@ -410,17 +445,51 @@ class SwarmWindow(QMainWindow):
         lay.addWidget(h)
         return box, lay
 
+    def _asset(self, name):
+        return os.path.join(os.path.dirname(os.path.abspath(self.g.__file__)),
+                            "assets", name).replace("\\", "/")
+
+    def _spin_css(self):
+        # The window's "* { background }" rule flattens the platform's spin
+        # arrows (on Windows they were drawn over the number), so the two
+        # buttons are drawn here: stacked at the right, with the app's own
+        # arrow icons, and the text kept clear of them.
+        g = self.g
+        return (f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
+                f" border-radius:4px; padding:0 18px 0 5px; font-size:11.5px; }}"
+                f"QDoubleSpinBox QLineEdit {{ background:transparent; border:none; }}"
+                f"QDoubleSpinBox:focus {{ border:1px solid {g.HIT_GOLD}; }}"
+                f"QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right;"
+                f" width:16px; border-left:1px solid {g.PANEL_EDGE}; background:{g.BG};"
+                f" border-top-right-radius:4px; }}"
+                f"QDoubleSpinBox::down-button {{ subcontrol-origin:border; subcontrol-position:bottom right;"
+                f" width:16px; border-left:1px solid {g.PANEL_EDGE}; border-top:1px solid {g.PANEL_EDGE};"
+                f" background:{g.BG}; border-bottom-right-radius:4px; }}"
+                f"QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover"
+                f" {{ background:{g.PANEL_EDGE}; }}"
+                f"QDoubleSpinBox::up-arrow {{ image:url({self._asset('arrow_up.svg')}); width:7px; height:4px; }}"
+                f"QDoubleSpinBox::down-arrow {{ image:url({self._asset('arrow_down.svg')}); width:7px; height:4px; }}")
+
+    def _scrollbar_css(self):
+        g = self.g
+        return (f"QScrollBar:vertical {{ background:transparent; width:8px; margin:0; }}"
+                f"QScrollBar:horizontal {{ background:transparent; height:8px; margin:0; }}"
+                f"QScrollBar::handle:vertical {{ background:{g.PANEL_EDGE}; border-radius:4px; min-height:24px; }}"
+                f"QScrollBar::handle:horizontal {{ background:{g.PANEL_EDGE}; border-radius:4px; min-width:24px; }}"
+                f"QScrollBar::handle:hover {{ background:{g.TEXT_MUTED}; }}"
+                f"QScrollBar::add-line, QScrollBar::sub-line {{ width:0; height:0; border:none; }}"
+                f"QScrollBar::add-page, QScrollBar::sub-page {{ background:none; }}")
+
     def _spin(self, value, lo, hi, step, suffix, decimals=0):
         g = self.g
-        s = QDoubleSpinBox()
+        s = SafeSpin()
         s.setRange(lo, hi)
         s.setDecimals(decimals)
         s.setSingleStep(step)
         s.setValue(value)
         s.setSuffix(suffix)
         s.setFixedHeight(FIELD_H)
-        s.setStyleSheet(f"QDoubleSpinBox {{ background:{g.BG}; color:{g.TEXT}; border:1px solid {g.PANEL_EDGE};"
-                        f" border-radius:4px; padding:0 4px; font-size:11.5px; }}")
+        s.setStyleSheet(self._spin_css())
         return s
 
     def _row(self, lay, text, widget):
@@ -537,7 +606,7 @@ class SwarmWindow(QMainWindow):
         t = QLabel("LINKS")
         t.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
         lay.addWidget(t)
-        self.link_type = QComboBox()
+        self.link_type = SafeCombo()
         self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)", "TCP client", "Serial (COM + Baud)"])
         self.link_type.setStyleSheet(self.main_app._combo_style())
         self.link_type.setFixedWidth(230)
