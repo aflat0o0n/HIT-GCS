@@ -77,6 +77,8 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Mesh link (design) | https://claude.ai/artifact/UbBQeN6smFhC1Pba7ci6g9 | `design/mesh-link.md` |
 | Swarm report (how it works + every screen) | https://claude.ai/artifact/VWcoAdjMgKXj1rgaUo8PsA | `reports/swarm-report.html` |
 | Swarm flight over ESP-NOW (2 drones, 21/21) | https://claude.ai/artifact/GESovKUgRE2Z1zsCrQ5Z6e | `reports/swarm-esp-now-flight-report.html` |
+| Swarm on ESP32 radios, 3-drone simulation (23/23) | https://claude.ai/artifact/665USUj4RryfGA13MbWWqP | `reports/swarm-esp32-simulation-report.html` |
+| Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
 
 ---
 
@@ -99,6 +101,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm design: flowcharts and mesh link | `docs/design/swarm-flow.md`, `docs/design/mesh-link.md` | `b7f8e46` and after |
 | **Swarm window** (fleet cards with heartbeat, group commands, readiness, safety alarms) | `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`, Swarm tab in the frontend | `1c3f9f1` … `c327798` |
 | Swarm acceptance test (3 SITL copters) | `tools/swarm_check.py` | `1c3f9f1` … `b2bcc1d` |
+| Swarm three-drone simulation of the ESP32 demo kit (distance-based loss, geofence, range probe) | `tools/swarm_esp32_sim.py`, `docs/development/swarm-esp32-simulation.md`, `docs/reports/swarm-esp32-simulation-report.html` | after `41ad9cb` |
 | Swarm two-drone mission flight over an emulated ESP-NOW link | `tools/swarm_mission_flight.py`, `docs/development/swarm-esp-now-flight.md`, `docs/reports/swarm-esp-now-flight-report.html` | after `cd4aae0` |
 | Swarm user guide and report | `docs/user-guide/swarm.md`, `docs/reports/swarm-report.html` | `b8c844d`, `bb8e4a8` |
 
@@ -110,6 +113,7 @@ Test results at the time of writing:
 - `tools/battery_display_check.py`: 12/12.
 - `tools/companion_heartbeat_check.py`: 8/8.
 - `tools/swarm_check.py`: 27/27 (three ArduCopter SITL drones).
+- `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
 - `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).
 - `tools/button_audit.py` phase A: 75 buttons, 0 errors.
 
@@ -215,6 +219,9 @@ Test results at the time of writing:
     small. The panels are now QSplitters sized as a share of the width, and
     the map's buttons (zoom, Fit all drones, download, street/satellite) are
     one column at the top right. Test layouts at 1280×680.
+  - take-off spots must be further apart than the 10 m horizontal
+    separation limit: at 10 m, drones climbing and landing side by side
+    trip the separation alarm (seen in the ESP32 simulation's first run).
 - **SITL for several drones:** `arducopter -I<n> --sysid <id>`. Ports shift
   by 10 per instance (SERIAL2 = 5762 + 10·n).
 - **The QuadPlane SITL parameters fit no battery monitor**, so battery reads `--`. That is correct.

@@ -70,3 +70,8 @@ drones through their own missions at once over one emulated **ESP-NOW** link
 (one ground ESP32 on a serial port, 250-byte packets, 2 % loss), including Hold
 on one drone, one drone flying out of range, and RTL ALL. See
 [Swarm flight over ESP-NOW](../development/swarm-esp-now-flight.md).
+
+[`tools/swarm_esp32_sim.py`](../../tools/swarm_esp32_sim.py) simulates the ESP32 demo kit with
+three drones: an ESP32-S3 at the ground and an ESP32 DevKit per drone, with packet loss
+growing with distance. It covers geofenced missions and a range probe to the edge of the
+link. See [Swarm on ESP32 radios](../development/swarm-esp32-simulation.md).

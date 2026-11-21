@@ -14,3 +14,4 @@ GCS_Project/mt11_logs
 # Swarm test outputs (written to the current directory)
 swarm_check/
 swarm_flight/
+swarm_esp32/
