@@ -16,3 +16,4 @@ swarm_check/
 swarm_flight/
 swarm_esp32/
 swarm_ack_check/
+swarm_sitl/

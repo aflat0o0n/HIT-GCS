@@ -90,6 +90,13 @@ python tools/map_marker_flight_check.py          # OUT_DIR=... RUN_MS=...
 
 ---
 
+## Option C2 — several copters for the Swarm window (Windows or Linux)
+
+`python tools/run_swarm_sitl.py` (or double-click `SWARM_SITL.bat` on Windows)
+starts N simulated copters (default 3) and joins them onto one UDP port (14550)
+for the Swarm window. It finds or downloads the simulator itself. See
+[Swarm → Try it on your PC](../user-guide/swarm.md#try-it-on-your-pc-with-simulated-drones).
+
 ## Option D — real ArduPlane SITL on Linux, no build
 
 Mission Planner's SIMULATION button runs a prebuilt ArduPlane; the same builds

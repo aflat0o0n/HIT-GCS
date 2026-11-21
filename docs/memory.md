@@ -118,6 +118,10 @@ Test results at the time of writing:
 - `tools/battery_display_check.py`: 12/12.
 - `tools/companion_heartbeat_check.py`: 8/8.
 - `tools/swarm_check.py`: 27/27 (three ArduCopter SITL drones).
+- `tools/run_swarm_sitl.py` (+ `SWARM_SITL.bat`): operator's launcher for N simulated drones on one
+  UDP port (Windows uses Mission Planner's cygwin ArduCopter build from
+  firmware.ardupilot.org/Tools/MissionPlanner/sitl/CopterStable/, saved as ArduCopter.exe).
+  Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
 - `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).

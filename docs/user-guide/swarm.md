@@ -50,6 +50,38 @@ Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
 on a Copter and **QRTL** on a VTOL. Each command uses that drone's own
 firmware mode numbers.
 
+## Try it on your PC with simulated drones
+
+No drones needed. On Windows, double-click **`SWARM_SITL.bat`** in the repository
+folder, or run from a command prompt there:
+
+```bash
+python tools/run_swarm_sitl.py
+```
+
+It starts **3 simulated ArduCopter drones** (system IDs 1–3, take-off spots 15 m
+apart at Taxila) and joins them onto **one UDP port, 14550**, the way your
+ESP32-S3 would. The first time, if Mission Planner hasn't already downloaded the
+simulator, it offers to download it from firmware.ardupilot.org (about 15 MB on
+Windows). Windows may ask to let `ArduCopter.exe` through the firewall: allow it.
+
+Then start the GCS (`HIT_GCS.bat`), open the **Swarm** tab, choose
+**UDP listen**, port **14550**, and press **Add link**. The three drones appear
+within about 20 s. The first Arm may be refused ("Need Position Estimate") until
+GPS settles; wait about 30 s and press Arm again.
+
+| Option | Effect |
+| --- | --- |
+| `--drones 5` | 1–10 drones |
+| `--link separate` | One TCP port per drone (5762, 5772, 5782 …): add one TCP link each |
+| `--mirror 14551` | Also feed the same drones to Mission Planner (UDP 14551) |
+| `--home 33.6844,73.0479,500,0` | Another location (lat, lon, altitude, heading) |
+| `--keep` | Keep parameters from the last run (default: fresh each run) |
+| `--speedup 2` | Run the simulation faster |
+
+Press **Ctrl+C** in the simulator window to stop all drones. Don't connect the
+GCS header to the same UDP port as the Swarm window.
+
 ## Reading command results in the event log
 
 | Log line | Meaning |
