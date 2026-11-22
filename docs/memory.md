@@ -54,12 +54,20 @@ event log now separates "accepted", "done - reply lost on the radio", "refused
 by the drone (FAILED): <reason>" and "FAILED - no reply ... did not happen".
 Test: `tools/swarm_ack_check.py` (8/8, drops chosen messages on purpose).
 
+**Decision 2026-11-22 (user): the Swarm is for copters only.** VTOLs are never swarm drones:
+engine maps only `copter` to an interface; a VTOL on a swarm link is shown (card "VTOL / plane -
+not in the Swarm", map, separation alarm) but every swarm command / parameter / mission job is
+refused; no Plan-screen chip; swarm missions may not hold VTOL_TAKEOFF / VTOL_LAND. Check:
+`tools/swarm_copter_only_check.py` (copter + QuadPlane SITL, 14/14). Do not re-add VTOL tables.
+
 **Built 2026-11-22: swarm missions on the Plan screen.** `GCS_Project/swarm_plan.py`
 (SwarmPlanBar, geometry helpers) + small hooks in `MissionPlannerWindow`
 (`_swarm_drone()`; Write/Read/Clear/clicks/append/on_mission_downloaded route to
 the bar when a drone chip is selected). Engine: `SwarmEngine.mission_upload /
 mission_download / mission_clear` (retrying, per-drone lock) and
 `mission_start` (MAV_CMD_MISSION_START). Test: `tools/swarm_plan_check.py` 17/17.
+Also: Auto right after Arm can find the drone 'disarmed' (heartbeat lost); `action('auto')`
+waits up to 2 s for a grounded drone's armed state before choosing MISSION_START.
 Lesson: an armed copter on the ground in AUTO waits for the pilot's throttle
 before the mission takeoff and disarms after ~10 s; Swarm **Auto** on a grounded,
 armed drone therefore sends MISSION_START (Mission Planner's Start Mission).
@@ -134,6 +142,7 @@ Test results at the time of writing:
   firmware.ardupilot.org/Tools/MissionPlanner/sitl/CopterStable/, saved as ArduCopter.exe).
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
+- `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).
 - `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
 - `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).

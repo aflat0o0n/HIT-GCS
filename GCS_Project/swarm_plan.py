@@ -1,5 +1,8 @@
 """Swarm missions on the Plan screen: one mission per drone.
 
+The Swarm is for COPTERS ONLY: a VTOL on a swarm link gets no chip here, and
+a swarm mission may not carry VTOL-only items (VTOL_TAKEOFF / VTOL_LAND).
+
 When the Swarm window has drones, the Plan screen shows a "Mission for" bar:
 one chip per drone (in its Swarm colour) plus "This vehicle" for the header
 connection. Clicking a chip loads that drone's mission into the ordinary
@@ -391,6 +394,11 @@ class SwarmPlanBar(QWidget):
         self.vehicle_chip = self._chip("This vehicle", None, "#9A938C")
         self.chips_lay.addWidget(self.vehicle_chip)
         row.addStretch()
+        self.not_swarm = QLabel("")
+        self.not_swarm.setStyleSheet(f"color:{g.INTERFACE_WARN}; font-size:10px;")
+        self.not_swarm.setToolTip("The Swarm is for copters only. Plan a VTOL's mission with "
+                                  "'This vehicle' on its own connection.")
+        row.addWidget(self.not_swarm)
         lay.addLayout(row)
         # Tools on their own row, under the chips: on a narrow window the
         # chips would otherwise be squeezed until their names are cut off.
@@ -461,8 +469,16 @@ class SwarmPlanBar(QWidget):
         return sw.thread.engine if sw is not None else None
 
     def vehicles(self):
+        """The swarm's copters. Anything else on a swarm link is not planned here."""
         sw = self.swarm()
-        return {v["sysid"]: v for v in (sw.snap["vehicles"] if sw is not None else [])}
+        return {v["sysid"]: v for v in (sw.snap["vehicles"] if sw is not None else [])
+                if v.get("interface") == "copter"}
+
+    def excluded(self):
+        """Drones on a swarm link that are not copters."""
+        sw = self.swarm()
+        return [v for v in (sw.snap["vehicles"] if sw is not None else [])
+                if v.get("interface") != "copter"]
 
     def limits(self):
         sw = self.swarm()
@@ -523,6 +539,11 @@ class SwarmPlanBar(QWidget):
             self.plan._place_panel()
         if sw is not None:
             self.colors = dict(sw.colors)
+        ex = self.excluded()
+        self.not_swarm.setText(
+            "Not in the swarm (copters only): " +
+            ", ".join(f"drone {v['sysid']} ({ {'plane': 'VTOL / plane', 'vtol': 'VTOL'}.get(v.get('family'), v.get('family') or '?')})"
+                      for v in ex) if ex else "")
         for s in sorted(set(vs) | set(self.missions) | ({self.active} - {None})):
             if s not in self.chips:
                 b = self._chip(f"Drone {s}", s, self.colors.get(s, "#9A938C"))
@@ -696,6 +717,13 @@ class SwarmPlanBar(QWidget):
     def _prepare(self, ids):
         """Takeoff + spacing checks before writing these drones. Returns the
         list to write, or None if the operator cancelled."""
+        vtol_items = [s for s in ids if any(_cmd(w) in (CMD_VTOL_TAKEOFF, CMD_VTOL_LAND)
+                                            for w in self.mission(s))]
+        if vtol_items:
+            self._say("Not written: " + ", ".join(f"drone {s}" for s in vtol_items) +
+                      " has VTOL_TAKEOFF / VTOL_LAND items. The swarm is copters only: use "
+                      "TAKEOFF and LAND.")
+            return None
         _, _, base, step = self.limits()
         all_ids = sorted(set(self.vehicles()) | set(self.missions) | ({self.active} - {None}))
         lay = layer_alts(all_ids, base, step)

@@ -278,6 +278,7 @@ svg polyline.ret { stroke: var(--muted); stroke-width: 1.6; stroke-dasharray: 4 
   <h2>Bugs found and fixed while building</h2>
   <div class="findings">
     <div class="finding f-fixed"><span class="tag">Fixed</span><h4>Auto from the ground did not take off</h4><p>Armed on the ground, the copters switched to AUTO, logged "Mission: 1 Takeoff", then disarmed 10 s later. ArduCopter waits for the pilot to raise the throttle before an AUTO takeoff, and with one RadioMaster nobody can do that for three drones. The Swarm window's <b>Auto</b> now sends Mission Planner's <b>Start Mission</b> command (MAV_CMD_MISSION_START) to a drone that is armed on the ground: it starts the mission, takeoff included. Drones in the air still just switch to AUTO.</p></div>
+    <div class="finding f-fixed"><span class="tag">Fixed</span><h4>Auto pressed right after Arm missed one drone</h4><p>In a later run, Auto was pressed in the same second the drones armed. The GCS learns the armed state from the 1 Hz heartbeat, which a lossy link can drop, so it still saw drone 3 as disarmed and sent a plain mode change: drone 3 sat in AUTO on the ground and disarmed itself. Auto now waits up to 2 s for the next heartbeat of a grounded drone before choosing Start Mission or a mode change. Two further full runs: 17/17 each.</p></div>
     <div class="finding f-fixed"><span class="tag">Fixed</span><h4>False "too close" on copied routes</h4><p>The first spacing check drew each drone climbing on a slope from its take-off spot to its first waypoint, so every slope crossed every other route's height. A copter climbs straight up first (its takeoff), then flies level. The check now models that, and the copied routes pass.</p></div>
     <div class="finding f-fixed"><span class="tag">Fixed</span><h4>Drone chips cut off on a narrow window</h4><p>On a narrow Plan window the chips shared a row with the four tool buttons and were squeezed to "rone 1". The tools now have their own row, and each chip is never narrower than its label.</p></div>
   </div>
@@ -300,7 +301,7 @@ svg polyline.ret { stroke: var(--muted); stroke-width: 1.6; stroke-dasharray: 4 
     <li><b>Real drones and radios:</b> tested on ArduCopter SITL with a modelled lossy link.</li>
     <li><b>Survey-area split</b> (one polygon shared between drones), battery and radio-range checks before upload, and saving a swarm plan file: the next steps.</li>
     <li>The spacing check compares paths, not timing. Two drones may be at a crossing at different times; the check reports it anyway.</li>
-    <li>VTOL drones in a swarm mission: the code paths are shared, but only copters were flown here.</li>
+    <li><b>The Swarm is for copters only</b> (your decision). A VTOL on a swarm link is shown but never commanded, gets no Plan-screen chip, and swarm missions may not hold VTOL-only items. Checked with <code>tools/swarm_copter_only_check.py</code> (copter + QuadPlane SITL, 14/14).</li>
   </ul>
   <h3>Run it again</h3>
   <pre>QT_QPA_PLATFORM=offscreen SITL=/path/to/arducopter PARM=/path/to/copter.parm \

@@ -181,7 +181,8 @@ Switch to **Auto** mode (see [Flight control](flight-control.md)) — or use the
 
 ## Swarm missions: one mission per drone
 
-When the **Swarm** window has drones, the Plan screen's mission list gets a
+When the **Swarm** window has drones (copters only: a VTOL gets no chip, and a swarm
+mission may not hold VTOL_TAKEOFF / VTOL_LAND), the Plan screen's mission list gets a
 **MISSION FOR** row: **This vehicle** (the header connection, exactly as
 before) and one chip per drone, in its Swarm colour.
 

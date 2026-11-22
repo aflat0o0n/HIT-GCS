@@ -798,7 +798,10 @@ street and satellite. The coarse zooms finish first, so the maps reload early
 
 ### 6.12 Swarm (several drones at once)
 
-Added on branch `dev+copter`. User guide: `docs/user-guide/swarm.md`; design:
+Added on branch `dev+copter`. **Copters only:** `INTERFACE_FOR_FAMILY` in `swarm_engine.py`
+maps only `copter`; any other airframe gets `interface = None`, so `_target()` refuses every
+command, parameter and mission job to it (`not_in_swarm()` gives the reason). It is still
+shown and still counted by `fleet_alarms`. User guide: `docs/user-guide/swarm.md`; design:
 `docs/design/swarm-flow.md`, `docs/design/mesh-link.md`; history and pitfalls:
 `docs/memory.md`.
 
@@ -820,14 +823,14 @@ Two layers:
   are taken under `_llock` and a link is registered before `open()`.
   Commands: `command_long` (waits for the COMMAND_ACK from that SYSID; `resends=1`
   sends it again with the confirmation field counting up), `set_mode`,
-  `action(kind)` (`ACTIONS`: copter hold/rtl/land = BRAKE/RTL/LAND, vtol =
-  QLOITER/QRTL/QLAND), `arm`, `takeoff`. Mode changes, arm and disarm are resent once;
+  `action(kind)` (`ACTIONS`: hold/rtl/land = BRAKE/RTL/LAND; `auto` on a drone armed on
+  the ground = `mission_start`), `arm`, `takeoff`. Mode changes, arm and disarm are resent once;
   with still no reply, the drone's reported state decides (`_confirm`, result
   `CONFIRMED`). Takeoff is never resent, only confirmed by a climb. A refusal
   carries the drone's latest STATUSTEXT as `reason`. Parameters: `param_get` (3 tries), `param_set`
   (verified by the echoed value), `readiness`, `rtl_alt_param`, `fs_gcs_param`.
   `READINESS_PARAMS` tries the ArduPilot 4.7 names first (`MAV_SYSID`, `RTL_ALT_M`,
-  `FS_GCS_ENABLE`/`FS_GCS_ENABL`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**
+  `FS_GCS_ENABLE`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**
   so two concurrent waits for the same reply both get it. Pure helpers, unit-testable:
   `stagger()`, `link_state()`, `prearm_warnings()`, `fleet_alarms()`.
 - **`GCS_Project/swarm_window.py` — Qt.** `SwarmThread` polls `snapshot()` every 200 ms

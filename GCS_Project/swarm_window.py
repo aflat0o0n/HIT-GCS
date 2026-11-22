@@ -34,7 +34,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
-from swarm_engine import (ACTION_LABELS, ACTIONS, INTERFACE_NAMES, SwarmEngine,
+from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
+                          SwarmEngine, not_in_swarm,
                           fleet_alarms, haversine_m, prearm_warnings, stagger)
 
 # One colour per drone, assigned in join order and kept for the session.
@@ -236,7 +237,16 @@ class DroneCard(QFrame):
 
     def update_from(self, v):
         g = self.g
-        self.kind.setText(INTERFACE_NAMES.get(v["interface"], f"unsupported ({v['family']})"))
+        if v["interface"] is None:
+            # Shown for awareness only: the Swarm is for copters.
+            self.kind.setText(f"{FAMILY_NAMES.get(v['family'], v['family'])} - not in the Swarm")
+            self.kind.setStyleSheet("color:#E8892B; font-size:11px; border:none;")
+            self.kind.setToolTip(not_in_swarm(v["family"]) + ". It is shown on the map and in the "
+                                 "separation alarm, but gets no swarm commands. Fly it from the main screen.")
+            self.check.setChecked(False)
+            self.check.setEnabled(False)
+        else:
+            self.kind.setText(INTERFACE_NAMES[v["interface"]])
         text, col = STATE_STYLE[v["link_state"]]
         self.state.setText(text)
         self.state.setStyleSheet(f"color:{col}; border:1px solid {col}; border-radius:3px;"
@@ -696,7 +706,9 @@ class SwarmWindow(QMainWindow):
         self.cards_lay.setSpacing(8)
         self.empty = QLabel("No drones yet.\n\nAdd a link above. Each drone appears here "
                             "when its flight controller's heartbeat arrives.\n\nEvery drone "
-                            "needs its own MAV_SYSID (1, 2, 3 ...).")
+                            "needs its own MAV_SYSID (1, 2, 3 ...).\n\nThe Swarm is for "
+                            "copters only. A VTOL on a swarm link is shown, but gets no "
+                            "swarm commands.")
         self.empty.setWordWrap(True)
         self.empty.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:12px; padding:12px;")
         self.cards_lay.addWidget(self.empty)
@@ -728,7 +740,7 @@ class SwarmWindow(QMainWindow):
                 ("Arm", lambda: self.group("arm"), "Arm the selected drones (pre-arm checked per drone)"),
                 ("Takeoff", lambda: self.group("takeoff"), "Guided takeoff, staggered altitudes"),
                 ("Guided", lambda: self.group("guided"), "Switch the selected drones to Guided"),
-                ("Hold", lambda: self.group("hold"), "Copter: Brake  /  VTOL: QLoiter"),
+                ("Hold", lambda: self.group("hold"), "Brake: stop and hold position"),
                 ("Auto", lambda: self.group("auto"), "Fly the mission already on each drone. A drone armed on the "
                  "ground starts its mission, takeoff included (no throttle needed)"),
                 ("Disarm", lambda: self.group("disarm"), "Only drones on the ground")]):
@@ -776,7 +788,7 @@ class SwarmWindow(QMainWindow):
         self._pair(b, "RTL alt", self.rtl_base, "step", self.rtl_step,
                    "RTL height of the lowest-ID drone, plus this step for each next drone")
         b.addWidget(self._btn("Write staggered RTL altitudes", self.write_rtl_altitudes,
-                              tip="RTL_ALT_M (Copter) / Q_RTL_ALT (VTOL), one per drone"))
+                              tip="RTL_ALT_M, one per drone"))
         lay.addWidget(box)
 
         box, b = self._section("SWARM READINESS")
@@ -947,7 +959,8 @@ class SwarmWindow(QMainWindow):
 
     def _select_all(self, on):
         for c in self.cards.values():
-            c.check.setChecked(on)
+            if c.check.isEnabled():         # a VTOL card stays unticked
+                c.check.setChecked(on)
 
     def set_focus(self, sysid):
         self.focus_id = sysid
@@ -979,7 +992,7 @@ class SwarmWindow(QMainWindow):
             elif v["link_state"] == "lost":
                 excluded.append((sid, "link lost"))
             elif v["interface"] is None:
-                excluded.append((sid, f"unsupported type ({v['family']})"))
+                excluded.append((sid, not_in_swarm(v["family"])))
             elif kind == "arm" and v["armed"]:
                 excluded.append((sid, "already armed"))
             elif kind == "arm":

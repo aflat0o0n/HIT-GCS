@@ -18,3 +18,4 @@ swarm_esp32/
 swarm_ack_check/
 swarm_sitl/
 swarm_plan_check/
+swarm_copter_only_check/

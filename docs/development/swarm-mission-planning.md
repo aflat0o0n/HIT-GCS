@@ -44,6 +44,21 @@
    flight.
 3. **Chips cut off on a narrow window.** The tools moved to their own row,
    and each chip's minimum width is its label.
+4. **Auto pressed right after Arm missed a drone.** The GCS still saw it as
+   disarmed (the heartbeat was lost), sent a plain mode change, and the drone
+   disarmed on the ground. Auto now waits up to 2 s for a grounded drone's
+   armed state before choosing. Two further full runs: 17/17 each.
+
+## Copters only
+
+The Swarm is for copters only (the user's decision, 2026-11-22). A VTOL on a
+swarm link:
+- is shown but never commanded;
+- gets no Plan-screen chip;
+- can't appear in a swarm mission, which may not hold VTOL_TAKEOFF / VTOL_LAND
+  items.
+
+Checked by `tools/swarm_copter_only_check.py` (copter + QuadPlane SITL, 14/14).
 
 ## Earlier tests re-run after the change
 

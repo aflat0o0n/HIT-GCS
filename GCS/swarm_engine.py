@@ -43,21 +43,28 @@ from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
 
 MAV = mavutil.mavlink
 
-# Which interface flies which family (same mapping as mavlink_thread).
-INTERFACE_FOR_FAMILY = {"plane": "vtol", "vtol": "vtol", "copter": "copter"}
-INTERFACE_NAMES = {"vtol": "VTOL", "copter": "Copter"}
+# The Swarm is for COPTERS ONLY. A VTOL / plane (or anything else) heard on
+# a swarm link is shown for awareness - card, map, separation alarms - but
+# has no swarm interface, so _target() refuses every command, parameter
+# write and mission transfer to it. Fly VTOLs from the main screen.
+INTERFACE_FOR_FAMILY = {"copter": "copter"}
+INTERFACE_NAMES = {"copter": "Copter"}
+FAMILY_NAMES = {"vtol": "VTOL", "plane": "VTOL / plane", "copter": "Copter"}   # a QuadPlane reports fixed-wing
+COPTERS_ONLY = "the Swarm is for copters only"
+
+
+def not_in_swarm(family):
+    """Why a drone of this family is not commanded by the Swarm."""
+    return f"{FAMILY_NAMES.get(family, family or 'unknown type')} - {COPTERS_ONLY}"
 
 # Mode tables straight from pymavlink, per firmware.
 _MODES = {
     "copter": {name: num for num, name in mavutil.mode_mapping_acm.items()},
-    "vtol": {name: num for num, name in mavutil.mode_mapping_apm.items()},
 }
 # What each swarm action means on each airframe.
 ACTIONS = {
     "copter": {"guided": "GUIDED", "hold": "BRAKE", "auto": "AUTO",
                "rtl": "RTL", "land": "LAND"},
-    "vtol": {"guided": "GUIDED", "hold": "QLOITER", "auto": "AUTO",
-             "rtl": "QRTL", "land": "QLAND"},
 }
 ACTION_LABELS = {"guided": "Guided", "hold": "Hold", "auto": "Auto",
                  "rtl": "RTL", "land": "Land"}
@@ -72,14 +79,6 @@ READINESS_PARAMS = {
         ("gcs_hi", ("MAV_GCS_SYSID_HI",), 1.0),
         ("fs_gcs", ("FS_GCS_ENABLE",), 1.0),
         ("rtl_alt", ("RTL_ALT_M", "RTL_ALT"), None),   # RTL_ALT is in cm
-        ("batt_fs", ("BATT_FS_LOW_ACT",), 1.0),
-    ],
-    "vtol": [
-        ("sysid", ("MAV_SYSID", "SYSID_THISMAV"), 1.0),
-        ("gcs_lo", ("MAV_GCS_SYSID", "SYSID_MYGCS"), 1.0),
-        ("gcs_hi", ("MAV_GCS_SYSID_HI",), 1.0),
-        ("fs_gcs", ("FS_GCS_ENABL",), 1.0),
-        ("rtl_alt", ("Q_RTL_ALT",), 1.0),
         ("batt_fs", ("BATT_FS_LOW_ACT",), 1.0),
     ],
 }
@@ -471,9 +470,17 @@ class SwarmEngine:
                  armed=bool(msg.base_mode & MAV.MAV_MODE_FLAG_SAFETY_ARMED),
                  last_hb=now, hb_count=v["hb_count"] + 1)
         if new:
-            iface = INTERFACE_NAMES.get(v["interface"], f"unsupported {v['family']}")
-            self._event(sid, "notice", f"Drone {sid} joined on link {link.id}: "
-                                       f"{iface} ({describe_heartbeat(msg)})")
+            iface = INTERFACE_NAMES.get(v["interface"])
+            if iface is None:
+                self._event(sid, "warning",
+                            f"Drone {sid} on link {link.id} is a {not_in_swarm(v['family'])}: "
+                            "shown on the map and in the alarms, but it gets no swarm commands "
+                            "or missions. Fly it from the main screen.")
+            else:
+                self._event(sid, "notice", f"Drone {sid} joined on link {link.id}: "
+                                           f"{iface} ({describe_heartbeat(msg)})")
+            # Telemetry only (position, battery ...), so even a drone kept
+            # out of the swarm shows on the map and in the separation alarm.
             self._request_streams(v)
 
     def _request_streams(self, v):
@@ -498,7 +505,7 @@ class SwarmEngine:
         if v["conflict"]:
             raise ValueError(f"Drone {sysid}: duplicate system ID - command refused")
         if v["interface"] is None:
-            raise ValueError(f"Drone {sysid}: {v['family']} is not a VTOL or Copter")
+            raise ValueError(f"Drone {sysid}: {not_in_swarm(v['family'])} - command refused")
         lk = self.links.get(v["link_id"])
         if lk is None:
             raise ValueError(f"Drone {sysid}: its link is closed")
@@ -598,8 +605,17 @@ class SwarmEngine:
     def action(self, sysid, kind):
         """'guided' / 'hold' / 'auto' / 'rtl' / 'land' for this airframe."""
         v, _ = self._target(sysid)
-        if kind == "auto" and v.get("armed") and self._on_ground(v):
-            return self.mission_start(sysid)
+        if kind == "auto" and self._on_ground(v):
+            if not v.get("armed"):
+                # Armed state arrives in the 1 Hz heartbeat, which a lossy link
+                # can drop: Auto pressed right after Arm once found a drone
+                # 'disarmed' here, sent a plain mode change, and the drone sat
+                # in AUTO on the ground until it disarmed itself. Wait for the
+                # next heartbeat before choosing.
+                self._confirm(sysid, lambda st: st.get("armed"), wait=2.0)
+                v = self._state(sysid)
+            if v.get("armed"):
+                return self.mission_start(sysid)
         return self.set_mode(sysid, ACTIONS[v["interface"]][kind])
 
     @staticmethod
@@ -882,12 +898,10 @@ class SwarmEngine:
     def rtl_alt_param(self, sysid, alt_m):
         """(name, raw value) to write for an RTL altitude on this airframe."""
         v, _ = self._target(sysid)
-        if v["interface"] == "vtol":
-            return "Q_RTL_ALT", alt_m
         if self.param_get(sysid, "RTL_ALT_M") is not None:
             return "RTL_ALT_M", alt_m
         return "RTL_ALT", alt_m * 100.0
 
     def fs_gcs_param(self, sysid):
         v, _ = self._target(sysid)
-        return "FS_GCS_ENABLE" if v["interface"] == "copter" else "FS_GCS_ENABL"
+        return "FS_GCS_ENABLE"

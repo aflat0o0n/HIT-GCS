@@ -7,6 +7,12 @@ flies several drones at once. It is separate from the single-vehicle
 connection in the main header, and it keeps running when you hide it, so the
 fleet stays supervised.
 
+> **The Swarm is for copters only.** A VTOL / QuadPlane that turns up on a
+> swarm link is shown (its card reads *VTOL / plane – not in the Swarm*, and
+> it appears on the map and in the separation alarm), but it gets **no** swarm
+> commands, readiness writes, return heights or missions; its tick box cannot
+> be ticked. Fly a VTOL from the main screen on its own connection.
+
 ## Before the first swarm flight
 
 1. **Give every drone its own system ID:** `MAV_SYSID` = 1, 2, 3 …
@@ -29,7 +35,7 @@ fleet stays supervised.
    The order matters: the other way round, the drone declares the GCS lost
    at once.
 5. **Write staggered RTL altitudes,** e.g. 30 / 35 / 40 m, so the drones never
-   return home at the same height (`RTL_ALT_M` on Copter, `Q_RTL_ALT` on VTOL).
+   return home at the same height (`RTL_ALT_M`).
 6. **Check again.** Every drone should show **OK**.
 
 ## The screen
@@ -46,8 +52,8 @@ fleet stays supervised.
 
 The window fits any screen size. The map takes all the spare space; the fleet panel and the control panel each take about a fifth of the width (250–330 px). Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap above the event log to make the log taller.
 
-Hold means **Brake** on a Copter and **QLoiter** on a VTOL. RTL means **RTL**
-on a Copter and **QRTL** on a VTOL. Each command uses that drone's own
+Hold means **Brake** (stop and hold position). RTL means **RTL**. Each command
+uses that drone's own
 firmware mode numbers.
 
 ## Try it on your PC with simulated drones
