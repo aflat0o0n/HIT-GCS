@@ -585,6 +585,24 @@ def waypoint_on_path(wp):
     return int(wp.get("command", MAV_CMD_NAV_WAYPOINT)) in PLAN_PATH_CMDS
 
 
+def waypoint_drawn(wp):
+    """On the flight path AND placed somewhere: what gets a marker.
+
+    A copter TAKEOFF normally carries no position - lat/lon 0, 0, which
+    ArduPilot ignores because the aircraft climbs where it stands (the swarm
+    upload adds one like that, and missions read back from a drone carry
+    one). Drawn at 0, 0 it put marker 1 off West Africa and ran the dashed
+    path line from there to waypoint 2, right across the map. Such items
+    stay in the table; they just have nothing to show on the map. Same
+    0/0 rule as mission_path_points uses for the distance."""
+    if not waypoint_on_path(wp):
+        return False
+    lat, lon = wp.get("lat"), wp.get("lon")
+    if lat is None or lon is None:
+        return False
+    return not (float(lat) == 0.0 and float(lon) == 0.0)
+
+
 def haversine_m(lat1, lon1, lat2, lon2):
     """Great-circle distance between two coordinates, in metres.
 
@@ -5687,7 +5705,7 @@ class MissionPlannerWindow(QMainWindow):
             return
         self.map_view.page().runJavaScript("clearWaypointMarkers();")
         for idx, wp in enumerate(self.waypoints, start=1):
-            if not waypoint_on_path(wp):
+            if not waypoint_drawn(wp):
                 continue
             self.map_view.page().runJavaScript(
                 f"addWaypointMarker({idx}, {wp['lat']}, {wp['lon']});")
@@ -5992,7 +6010,7 @@ class MissionPlannerWindow(QMainWindow):
         if cmd is None:
             return
         wp = self.waypoints[row]
-        was_drawn = waypoint_on_path(wp)
+        was_drawn = waypoint_drawn(wp)
         wp["command"] = int(cmd)
 
         self._table_updating = True
@@ -6016,7 +6034,7 @@ class MissionPlannerWindow(QMainWindow):
         # on the map, so the markers and the path line are rebuilt - and the
         # total distance with them. This handler deliberately does not
         # rebuild the table, so neither happens on its own here.
-        if was_drawn != waypoint_on_path(wp):
+        if was_drawn != waypoint_drawn(wp):
             self._redraw_markers()
             self._update_mission_length()
         # Say what a takeoff will really do here. The aircraft climbs where it
@@ -6270,7 +6288,7 @@ class MissionPlannerWindow(QMainWindow):
         site otherwise lands off-screen and looks like it failed to load."""
         if not self.map_ready:
             return
-        drawn = [w for w in self.waypoints if waypoint_on_path(w)]
+        drawn = [w for w in self.waypoints if waypoint_drawn(w)]
         if not drawn:
             return
         lats = [w["lat"] for w in drawn]
@@ -9268,7 +9286,7 @@ class GroundControlStation(QMainWindow):
             # Same rule as the Plan map: only commands the aircraft flies to
             # are drawn. RTL and the DO_* family either carry no position at
             # all or carry one the vehicle never goes to.
-            if not waypoint_on_path(wp):
+            if not waypoint_drawn(wp):
                 continue
             self.map_view.page().runJavaScript(
                 f"addMissionWaypoint({idx}, {wp['lat']}, {wp['lon']});")

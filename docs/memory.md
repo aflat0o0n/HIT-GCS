@@ -260,6 +260,10 @@ Test results at the time of writing:
     style sheet already keeps the text clear of them, so the space is
     reserved twice and Windows fonts clip the value ("10 r"). Box widths come
     from the widest value (`_fit_width`). Check: `tools/swarm_spin_width_check.py`.
+  - a copter TAKEOFF with no position (lat/lon 0, 0: the swarm upload adds one, missions
+    read back carry one) was drawn at 0, 0 on the Plan and Data maps, with the dashed
+    path line running off the map from it. Draw only `waypoint_drawn()` items
+    (on the path AND placed). Check: `tools/takeoff_marker_check.py`.
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).
