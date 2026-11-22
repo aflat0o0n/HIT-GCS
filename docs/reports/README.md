@@ -9,6 +9,7 @@ clone the repository and double-click a file. On GitHub, open the file and use
 
 | File | What it is |
 | --- | --- |
+| [`swarm-flight-guide.html`](swarm-flight-guide.html) | **Swarm flight guide (simulation).** Step by step with real screenshots: start three simulated copters (SWARM_SITL.bat), connect them in the Swarm window, make them ready, plan each drone's mission on the Plan screen, Upload all, fly, RTL ALL. Troubleshooting and what changes on real drones. |
 | [`hit-gcs-tutorial.html`](hit-gcs-tutorial.html) | **HIT GCS Tutorial.** Basic terms, the screen at a glance, setting up with Mission Planner (simulation and real aircraft), connecting a VTOL or Copter, adding waypoints, and flying the mission step by step. There is a VTOL / Copter switch for the flight steps, plus troubleshooting. |
 | [`sitl-flight-test-report.html`](sitl-flight-test-report.html) | **SITL flight test: VTOL and Copter interfaces.** A full sortie per airframe on ArduPilot 4.7.2 SITL, flown twice each (VTOL 27/27, Copter 32/32), with tracks, altitude fidelity and a flight 1 vs flight 2 comparison. |
 | [`swarm-report.html`](swarm-report.html) | **Swarm: how it works, and every screen.** How the Swarm window flies several drones (four diagrams), how to operate it, an annotated tour of all 14 sections and a drone card, the window in each state, every screen and section built on dev+copter, and the 27/27 three-drone SITL test results. |

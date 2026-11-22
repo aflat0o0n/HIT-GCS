@@ -58,6 +58,10 @@ firmware mode numbers.
 
 ## Try it on your PC with simulated drones
 
+A step-by-step guide with screenshots of the whole flight (connect, readiness, plan, upload,
+fly, land) is in [`reports/swarm-flight-guide.html`](../reports/swarm-flight-guide.html).
+
+
 No drones needed. On Windows, double-click **`SWARM_SITL.bat`** in the repository
 folder, or run from a command prompt there:
 

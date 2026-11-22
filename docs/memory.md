@@ -100,6 +100,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Mesh link (design) | https://claude.ai/artifact/UbBQeN6smFhC1Pba7ci6g9 | `design/mesh-link.md` |
 | Swarm report (how it works + every screen) | https://claude.ai/artifact/VWcoAdjMgKXj1rgaUo8PsA | `reports/swarm-report.html` |
 | Swarm flight over ESP-NOW (2 drones, 21/21) | https://claude.ai/artifact/GESovKUgRE2Z1zsCrQ5Z6e | `reports/swarm-esp-now-flight-report.html` |
+| Swarm flight guide, simulation, step by step with screenshots | https://claude.ai/artifact/Ubdz1ANECPHMubwAs8G9ij | `reports/swarm-flight-guide.html` |
 | Swarm missions on the Plan screen (17/17) | https://claude.ai/artifact/Gf9LLccu2y2kyFdob94faC | `reports/swarm-mission-planning-report.html` |
 | Swarm on ESP32 radios, 3-drone simulation (23/23) | https://claude.ai/artifact/665USUj4RryfGA13MbWWqP | `reports/swarm-esp32-simulation-report.html` |
 | Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
