@@ -179,6 +179,46 @@ Switch to **Auto** mode (see [Flight control](flight-control.md)) — or use the
 
 ---
 
+## Swarm missions: one mission per drone
+
+When the **Swarm** window has drones, the Plan screen's mission list gets a
+**MISSION FOR** row: **This vehicle** (the header connection, exactly as
+before) and one chip per drone, in its Swarm colour.
+
+1. Click **Drone 1** and plan its route as usual: click the map, edit the
+   table. New waypoints start at that drone's **height layer**.
+2. Click **Drone 2**. The table and map switch to drone 2's mission; the
+   other drones' routes stay on the map, faint, in their colours, with a
+   live marker for each drone (D1, D2 ...).
+3. **Write / Read / Clear on Vehicle** act on the selected drone, through the
+   Swarm window's link (one ESP32-S3 port is enough).
+4. **Upload all** writes every drone's mission, one drone after another, with
+   progress per drone. A drone that fails (link lost, refused) does not stop
+   the others; send it again.
+
+Each chip shows its state: **✓** written to the drone, **●** changed since
+the last write, **–** no mission yet, or the progress of a transfer.
+
+### Automatic spacing between drones
+
+| Button | What it does |
+| --- | --- |
+| **Height layers** | Puts every drone's mission on its own height: the Swarm window's takeoff height (lowest ID) plus one step per drone. The step is never less than the vertical separation limit + 1 m. The height profile of each mission is kept; landing and RTL items are not moved. |
+| **Copy route to others** | Copies the selected drone's route to the other drones. Each copy moves sideways (to the right of the direction of travel) by 1.5 × the horizontal separation limit, at least 15 m, per drone, and onto its own height layer. |
+| **Check spacing** | Finds every place where two drones' routes, including their climbs from their take-off spots, come closer than the Swarm window's horizontal **and** vertical limits. Routes are compared as paths, not in time. |
+
+**Write** and **Upload all** run the checks first:
+* a mission without a takeoff gets one at its start (a copter cannot start
+  AUTO from the ground without one);
+* if routes come too close, a dialog lists them and offers **Fix with height
+  layers**, **Write anyway** or **Cancel**. Routes that meet near take-off
+  spots cannot be fixed by heights: place the drones further apart.
+
+To fly: Swarm window → **Apply fail-safe** and RTL altitudes → **Guided** →
+**Arm** → **Auto**. A drone armed on the ground starts its mission, takeoff
+included, without the throttle being raised (the GCS sends Mission
+Planner's *Start Mission* command).
+
 ## Mission files
 
 Missions can be saved to and loaded from disk:

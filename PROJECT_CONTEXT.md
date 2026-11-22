@@ -846,6 +846,16 @@ Two layers:
   confirmation, never disarms an airborne drone, and staggers altitudes over the whole
   selection. Alarms clear only after `ALARM_HOLD_S` (3 s) clear.
 
+**Swarm missions on the Plan screen** (`GCS_Project/swarm_plan.py`): `SwarmPlanBar` sits in the
+Plan screen's mission list when the Swarm window has drones. One mission per drone
+(`missions[sysid]`; the drone being edited lives in the Plan screen's own `waypoints`);
+`MissionPlannerWindow._swarm_drone()` routes Write / Read / Clear on Vehicle / map clicks to
+the bar, which uses `SwarmEngine.mission_upload / mission_download / mission_clear` on a
+`MissionJob` thread (one drone after another). Pure helpers (no Qt): `layer_alts`,
+`shift_to_layer`, `copy_route`, `ensure_takeoff`, `route_3d`, `check_spacing`. Overlay JS
+(`OVERLAY_JS`) draws the other drones' routes and live positions and recolours the active
+markers. Test: `tools/swarm_plan_check.py`.
+
 Acceptance test: `tools/swarm_check.py` (three ArduCopter SITL drones, 27 checks).
 
 ---

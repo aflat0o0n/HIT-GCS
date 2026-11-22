@@ -54,8 +54,18 @@ event log now separates "accepted", "done - reply lost on the radio", "refused
 by the drone (FAILED): <reason>" and "FAILED - no reply ... did not happen".
 Test: `tools/swarm_ack_check.py` (8/8, drops chosen messages on purpose).
 
-**Suggested next work (only when asked):** Swarm phase 3: per-drone mission upload from
-the Swarm window, survey-area split, then formation flight. Also open: a Copter
+**Built 2026-11-22: swarm missions on the Plan screen.** `GCS_Project/swarm_plan.py`
+(SwarmPlanBar, geometry helpers) + small hooks in `MissionPlannerWindow`
+(`_swarm_drone()`; Write/Read/Clear/clicks/append/on_mission_downloaded route to
+the bar when a drone chip is selected). Engine: `SwarmEngine.mission_upload /
+mission_download / mission_clear` (retrying, per-drone lock) and
+`mission_start` (MAV_CMD_MISSION_START). Test: `tools/swarm_plan_check.py` 17/17.
+Lesson: an armed copter on the ground in AUTO waits for the pilot's throttle
+before the mission takeoff and disarms after ~10 s; Swarm **Auto** on a grounded,
+armed drone therefore sends MISSION_START (Mission Planner's Start Mission).
+
+**Suggested next work (only when asked):** Swarm phase 3 remainder: survey-area split (one polygon shared between drones), battery /
+radio-range checks before upload, saving a swarm plan file; then formation flight. Also open: a Copter
 fail-safe settings page, and airframe checks on the Plan screen (§5).
 
 **Session housekeeping.**
@@ -82,6 +92,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Mesh link (design) | https://claude.ai/artifact/UbBQeN6smFhC1Pba7ci6g9 | `design/mesh-link.md` |
 | Swarm report (how it works + every screen) | https://claude.ai/artifact/VWcoAdjMgKXj1rgaUo8PsA | `reports/swarm-report.html` |
 | Swarm flight over ESP-NOW (2 drones, 21/21) | https://claude.ai/artifact/GESovKUgRE2Z1zsCrQ5Z6e | `reports/swarm-esp-now-flight-report.html` |
+| Swarm missions on the Plan screen (17/17) | https://claude.ai/artifact/Gf9LLccu2y2kyFdob94faC | `reports/swarm-mission-planning-report.html` |
 | Swarm on ESP32 radios, 3-drone simulation (23/23) | https://claude.ai/artifact/665USUj4RryfGA13MbWWqP | `reports/swarm-esp32-simulation-report.html` |
 | Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
 
@@ -123,6 +134,7 @@ Test results at the time of writing:
   firmware.ardupilot.org/Tools/MissionPlanner/sitl/CopterStable/, saved as ArduCopter.exe).
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
+- `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).
 - `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
 - `tools/swarm_mission_flight.py`: 21/21 (two drones, missions, one emulated ESP-NOW serial link, 2 % loss).
 - `tools/button_audit.py` phase A: 75 buttons, 0 errors.

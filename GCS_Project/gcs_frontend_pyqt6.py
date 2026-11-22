@@ -5018,6 +5018,12 @@ class MissionPlannerWindow(QMainWindow):
         tools.addWidget(_bar_button("...", self.browse_file))
         tools.addWidget(_bar_button("Load Mission", self.load_mission_file))
         tools.addWidget(_bar_button("Save Mission", self.save_mission_file))
+        # Swarm: one mission per drone (swarm_plan.py). The bar stays hidden
+        # until the Swarm window has drones; "This vehicle" is the header
+        # connection, exactly as before.
+        from swarm_plan import SwarmPlanBar
+        self.swarm_bar = SwarmPlanBar(self)
+        dock.addWidget(self.swarm_bar)
         dock.addLayout(tools)
 
         self.wp_table = WaypointTable(0, len(self.WP_COLUMNS))
@@ -5299,6 +5305,9 @@ class MissionPlannerWindow(QMainWindow):
         if ok:
             # _place_panel ran long before there was a page to tell.
             self._place_panel()
+            bar = getattr(self, "swarm_bar", None)
+            if bar is not None:
+                bar.on_map_loaded()
         if ok and self.waypoints:
             self._redraw_markers()
         # if the drone position was known before the map loaded, draw and
@@ -5456,9 +5465,16 @@ class MissionPlannerWindow(QMainWindow):
         self.status_label.setText("Set-home command sent to the vehicle")
         main.log_message(f"Set home requested: {lat:.7f}, {lon:.7f}, {alt:.2f} m", "warning")
 
+    def _swarm_drone(self):
+        """The swarm drone being planned, or None for the header vehicle."""
+        bar = getattr(self, "swarm_bar", None)
+        return bar.active if bar is not None else None
+
     def _sync_to_data_map(self):
         """Mirror the current mission waypoints onto the main Data map, so
         the same waypoints show on both screens."""
+        if self._swarm_drone() is not None:
+            return          # the Data map shows the header vehicle's mission
         main = getattr(self, "main_app", None)
         if main is not None:
             main.show_mission_waypoints(self.waypoints)
@@ -5510,6 +5526,9 @@ class MissionPlannerWindow(QMainWindow):
                                source="picked on map")
                 self.status_label.setText(
                     "Home proposed - press Set Home on Vehicle to apply it")
+            elif self._swarm_drone() is not None:
+                self.add_waypoint(data["clickLat"], data["clickLon"],
+                                  alt=self.swarm_bar.default_alt())
             else:
                 self.add_waypoint(data["clickLat"], data["clickLon"])
         # waypoint dragged -> update its coordinates (marker already moved)
@@ -5562,6 +5581,16 @@ class MissionPlannerWindow(QMainWindow):
                     f"to place it (Write to apply)")
             return
         main = getattr(self, "main_app", None)
+        drone = self._swarm_drone()
+        spot = self.swarm_bar.homes().get(drone) if drone is not None else None
+        if spot is not None:
+            # A swarm drone's plan starts at that drone, on its height layer.
+            self.add_waypoint(spot[0], spot[1], alt=self.swarm_bar.default_alt())
+            self.wp_table.selectRow(0)
+            self.status_label.setText(
+                f"First waypoint added at drone {drone} - drag its marker "
+                "to place it (Write to apply)")
+            return
         if self.home is not None:
             lat, lon = self.home["lat"], self.home["lon"]
         elif main is not None and getattr(main, "drone_lat", None) is not None:
@@ -6052,6 +6081,9 @@ class MissionPlannerWindow(QMainWindow):
         from both maps. This is what removes the waypoints from the Data
         screen: that map mirrors the mission the VEHICLE holds, not the plan
         being edited here."""
+        if self._swarm_drone() is not None:
+            self.swarm_bar.clear_active()
+            return
         mav_thread = self.main_app.mav_thread
         if mav_thread is None:
             self.status_label.setText("Not connected - cannot clear the vehicle mission")
@@ -6076,6 +6108,10 @@ class MissionPlannerWindow(QMainWindow):
         """Vehicle answered the erase. Only wipe the maps if it ACCEPTED -
         a rejected clear leaves the mission on board, and a blank map would
         be a lie about what the aircraft would fly."""
+        if accepted and self._swarm_drone() is not None:
+            self.swarm_bar._vehicle_wps = []
+            self.main_app.show_mission_waypoints([])
+            return
         if not accepted:
             self.status_label.setText(
                 "Vehicle did NOT clear its mission - it still holds the old one")
@@ -6089,6 +6125,9 @@ class MissionPlannerWindow(QMainWindow):
 
     # ----- Read / Write mission to the vehicle -------------------------------
     def write_mission(self):
+        if self._swarm_drone() is not None:
+            self.swarm_bar.write_active()       # through the Swarm link
+            return
         mav_thread = self.main_app.mav_thread
         if mav_thread is None:
             self.status_label.setText("Not connected - cannot write")
@@ -6125,6 +6164,9 @@ class MissionPlannerWindow(QMainWindow):
         self._sync_to_data_map()
 
     def read_mission(self):
+        if self._swarm_drone() is not None:
+            self.swarm_bar.read_active()
+            return
         mav_thread = self.main_app.mav_thread
         if mav_thread is None:
             self.status_label.setText("Not connected - cannot read")
@@ -6139,6 +6181,14 @@ class MissionPlannerWindow(QMainWindow):
         self.panel_handle.flag_unread(text)
 
     def on_mission_downloaded(self, waypoints):
+        if self._swarm_drone() is not None:
+            # The header vehicle's mission arrived while a swarm drone is on
+            # screen: keep it for "This vehicle", do not overwrite the drone.
+            self.swarm_bar._vehicle_wps = list(waypoints)
+            self.status_label.setText(
+                f"{len(waypoints)} waypoint(s) read from the header vehicle "
+                "(select This vehicle to see them)")
+            return
         self.waypoints = waypoints
         self._refresh_wp_table()
         self._redraw_markers()

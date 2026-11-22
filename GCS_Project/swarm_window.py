@@ -729,7 +729,8 @@ class SwarmWindow(QMainWindow):
                 ("Takeoff", lambda: self.group("takeoff"), "Guided takeoff, staggered altitudes"),
                 ("Guided", lambda: self.group("guided"), "Switch the selected drones to Guided"),
                 ("Hold", lambda: self.group("hold"), "Copter: Brake  /  VTOL: QLoiter"),
-                ("Auto", lambda: self.group("auto"), "Fly the mission already on each drone"),
+                ("Auto", lambda: self.group("auto"), "Fly the mission already on each drone. A drone armed on the "
+                 "ground starts its mission, takeoff included (no throttle needed)"),
                 ("Disarm", lambda: self.group("disarm"), "Only drones on the ground")]):
             grid.addWidget(self._btn(text, h, tip=tip), i // 3, i % 3)
         b.addLayout(grid)

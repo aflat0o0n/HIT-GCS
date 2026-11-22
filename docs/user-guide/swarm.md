@@ -82,6 +82,13 @@ GPS settles; wait about 30 s and press Arm again.
 Press **Ctrl+C** in the simulator window to stop all drones. Don't connect the
 GCS header to the same UDP port as the Swarm window.
 
+## Planning missions for the drones
+
+Plan each drone's mission on the **Plan** screen: see
+[Swarm missions](mission-planning.md#swarm-missions-one-mission-per-drone). Then
+**Guided → Arm → Auto** here. **Auto** starts the mission of a drone that is armed on the
+ground, takeoff included, without the throttle being raised.
+
 ## Reading command results in the event log
 
 | Log line | Meaning |
@@ -117,6 +124,11 @@ drones through their own missions at once over one emulated **ESP-NOW** link
 (one ground ESP32 on a serial port, 250-byte packets, 2 % loss), including Hold
 on one drone, one drone flying out of range, and RTL ALL. See
 [Swarm flight over ESP-NOW](../development/swarm-esp-now-flight.md).
+
+[`tools/swarm_plan_check.py`](../../tools/swarm_plan_check.py) plans three drones on the Plan
+screen (map clicks, Copy route, a deliberate crossing, Check spacing, Fix with height layers),
+uploads all three over a lossy shared link, reads each mission back on a separate link, and
+flies them at once on 20 / 25 / 30 m.
 
 [`tools/swarm_esp32_sim.py`](../../tools/swarm_esp32_sim.py) simulates the ESP32 demo kit with
 three drones: an ESP32-S3 at the ground and an ESP32 DevKit per drone, with packet loss

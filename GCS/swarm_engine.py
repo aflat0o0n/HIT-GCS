@@ -31,14 +31,15 @@ New to the swarm:
 
 import collections
 import math
+import queue
 import threading
 import time
 
 from pymavlink import mavutil
 
 from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
-                            describe_heartbeat, is_autopilot_heartbeat,
-                            vehicle_family)
+                            describe_heartbeat, expand_takeoff_legs,
+                            is_autopilot_heartbeat, vehicle_family)
 
 MAV = mavutil.mavlink
 
@@ -278,6 +279,10 @@ class SwarmEngine:
         # Recent STATUSTEXT per drone, so a refused command can carry the
         # drone's own reason ("Arm: Need Position Estimate").
         self._texts = collections.defaultdict(lambda: collections.deque(maxlen=20))
+        # Mission transfers: one at a time per drone, each with its own queue
+        # of the mission messages that drone sends.
+        self._mq = {}
+        self._mlocks = collections.defaultdict(threading.Lock)
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
@@ -360,7 +365,7 @@ class SwarmEngine:
         with self._vlock:
             v = self.vehicles.get(sid)
         if v is None or comp != v["comp"]:
-            if t == "COMMAND_ACK" or t == "PARAM_VALUE":
+            if t in ("COMMAND_ACK", "PARAM_VALUE") or t in self._MISSION_MSGS:
                 pass                       # still route answers below
             else:
                 return
@@ -394,6 +399,10 @@ class SwarmEngine:
             self._fulfil(self._acks, (sid, msg.command), msg.result)
         elif t == "PARAM_VALUE":
             self._fulfil(self._params, (sid, msg.param_id), msg.param_value)
+        if t in self._MISSION_MSGS:
+            q = self._mq.get(sid)
+            if q is not None:
+                q.put(msg)
 
     # Waiters: {key: [(Event, box), ...]}. A LIST per key, because two jobs
     # can wait for the same answer at once (two readiness checks reading the
@@ -589,7 +598,32 @@ class SwarmEngine:
     def action(self, sysid, kind):
         """'guided' / 'hold' / 'auto' / 'rtl' / 'land' for this airframe."""
         v, _ = self._target(sysid)
+        if kind == "auto" and v.get("armed") and self._on_ground(v):
+            return self.mission_start(sysid)
         return self.set_mode(sysid, ACTIONS[v["interface"]][kind])
+
+    @staticmethod
+    def _on_ground(v):
+        if v.get("landed") is not None and v["landed"] != 0:
+            return v["landed"] == MAV.MAV_LANDED_STATE_ON_GROUND
+        return (v.get("alt_rel") or 0) < 1.0
+
+    def mission_start(self, sysid):
+        """Start the mission on a drone that is armed on the ground.
+
+        Switching an armed copter to AUTO on the ground is not enough: it
+        waits for the pilot to raise the throttle before it runs the
+        mission's takeoff, and with no throttle it disarms itself after a
+        few seconds (seen in SITL: 'Mission: 1 Takeoff', then 'Disarming
+        motors'). With one transmitter for a whole swarm nobody can raise
+        every throttle. MAV_CMD_MISSION_START - Mission Planner's 'Start
+        Mission' - switches to AUTO AND starts the mission, takeoff
+        included. Safe to receive twice (it does not restart a mission
+        that is already running)."""
+        r = self.command_long(sysid, MAV.MAV_CMD_MISSION_START, [0, 0], resends=1)
+        if r["result"] == "TIMEOUT_NO_ACK" and self._confirm(sysid, lambda st: st.get("mode") == "AUTO"):
+            return self._confirmed(r)
+        return r
 
     def arm(self, sysid, on=True):
         # Arming an armed drone (or disarming a disarmed one) is accepted by
@@ -617,6 +651,184 @@ class SwarmEngine:
                 wait=3.0):
             return self._confirmed(r)
         return r
+
+
+    # ------------------------------------------------------------- missions
+    # The MAVLink mission protocol, one drone at a time, addressed by system
+    # ID so the other drones on a shared link ignore it. The drone drives an
+    # upload (it asks for each item), so a lost packet is recovered by asking
+    # again: the GCS resends MISSION_COUNT until the first request comes, and
+    # answers every request, repeats included. A download asks for each item
+    # itself and retries the ones that do not arrive.
+    _MISSION_MSGS = ("MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK",
+                     "MISSION_COUNT", "MISSION_ITEM_INT", "MISSION_ITEM")
+    MISSION_TRIES = 6           # per step, on a lossy link
+    MISSION_STEP_S = 1.5        # wait per try
+
+    def _mission_open(self, sysid):
+        lock = self._mlocks[sysid]
+        if not lock.acquire(timeout=1):
+            raise ValueError(f"Drone {sysid}: another mission transfer is running")
+        q = queue.Queue()
+        self._mq[sysid] = q
+        return lock, q
+
+    def _mission_close(self, sysid, lock):
+        self._mq.pop(sysid, None)
+        lock.release()
+
+    @staticmethod
+    def _qget(q, types, timeout, seq=None):
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            try:
+                m = q.get(timeout=left)
+            except queue.Empty:
+                return None
+            if m.get_type() in types and (seq is None or getattr(m, "seq", None) == seq):
+                return m
+
+    def mission_upload(self, sysid, waypoints, on_progress=None):
+        """Write a mission to one drone. waypoints: the Plan screen's list
+        ({lat, lon, alt, command, frame, param1..4}). Item 0 is the home
+        placeholder ArduPilot expects; positioned takeoffs get their leg, as
+        on the single-vehicle Write. Returns {accepted, result, items}."""
+        v, lk = self._target(sysid)
+        wps = expand_takeoff_legs(list(waypoints))
+        items = [dict(lat=0, lon=0, alt=0, command=MAV.MAV_CMD_NAV_WAYPOINT,
+                      frame=MAV.MAV_FRAME_GLOBAL, param1=0, param2=0, param3=0, param4=0)]
+        for wp in wps:
+            items.append(dict(lat=wp["lat"], lon=wp["lon"], alt=wp["alt"],
+                              command=int(wp.get("command", MAV.MAV_CMD_NAV_WAYPOINT)),
+                              frame=int(wp.get("frame", MAV.MAV_FRAME_GLOBAL_RELATIVE_ALT)),
+                              param1=float(wp.get("param1", 0) or 0),
+                              param2=float(wp.get("param2", 0) or 0),
+                              param3=float(wp.get("param3", 0) or 0),
+                              param4=float(wp.get("param4", 0) or 0)))
+        comp = v["comp"]
+        lock, q = self._mission_open(sysid)
+        try:
+            def send_count():
+                lk.send(lambda mav: mav.mission_count_send(sysid, comp, len(items), 0))
+
+            def send_item(seq):
+                it = items[seq]
+                lk.send(lambda mav: mav.mission_item_int_send(
+                    sysid, comp, seq, it["frame"], it["command"], 1 if seq == 0 else 0, 1,
+                    it["param1"], it["param2"], it["param3"], it["param4"],
+                    int(round(it["lat"] * 1e7)), int(round(it["lon"] * 1e7)), float(it["alt"]), 0))
+            send_count()
+            started = False
+            last = None
+            misses = 0
+            done = 0
+            deadline = time.time() + 30 + 2.0 * len(items)
+            while time.time() < deadline:
+                m = self._qget(q, ("MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK"),
+                               self.MISSION_STEP_S)
+                if m is None:
+                    misses += 1
+                    if misses > self.MISSION_TRIES * 2:
+                        break
+                    if not started:
+                        send_count()            # the count (or the first request) was lost
+                    elif last is not None:
+                        send_item(last)         # our item was lost; the drone will ask again too
+                    continue
+                misses = 0
+                if m.get_type() == "MISSION_ACK":
+                    if getattr(m, "mission_type", 0) not in (0, None):
+                        continue
+                    if m.type == MAV.MAV_MISSION_ACCEPTED and done < len(items) - 1:
+                        continue                # a stale ACK from an earlier transfer
+                    entry = MAV.enums["MAV_MISSION_RESULT"].get(m.type)
+                    name = entry.name.replace("MAV_MISSION_", "") if entry else str(m.type)
+                    out = {"accepted": m.type == MAV.MAV_MISSION_ACCEPTED, "result": name,
+                           "items": len(items) - 1}
+                    if not out["accepted"]:
+                        why = self._reason_since(sysid, time.time() - 3)
+                        if why:
+                            out["reason"] = why
+                    return out
+                seq = m.seq
+                if seq >= len(items):
+                    continue
+                started = True
+                send_item(seq)
+                last = seq
+                if seq > done:
+                    done = seq
+                    if on_progress:
+                        on_progress(seq, len(items) - 1)
+            return {"accepted": False, "result": "TIMEOUT", "items": len(items) - 1,
+                    "reason": "no answer from the drone" if not started else
+                    f"stopped after item {done} of {len(items) - 1}"}
+        finally:
+            self._mission_close(sysid, lock)
+
+    def mission_download(self, sysid, on_progress=None):
+        """Read one drone's mission. Returns {accepted, result, waypoints}
+        with the home item removed, in the Plan screen's format."""
+        v, lk = self._target(sysid)
+        comp = v["comp"]
+        lock, q = self._mission_open(sysid)
+        try:
+            count = None
+            for _ in range(self.MISSION_TRIES):
+                lk.send(lambda mav: mav.mission_request_list_send(sysid, comp, 0))
+                m = self._qget(q, ("MISSION_COUNT",), self.MISSION_STEP_S)
+                if m is not None:
+                    count = m.count
+                    break
+            if count is None:
+                return {"accepted": False, "result": "TIMEOUT", "waypoints": [],
+                        "reason": "no mission count from the drone"}
+            items = []
+            for seq in range(count):
+                got = None
+                for _ in range(self.MISSION_TRIES):
+                    lk.send(lambda mav, s=seq: mav.mission_request_int_send(sysid, comp, s, 0))
+                    got = self._qget(q, ("MISSION_ITEM_INT", "MISSION_ITEM"), self.MISSION_STEP_S, seq=seq)
+                    if got is not None:
+                        break
+                if got is None:
+                    return {"accepted": False, "result": "TIMEOUT", "waypoints": [],
+                            "reason": f"item {seq} of {count} never arrived"}
+                is_int = got.get_type() == "MISSION_ITEM_INT"
+                items.append({"seq": seq, "command": int(got.command), "frame": int(got.frame),
+                              "param1": float(got.param1), "param2": float(got.param2),
+                              "param3": float(got.param3), "param4": float(got.param4),
+                              "lat": got.x / 1e7 if is_int else got.x,
+                              "lon": got.y / 1e7 if is_int else got.y, "alt": float(got.z)})
+                if on_progress:
+                    on_progress(seq + 1, count)
+            lk.send(lambda mav: mav.mission_ack_send(sysid, comp, MAV.MAV_MISSION_ACCEPTED, 0))
+            wps = [{k: it[k] for k in ("lat", "lon", "alt", "command", "frame",
+                                       "param1", "param2", "param3", "param4")}
+                   for it in items if it["seq"] != 0]
+            return {"accepted": True, "result": "OK", "waypoints": wps}
+        finally:
+            self._mission_close(sysid, lock)
+
+    def mission_clear(self, sysid):
+        v, lk = self._target(sysid)
+        comp = v["comp"]
+        lock, q = self._mission_open(sysid)
+        try:
+            for _ in range(self.MISSION_TRIES):
+                lk.send(lambda mav: mav.mission_clear_all_send(sysid, comp, 0))
+                m = self._qget(q, ("MISSION_ACK",), self.MISSION_STEP_S)
+                if m is not None:
+                    ok = m.type == MAV.MAV_MISSION_ACCEPTED
+                    entry = MAV.enums["MAV_MISSION_RESULT"].get(m.type)
+                    return {"accepted": ok, "result": entry.name.replace("MAV_MISSION_", "")
+                            if entry else str(m.type)}
+            return {"accepted": False, "result": "TIMEOUT", "reason": "no answer from the drone"}
+        finally:
+            self._mission_close(sysid, lock)
 
     # ----------------------------------------------------------- parameters
     def param_get(self, sysid, name, timeout=4.5):
