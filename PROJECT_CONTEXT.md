@@ -840,8 +840,8 @@ Two layers:
   VS, GS, Home, Batt, Volts, GPS, HDOP, EKF, Thr); map in the centre (`SWARM_JS`, one
   marker per drone, alarm banner, a Fit-all button on the map); control panel on the right (selected-drone
   commands, RTL/LAND ALL, safety limits, return altitudes, readiness table, alarms);
-  event log at the bottom. The three columns sit in `hsplit` and the log in `vsplit`
-  (QSplitters): the map has the only stretch, side panels start at `SIDE_SHARE` of the
+  event log under the map only (side panels run full height). The three columns sit in
+  `hsplit`; the middle one is `vsplit` (map over log) (QSplitters): the map has the only stretch, side panels start at `SIDE_SHARE` of the
   width within `SIDE_MIN`..`SIDE_MAX` (`_fit_panels()`, once at first show), and the
   operator can drag or collapse them. Keep fixed widths out of the panels: with
   `QT_SCALE_FACTOR` 1.2 on top of Windows display scaling, a 1920 px screen is only

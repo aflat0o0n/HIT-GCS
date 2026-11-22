@@ -250,7 +250,8 @@ Test results at the time of writing:
     wide: two fixed 330 px side panels and a fixed 130 px log left the map
     small. The panels are now QSplitters sized as a share of the width, and
     the map's buttons (zoom, Fit all drones, download, street/satellite) are
-    one column at the top right. Test layouts at 1280×680.
+    one column at the top right. The event log sits under the map only (side panels
+    full height), at the operator's request. Test layouts at 1280×680.
   - the mouse wheel used to change Swarm number boxes while the operator
     scrolled the panel (seen on Windows: separation 10 -> 82 m, RTL 30 -> 139 m).
     `SafeSpin` / `SafeCombo` take the wheel only after a click. The window's

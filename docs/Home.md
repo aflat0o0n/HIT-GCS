@@ -14,8 +14,11 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 ### Overview
 - [Reports and tutorial (HTML)](reports/README.md) — the operator tutorial and
   the SITL test reports, as self-contained pages that open offline.
-- [Swarm (user guide)](user-guide/swarm.md) — the Swarm window: links, fleet list,
-  group commands, readiness, safety limits.
+- [Swarm (user guide)](user-guide/swarm.md) — the Swarm window (copters only): links,
+  fleet list, group commands, readiness, safety limits.
+- [Swarm flight, step by step](user-guide/swarm-flight-guide.md) — a whole three-drone
+  flight in simulation with screenshots: connect, readiness, plan each drone's mission,
+  upload all, fly, land.
 - [Swarm control design](design/swarm-flow.md) — proposed multi-drone flowcharts
   (not built yet): sortie, architecture, fleet join, group commands, formation, safety.
 - [Mesh link design](design/mesh-link.md) — how one shared radio network carries
@@ -42,7 +45,9 @@ For how the pieces fit together, read the **[Architecture overview](architecture
 - [Flight control](user-guide/flight-control.md) — arm, modes, takeoff, go-to, RTL,
   land, VTOL transition, and safety checks.
 - [Mission planning](user-guide/mission-planning.md) — waypoints, upload / download,
-  and mission files.
+  mission files, and swarm missions (one per drone, automatic spacing).
+- [Swarm flight, step by step](user-guide/swarm-flight-guide.md) — simulation walkthrough
+  with screenshots.
 - [Parameters](user-guide/parameters.md) — read, filter, edit, and write vehicle
   parameters.
 - [Settings & Fail Safe](user-guide/settings-failsafe.md) — the Settings popup and

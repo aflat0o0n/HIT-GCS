@@ -48,7 +48,7 @@ ALARM_HOLD_S = 3.0          # an alarm clears only after this long clear
 # Side panels: a share of the window width, within these limits (logical
 # px). The map takes everything else, and grows when the window does.
 SIDE_SHARE, SIDE_MIN, SIDE_MAX = 0.2, 250, 330
-LOG_HEIGHT = 84            # the event log's starting height; drag to resize
+LOG_HEIGHT = 130           # the event log's starting height (under the map); drag to resize
 BTN_H, FIELD_H = 24, 22    # compact controls: more of the panel fits without scrolling
 
 
@@ -567,7 +567,10 @@ class SwarmWindow(QMainWindow):
 
         # Fleet | map | controls in a splitter: the map takes all the spare
         # width, and the operator can drag a handle to resize a side panel
-        # or collapse it to give the map the whole window.
+        # or collapse it to give the map the whole window. The event log
+        # sits UNDER THE MAP only, so the fleet cards and the controls run
+        # the full height of the window (more cards and more controls in
+        # view without scrolling).
         self.hsplit = QSplitter(Qt.Orientation.Horizontal)
         self.hsplit.setHandleWidth(6)
         self.hsplit.setChildrenCollapsible(True)
@@ -586,15 +589,10 @@ class SwarmWindow(QMainWindow):
         self.map_view = QWebEngineView()
         self.map_view.setHtml(g.build_map_html())
         self.map_view.loadFinished.connect(self._on_map_loaded)
-        self.map_view.setMinimumSize(320, 240)
+        self.map_view.setMinimumSize(320, 200)
         centre.addWidget(self.map_view, stretch=1)
         cw = QWidget()
         cw.setLayout(centre)
-        self.hsplit.addWidget(cw)
-        self.hsplit.addWidget(self._build_control_panel())
-        self.hsplit.setCollapsible(1, False)        # never collapse the map
-        for i, k in enumerate((0, 1, 0)):
-            self.hsplit.setStretchFactor(i, k)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -603,16 +601,23 @@ class SwarmWindow(QMainWindow):
         self.log.setStyleSheet(f"QPlainTextEdit {{ background:{g.PANEL}; color:{g.TEXT};"
                                f" border:1px solid {g.PANEL_EDGE}; border-radius:6px;"
                                f" font-family:monospace; font-size:11.5px; }}")
-        # Main area over a short event log; drag the handle to see more.
+        # Map over the event log, in the middle column only; drag the handle
+        # between them to see more of either.
         self.vsplit = QSplitter(Qt.Orientation.Vertical)
         self.vsplit.setHandleWidth(6)
         self.vsplit.setStyleSheet(self._splitter_css())
-        self.vsplit.addWidget(self.hsplit)
+        self.vsplit.addWidget(cw)
         self.vsplit.addWidget(self.log)
         self.vsplit.setCollapsible(0, False)
         self.vsplit.setStretchFactor(0, 1)
         self.vsplit.setStretchFactor(1, 0)
-        root.addWidget(self.vsplit, stretch=1)
+
+        self.hsplit.addWidget(self.vsplit)
+        self.hsplit.addWidget(self._build_control_panel())
+        self.hsplit.setCollapsible(1, False)        # never collapse the map
+        for i, k in enumerate((0, 1, 0)):
+            self.hsplit.setStretchFactor(i, k)
+        root.addWidget(self.hsplit, stretch=1)
         self._sized = False
         self._log("Swarm ready. Add a link; each drone appears when its flight "
                   "controller's heartbeat arrives.", "info")
@@ -699,6 +704,7 @@ class SwarmWindow(QMainWindow):
         lay.addWidget(self.sel_label)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setStyleSheet(f"QScrollArea {{ background:{g.BG}; border:none; }}")
         holder = QWidget()
         self.cards_lay = QVBoxLayout(holder)

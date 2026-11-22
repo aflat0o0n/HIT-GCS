@@ -48,9 +48,9 @@ fleet stays supervised.
 | **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
 | **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
 | **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout and low-battery warning. A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
-| **Event log (bottom)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
+| **Event log (under the map)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
 
-The window fits any screen size. The map takes all the spare space; the fleet panel and the control panel each take about a fifth of the width (250–330 px). Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap above the event log to make the log taller.
+The window fits any screen size. The fleet panel (left) and the control panel (right) run the full height of the window, each about a fifth of the width (250–330 px). The map takes the rest of the width, with the event log under it. Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap between the map and the event log to see more of either.
 
 Hold means **Brake** (stop and hold position). RTL means **RTL**. Each command
 uses that drone's own
@@ -59,7 +59,7 @@ firmware mode numbers.
 ## Try it on your PC with simulated drones
 
 A step-by-step guide with screenshots of the whole flight (connect, readiness, plan, upload,
-fly, land) is in [`reports/swarm-flight-guide.html`](../reports/swarm-flight-guide.html).
+fly, land): [Swarm flight, step by step](swarm-flight-guide.md).
 
 
 No drones needed. On Windows, double-click **`SWARM_SITL.bat`** in the repository
