@@ -197,7 +197,8 @@ climbs where it stands. It stays in the table but is not drawn on the map.
 
 | What you see | What to do |
 | --- | --- |
-| Two drones are on, but only **one** card appears (or one Arm arms both) | They share a system ID. The card turns **ID CONFLICT** within seconds and commands are blocked. Give each drone its own `MAV_SYSID` (1, 2, 3), reboot it, then remove the link and add it again. |
+| Two drones are on, but only **one** card appears (or one Arm arms both) | They share a system ID. The card turns **ID CONFLICT** within seconds and commands are blocked. Power only one of them, remove the link and add it again, tick it and press **Set ID** (SWARM READINESS). Repeat for each drone. See [Renumber the drones with Set ID](swarm.md#renumber-the-drones-with-set-id). |
+| The log says a drone's flight controller **RESTARTED** | It rebooted by itself (a brown-out, a loose power lead, or a software fault). Don't fly it. Check its power, and power an ESP32 from the BEC rather than the FC's 5 V pin. See [When a drone restarts by itself](swarm.md#when-a-drone-restarts-by-itself). |
 | No drones appear in the Swarm window | Check the simulator window says "3 drones running". Don't connect the header (CONNECT) to UDP 14550, and don't add the same port twice: only one program can use it. Allow ArduCopter.exe through the firewall. |
 | Arm refused: "Need Position Estimate" | GPS and EKF are still settling. Wait about 30 s after the drones appear, then press Arm again. |
 | Armed, but drones disarm before Auto | An armed drone on the ground disarms itself after about 10 s. Press Auto soon after Arm. |
@@ -212,7 +213,8 @@ climbs where it stands. It stays in the table but is not drawn on the map.
 - **Step 3:** add a **Serial** link on the ESP32-S3's COM port (or your
   radio's) instead of UDP 14550. The drones appear the same way.
 - **Before the flight:**
-  - give every drone its own system ID (`MAV_SYSID` 1, 2, 3);
+  - give every drone its own system ID (`MAV_SYSID` 1, 2, 3). Use **Set ID** with one drone
+    powered at a time;
   - place the drones at least 15 m apart;
   - set a geofence on each drone (Parameter screen) inside your radio's range;
   - do the props-off range test first.

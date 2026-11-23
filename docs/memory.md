@@ -144,6 +144,7 @@ Test results at the time of writing:
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
+- `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
 - `tools/swarm_radio_diag_check.py`: 8/8 (FC silent vs radio lost, GCS-ID 254 warning, Apply fail-safe keeps the link, stuck serial port).
 - `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).
@@ -273,6 +274,18 @@ Test results at the time of writing:
     > 1.5/s, same packet number with different payload, packet counter jumping backwards (exact
     repeats ignored). Drones booted together count in lockstep, so the counter alone is not
     enough. Removing a link clears its conflicts. Check: `tools/swarm_dup_id_check.py` (7/7).
+    Compare only within a burst: after > `SEQ_GAP_S` (0.7 s) of silence the comparison restarts,
+    or a drone back from out of range is flagged (seen in swarm_esp32_sim).
+  - same bench, later: one FC rebooting every ~33 s, unnoticed (same ID, card carried on).
+    Now `_check_uptime` watches time_boot_ms (restart = stays > 3 s lower for 3 msgs / 1.5 s,
+    so two clocks on one ID don't count), logs RESTARTED, alarms on 2 in 5 min, flags WDG /
+    Internal errors texts. A restarted FC forgets SET_MESSAGE_INTERVAL: heartbeats with no
+    time-stamped telemetry for 4 s -> streams re-requested (else its card froze).
+  - Set ID (`SwarmEngine.set_system_id`, button in SWARM READINESS): refused on conflict /
+    armed / ID in use. ArduPilot 4.7 SITL applies MAV_SYSID at once and answers PARAM_VALUE
+    under the NEW ID (waits on both keys); older firmware answers under the old ID -> reboot
+    (MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, untested: no pre-4.7 SITL here). SITL 'reboot' just
+    exits, so tests power-cycle the process instead (no -w / --sysid so params persist).
   - real hardware (2026-11-23, ESP32 bridge on COM3): drone LOST while the link still carried
     ~3 msg/s = the two ESP32s' heartbeats (system 254 / comp 68 ground, system 1 / comp 68
     air). So the FC stopped reaching its air ESP32 (wiring / baud / power), not the radio

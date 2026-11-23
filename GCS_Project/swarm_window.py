@@ -28,7 +28,7 @@ import time
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -828,6 +828,9 @@ class SwarmWindow(QMainWindow):
         r.addWidget(self._btn("Check", self.check_readiness, tip="Read each drone's swarm parameters"))
         r.addWidget(self._btn("Apply fail-safe", self.apply_failsafe,
                               tip="Let each drone hear this GCS (ID 254) and turn on its GCS-loss fail-safe"))
+        r.addWidget(self._btn("Set ID", self.set_system_id,
+                              tip="Give the ONE ticked drone a new system ID (MAV_SYSID). "
+                                  "Refused while two drones share its ID"))
         b.addLayout(r)
         self.ready_note = QLabel("")
         self.ready_note.setWordWrap(True)
@@ -927,6 +930,16 @@ class SwarmWindow(QMainWindow):
                 self.cards_lay.insertWidget(pos, card)
                 self.empty.hide()
             self.cards[sid].update_from(v)
+        # A drone renumbered with Set ID is gone under its old ID.
+        for sid in [s for s in self.cards if s not in {v["sysid"] for v in vs}]:
+            card = self.cards.pop(sid)
+            self.cards_lay.removeWidget(card)
+            card.deleteLater()
+            self.readiness.pop(sid, None)
+            if self.focus_id == sid:
+                self.focus_id = None
+        if not self.cards:
+            self.empty.show()
         self.fleet_count.setText(f"{len(vs)} drone{'' if len(vs) == 1 else 's'}")
         self._update_selection_label()
 
@@ -1202,6 +1215,47 @@ class SwarmWindow(QMainWindow):
                   + ", ".join(str(v["sysid"]) for v in vs), "info")
         for v in vs:
             self.thread.submit("failsafe", v["sysid"], "Fail-safe", apply, v["sysid"])
+
+    def set_system_id(self):
+        ticked = [v for v in self.snap["vehicles"]
+                  if v["sysid"] in self.cards and self.cards[v["sysid"]].check.isChecked()]
+        if len(ticked) != 1:
+            self._log("Set ID: tick exactly ONE drone (the one to renumber)", "warning")
+            return
+        v = ticked[0]
+        sid = v["sysid"]
+        if v["link_state"] == "conflict":
+            QMessageBox.warning(
+                self, "Set ID",
+                f"Two flight controllers report system ID {sid}. A new ID sent now would reach "
+                f"both, and both would change.\n\nPower off every drone that uses ID {sid} "
+                f"except ONE, remove the link and add it again (this clears the warning), "
+                f"then press Set ID.")
+            return
+        if v["link_state"] != "ok":
+            self._log(f"Set ID: drone {sid} is not live ({v['link_state']})", "warning")
+            return
+        if v["armed"]:
+            self._log(f"Set ID: disarm drone {sid} first", "warning")
+            return
+        used = {x["sysid"] for x in self.snap["vehicles"]}
+        free = next(i for i in range(1, 251) if i not in used)
+        new_id, ok = QInputDialog.getInt(
+            self, "Set system ID",
+            f"New system ID for drone {sid} (1-250, unused):\n\n"
+            f"It is written to the flight controller (MAV_SYSID, or SYSID_THISMAV on\n"
+            f"older firmware) and saved there. ArduPilot 4.7 and newer change at once;\n"
+            f"older firmware reboots the drone (about 15 s).\n\n"
+            f"Every POWERED drone that uses ID {sid} takes the new ID: keep the others off.",
+            free, 1, 250, 1)
+        if not ok:
+            return
+        if new_id in used:
+            self._log(f"Set ID: ID {new_id} is already used by drone {new_id}", "warning")
+            return
+        self._log(f"Set ID: drone {sid} -> {new_id} ...", "info")
+        self.thread.submit("setid", sid, f"Set system ID {sid} -> {new_id}",
+                           self.thread.engine.set_system_id, sid, new_id)
 
     # ============================================================== results
     def _on_result(self, r):

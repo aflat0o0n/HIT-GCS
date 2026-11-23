@@ -189,6 +189,11 @@ def fleet_alarms(vehicles, cfg, now=None):
             alarms.append({"kind": "conflict", "sysids": (v["sysid"],),
                            "text": f"Drone {v['sysid']}: two aircraft report "
                                    "this system ID - commands blocked"})
+        restarts = [t for t in v.get("restart_times", ()) if now - t < 300]
+        if len(restarts) > 1:
+            alarms.append({"kind": "restart", "sysids": (v["sysid"],),
+                           "text": f"Drone {v['sysid']}: flight controller restarted "
+                                   f"{len(restarts)} times in 5 min - check its power"})
         if (v.get("batt_present") and v.get("batt_pct") is not None
                 and 0 <= v["batt_pct"] < cfg["low_batt_pct"]):
             alarms.append({"kind": "battery", "sysids": (v["sysid"],),
@@ -312,6 +317,14 @@ class SwarmEngine:
         # of the mission messages that drone sends.
         self._mq = {}
         self._mlocks = collections.defaultdict(threading.Lock)
+        # Flight-controller uptime per drone, to catch restarts: see
+        # _check_uptime. And when this GCS itself asked for a reboot.
+        self._uptime = {}
+        self._reboot_asked = {}
+        self._fault_warned = set()
+        # A system ID just given up by Set ID: ignore stray heartbeats under
+        # it for a moment, so the renumbered drone does not reappear twice.
+        self._forgotten = {}
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
@@ -410,6 +423,8 @@ class SwarmEngine:
                                     f"GCS itself stops. Give that device another system ID if its "
                                     f"firmware allows.")
                 return
+            if time.time() < self._forgotten.get(sid, 0):
+                return
             self._on_heartbeat(link, msg, sid, comp)
             self._check_seq(link, msg, sid, comp)
             return
@@ -422,6 +437,10 @@ class SwarmEngine:
                 pass                       # still route answers below
             else:
                 return
+        boot_ms = getattr(msg, "time_boot_ms", None)
+        if boot_ms is not None and v is not None and comp == v["comp"]:
+            v["last_stamped"] = time.time()
+            self._check_uptime(v, boot_ms)
         if t == "GLOBAL_POSITION_INT":
             v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7,
                      alt_rel=msg.relative_alt / 1000.0, alt_amsl=msg.alt / 1000.0,
@@ -448,6 +467,7 @@ class SwarmEngine:
         elif t == "STATUSTEXT":
             self._texts[sid].append((time.time(), msg.text))
             self._event(sid, "vehicle", msg.text)
+            self._check_fault_text(sid, msg.text)
         elif t == "COMMAND_ACK":
             self._fulfil(self._acks, (sid, msg.command), msg.result)
         elif t == "PARAM_VALUE":
@@ -542,15 +562,181 @@ class SwarmEngine:
         self._event(sid, "error",
                     f"Drone {sid}: TWO flight controllers are sending as system ID {sid} on "
                     f"link {link.id} ({why}). They show as one card and a command reaches "
-                    f"both. Commands to {sid} are blocked. Give each drone its own MAV_SYSID "
-                    f"(SYSID_THISMAV before ArduPilot 4.7), reboot it, then remove this link "
-                    f"and add it again.")
+                    f"both. Commands to {sid} are blocked. Give each drone its own ID: power "
+                    f"only ONE of them, remove this link and add it again, tick that drone and "
+                    f"press Set ID (SWARM READINESS). Or set MAV_SYSID (SYSID_THISMAV before "
+                    f"ArduPilot 4.7) on each drone by itself and reboot it.")
 
     # Waiters: {key: [(Event, box), ...]}. A LIST per key, because two jobs
     # can wait for the same answer at once (two readiness checks reading the
     # same parameter of the same drone). With one slot per key the second
     # wait replaced the first, which then timed out: the readiness table
     # showed "not read" for parameters the drone had answered.
+    # A flight controller that restarts by itself (a brown-out, a loose
+    # power lead, a watchdog reset) keeps its system ID, so its card simply
+    # carries on - and the restart went unnoticed. Seen on real hardware:
+    # one drone of three rebooting every ~33 s on the bench. Every
+    # time-stamped message carries the FC's uptime (time_boot_ms); it only
+    # goes back to zero when the FC starts again. Confirmed only when the
+    # uptime stays low for RESTART_CONFIRM messages over RESTART_HOLD_S, so
+    # messages arriving out of order, or two FCs on one ID (two clocks),
+    # are not taken for a restart.
+    RESTART_DROP_MS = 3000
+    RESTART_CONFIRM = 3
+    RESTART_HOLD_S = 1.5
+    RESTART_WINDOW_S = 300.0
+    ASKED_REBOOT_S = 120.0
+
+    def _check_uptime(self, v, boot_ms):
+        sid = v["sysid"]
+        now = time.time()
+        st = self._uptime.get(sid)
+        if st is None:
+            st = self._uptime[sid] = {"hi": boot_ms, "pend": 0, "pend_t": 0.0,
+                                      "armed": v.get("armed")}
+            return
+        if boot_ms >= st["hi"] - self.RESTART_DROP_MS:
+            st["hi"] = max(st["hi"], boot_ms)
+            st["pend"] = 0
+            st["armed"] = v.get("armed")
+            return
+        if st["pend"] == 0:
+            st["pend_t"] = now
+        st["pend"] += 1
+        if (st["pend"] < self.RESTART_CONFIRM or now - st["pend_t"] < self.RESTART_HOLD_S
+                or v.get("conflict")):
+            return
+        was_s, was_armed = st["hi"] / 1000.0, st["armed"]
+        st.update(hi=boot_ms, pend=0, armed=v.get("armed"))
+        self._on_restart(v, was_s, was_armed)
+
+    def _on_restart(self, v, was_s, was_armed):
+        sid = v["sysid"]
+        now = time.time()
+        ran = f"{was_s / 60:.0f} min" if was_s >= 120 else f"{was_s:.0f} s"
+        if now - self._reboot_asked.get(sid, 0) < self.ASKED_REBOOT_S:
+            self._event(sid, "notice", f"Drone {sid} restarted, as asked (it had run {ran}).")
+        else:
+            times = [t for t in v.get("restart_times", ()) if now - t < self.RESTART_WINDOW_S]
+            times.append(now)
+            v["restart_times"] = tuple(times)
+            again = (f" That is {len(times)} restarts in {self.RESTART_WINDOW_S / 60:.0f} min - "
+                     "do not fly it." if len(times) > 1 else "")
+            self._event(sid, "error" if was_armed or len(times) > 1 else "warning",
+                        f"Drone {sid}: its flight controller RESTARTED after running {ran}"
+                        + (" - it was ARMED" if was_armed else "")
+                        + ". This GCS did not ask for it." + again
+                        + " If nobody switched it off and on, check its power: battery, power "
+                        "module or BEC, the FC's power lead, and anything powered from the FC "
+                        "(an ESP32 on a TELEM 5 V pin can pull it down when it transmits). A "
+                        "software fault shows as 'WDG' or 'Internal errors' in its messages.")
+        # A restart forgets the telemetry rates this GCS asked for.
+        self._request_streams(v)
+
+    _FAULT_WORDS = ("wdg", "watchdog", "internal error", "crashdump", "crash dump")
+
+    def _check_fault_text(self, sid, text):
+        low = text.lower()
+        if not any(w in low for w in self._FAULT_WORDS):
+            return
+        key = (sid, low.split(":")[0][:24])
+        if key in self._fault_warned:
+            return
+        self._fault_warned.add(key)
+        self._event(sid, "error",
+                    f"Drone {sid} reports a flight-controller software fault ('{text}'): a "
+                    "watchdog reset or an internal error. Do not fly it. Download its onboard "
+                    "log (and crash_dump.bin, if there is one) and check the ArduPilot "
+                    "'Independent Watchdog and Crash Dump' page.")
+
+    # --------------------------------------------------------- system IDs
+    # Drones on one shared radio must each have their own MAVLink system ID,
+    # and a drone new from the box is always 1. Set ID renumbers ONE flight
+    # controller from the Swarm window. It is refused while two FCs report
+    # the same ID: a parameter written to an ID reaches every FC using it,
+    # so with two on, both would change.
+    SETID_MIN_HB = 5
+    SETID_WAIT_S = 3.0
+    SETID_HOLD_S = 8.0
+
+    def set_system_id(self, sysid, new_id):
+        v, lk = self._target(sysid)           # refused while ID CONFLICT
+        new_id = int(new_id)
+        if not 1 <= new_id <= 250:
+            raise ValueError("a drone's system ID must be 1-250 (251-255 are for ground stations)")
+        if new_id == sysid:
+            raise ValueError(f"drone {sysid} already has system ID {sysid}")
+        with self._vlock:
+            taken = new_id in self.vehicles
+        if taken:
+            raise ValueError(f"system ID {new_id} is already used by drone {new_id} - pick a free one")
+        if v["armed"]:
+            raise ValueError("disarm it first")
+        if v["hb_count"] < self.SETID_MIN_HB:
+            raise ValueError("wait a few seconds after it appears, so the GCS can check "
+                             "that only one flight controller uses this ID")
+        name = next((n for n in ("MAV_SYSID", "SYSID_THISMAV")
+                     if self.param_get(sysid, n) is not None), None)
+        if name is None:
+            return {"accepted": False,
+                    "result": "could not read MAV_SYSID or SYSID_THISMAV - check the link, try again"}
+        v, lk = self._target(sysid)           # a second FC may have appeared meanwhile
+        # ArduPilot 4.7+ takes the new ID at once and answers under it;
+        # older firmware answers under the old ID and needs a reboot.
+        keys = [(sysid, name), (new_id, name)]
+        waits = [self._wait_add(self._params, k) for k in keys]
+        got = None
+        try:
+            for _ in range(2):
+                lk.send(lambda mav: mav.param_set_send(
+                    sysid, v["comp"], name.encode(), float(new_id), MAV.MAV_PARAM_TYPE_REAL32))
+                end = time.time() + self.SETID_WAIT_S
+                while got is None and time.time() < end:
+                    for (s, _), (ev, box) in zip(keys, waits):
+                        if ev.is_set():
+                            got = (s, box[0])
+                            break
+                    with self._vlock:
+                        if got is None and new_id in self.vehicles:
+                            got = (new_id, float(new_id))      # its reply was lost
+                    time.sleep(0.05)
+                if got is not None:
+                    break
+        finally:
+            for k, (ev, _) in zip(keys, waits):
+                self._wait_drop(self._params, k, ev)
+        if got is None:
+            return {"accepted": False, "result": f"no reply to {name} = {new_id} - nothing confirmed, "
+                                                 "check the drone and try again"}
+        who, val = got
+        if abs(val - new_id) > 0.5:
+            return {"accepted": False, "result": f"the drone kept {name} = {val:g}"}
+        if who == new_id:
+            self._forget(sysid)
+            self._event(new_id, "notice", f"Drone {sysid} is now drone {new_id} "
+                                          f"({name} = {new_id}, saved on the drone).")
+            return {"accepted": True, "result": f"{name} = {new_id}: it is now drone {new_id}"}
+        now = time.time()
+        self._reboot_asked[sysid] = self._reboot_asked[new_id] = now
+        rb = self.command_long(sysid, MAV.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, [1])
+        if not rb["accepted"]:
+            return {"accepted": False, "result": f"{name} = {new_id} saved, but the reboot was "
+                                                 f"{rb['result']}: switch the drone off and on"}
+        self._forget(sysid)
+        self._event(new_id, "notice", f"Drone {sysid}: {name} = {new_id} saved, rebooting - it comes "
+                                      f"back as drone {new_id} in about 15 s.")
+        return {"accepted": True, "result": f"{name} = {new_id} saved; rebooting, it returns as "
+                                            f"drone {new_id}"}
+
+    def _forget(self, sysid):
+        """Drop a drone that now answers under another system ID."""
+        self._forgotten[sysid] = time.time() + self.SETID_HOLD_S
+        with self._vlock:
+            self.vehicles.pop(sysid, None)
+        for key in [k for k in self._seqstat if k[1] == sysid]:
+            self._seqstat.pop(key, None)
+        self._uptime.pop(sysid, None)
+
     def _wait_add(self, table, key):
         ev, box = threading.Event(), []
         with self._wlock:
@@ -612,6 +798,13 @@ class SwarmEngine:
         v.update(mode=mavutil.mode_string_v10(msg),
                  armed=bool(msg.base_mode & MAV.MAV_MODE_FLAG_SAFETY_ARMED),
                  last_hb=now, hb_count=v["hb_count"] + 1)
+        # Heartbeats but no telemetry: the flight controller restarted and
+        # forgot the rates asked for at join (its card froze, and the
+        # restart could not be seen). Ask again, at most every few seconds.
+        if (not new and not v["conflict"]
+                and now - v.get("last_stamped", v["first_seen"]) > self.STREAM_STALL_S
+                and now - v.get("streams_asked", 0) > self.STREAM_RETRY_S):
+            self._request_streams(v)
         if new:
             iface = INTERFACE_NAMES.get(v["interface"])
             if iface is None:
@@ -626,7 +819,11 @@ class SwarmEngine:
             # out of the swarm shows on the map and in the separation alarm.
             self._request_streams(v)
 
+    STREAM_STALL_S = 4.0
+    STREAM_RETRY_S = 5.0
+
     def _request_streams(self, v):
+        v["streams_asked"] = time.time()
         lk = self.links.get(v["link_id"])
         if lk is None:
             return

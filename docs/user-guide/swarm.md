@@ -110,8 +110,58 @@ The Swarm window catches this within a few seconds and marks the card **ID CONFL
 heartbeats at twice the normal rate, packet numbers repeated with different contents, and a packet counter
 that keeps jumping backwards. Exact repeats from a duplicating radio are ignored.
 
-To fix: connect each drone on its own (USB is easiest), set `MAV_SYSID` (Parameter screen or Mission
-Planner), reboot it, then in the Swarm window remove the link (✕ on its chip) and add it again.
+### Renumber the drones with Set ID
+
+The Swarm window can renumber a drone over the radio, one drone at a time:
+
+1. Power **only one** of the drones that share the ID. Every powered drone with that ID would take the new
+   one, so the others must be off.
+2. Remove the link (✕ on its chip) and add it again. This clears the ID CONFLICT. The card should be
+   **LIVE**, with no warning.
+3. Tick that drone's card, and press **Set ID** in **SWARM READINESS**. Accept the suggested free ID, or
+   type another (1-250).
+4. The card changes to the new number:
+   - on ArduPilot 4.7 and newer, at once;
+   - on older firmware the drone reboots and comes back in about 15 s.
+   The ID is saved on the drone.
+5. Power the next drone and repeat. Once every drone has its own ID, they can all be powered together.
+
+Set ID is refused while the card shows ID CONFLICT, while the drone is armed, and for an ID that another
+drone already uses. You can also set `MAV_SYSID` by hand: connect each drone on its own (USB is easiest),
+set it on the Parameter screen or in Mission Planner, and reboot it.
+
+## When a drone restarts by itself
+
+A flight controller that reboots keeps its ID, so its card used to carry on as if nothing happened. The
+Swarm window now notices: the drone's uptime starts again from zero. The log then says *"Drone 2: its flight
+controller RESTARTED after running 82 s. This GCS did not ask for it."* If it was armed, or it restarts twice
+within 5 minutes, this becomes an alarm. The GCS also asks it for telemetry again, because a restart forgets
+the rates the GCS set.
+
+If nobody switched it off and on, look for the cause before flying:
+
+- **Power:** a weak or loose battery lead, power module or BEC (a brown-out).
+- **Anything powered from the flight controller:** an ESP32 on a TELEM port's 5 V pin can pull the supply
+  down when it transmits. Power it from the BEC, with a common ground. A radio fed from the flight
+  controller's 5 V is a known cause of brown-outs on the ArduPilot forum.
+- **A software fault:** after a watchdog reset the drone reports **WDG** or **Internal errors**. The
+  Swarm window shows that as an error. Download the onboard log and crash_dump.bin, as described on the
+  ArduPilot page *Independent Watchdog and Crash Dump*. Setting `LOG_DISARMED = 1` while testing on the
+  bench records the moments before a reset.
+
+## ESP32 (DroneBridge, ESP-NOW) on the flight controller
+
+These are the settings from the ArduPilot and DroneBridge documentation for an ESP32 on TELEM2:
+
+| Parameter | Value | Why |
+| --- | --- | --- |
+| `SERIAL2_PROTOCOL` | 2 | MAVLink 2 |
+| `SERIAL2_BAUD` | 115 | 115200 baud, the same as the ESP32's UART setting |
+| `BRD_SER2_RTSCTS` | 0 | no flow control, unless RTS/CTS are wired |
+| `MAV_SYSID` | 1, 2, 3 … | one per drone (Set ID above) |
+
+Use `SERIAL1_…` and `BRD_SER1_RTSCTS` instead for TELEM1. Give every air ESP32 and the ground ESP32 the
+same channel and password. ESP-NOW carries about 250 kbit/s, and that is shared by all the drones.
 
 ## When a drone shows LOST
 

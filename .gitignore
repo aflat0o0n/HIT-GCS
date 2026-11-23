@@ -21,3 +21,4 @@ swarm_plan_check/
 swarm_copter_only_check/
 swarm_radio_diag_check/
 swarm_dup_id_check/
+swarm_setid_check/
