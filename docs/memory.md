@@ -143,6 +143,7 @@ Test results at the time of writing:
   firmware.ardupilot.org/Tools/MissionPlanner/sitl/CopterStable/, saved as ArduCopter.exe).
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
+- `tools/swarm_radio_diag_check.py`: 8/8 (FC silent vs radio lost, GCS-ID 254 warning, Apply fail-safe keeps the link, stuck serial port).
 - `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).
 - `tools/swarm_esp32_sim.py`: 23/23 (three drones, ESP32 demo kit model; STALE 182 m, LOST 230 m).
@@ -265,6 +266,14 @@ Test results at the time of writing:
     read back carry one) was drawn at 0, 0 on the Plan and Data maps, with the dashed
     path line running off the map from it. Draw only `waypoint_drawn()` items
     (on the path AND placed). Check: `tools/takeoff_marker_check.py`.
+  - real hardware (2026-11-23, ESP32 bridge on COM3): drone LOST while the link still carried
+    ~3 msg/s = the two ESP32s' heartbeats (system 254 / comp 68 ground, system 1 / comp 68
+    air). So the FC stopped reaching its air ESP32 (wiring / baud / power), not the radio
+    link and not Apply fail-safe (its log lines were absent; it only writes 3 params).
+    Now: the engine tracks non-autopilot heartbeats per system ID (`radio_age`), the card and
+    alarm say 'FC silent, its radio is still heard'; a device on the GCS's ID 254 is warned
+    about; serial writes time out (1 s) and pymavlink's swallowed write error is raised.
+    Check: `tools/swarm_radio_diag_check.py` (8/8).
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

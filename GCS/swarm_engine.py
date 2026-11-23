@@ -178,9 +178,13 @@ def fleet_alarms(vehicles, cfg, now=None):
     for v in vehicles:
         st = link_state(v, now, cfg["lost_after_s"])
         if st == "lost":
+            radio = v.get("radio_age")
+            why = ("" if radio is None or radio > LINK_STALE_S else
+                   " - its radio is still heard, so the flight controller is not reaching "
+                   "it: check the FC-radio wiring, baud rate and power")
             alarms.append({"kind": "link", "sysids": (v["sysid"],),
                            "text": f"Drone {v['sysid']}: LINK LOST "
-                                   f"({now - v['last_hb']:.0f} s silent)"})
+                                   f"({now - v['last_hb']:.0f} s silent){why}"})
         elif st == "conflict":
             alarms.append({"kind": "conflict", "sysids": (v["sysid"],),
                            "text": f"Drone {v['sysid']}: two aircraft report "
@@ -213,6 +217,16 @@ class SwarmLink:
         self.master = mavutil.mavlink_connection(
             self.connection, baud=self.baud, source_system=GCS_SOURCE_SYSTEM)
         _harden_udp(self.master)
+        # A serial radio that stops reading (USB buffer full, bridge busy)
+        # would block a write forever, and with it the GCS heartbeat and
+        # every command on this link. Time out instead; the send fails and
+        # is reported.
+        port = getattr(self.master, "port", None)
+        if port is not None and hasattr(port, "write_timeout"):
+            try:
+                port.write_timeout = 1.0
+            except Exception:
+                pass
         self.running = True
         threading.Thread(target=self._rx_loop, daemon=True).start()
         threading.Thread(target=self._hb_loop, daemon=True).start()
@@ -226,7 +240,15 @@ class SwarmLink:
 
     def send(self, fn):
         with self.lock:
+            # pymavlink's serial write swallows a write error (printing
+            # 'Device ... is dead') and carries on, so a radio that stopped
+            # taking data would look like a successful send. Watch its flag.
+            if hasattr(self.master, "portdead"):
+                self.master.portdead = False
             fn(self.master.mav)
+            if getattr(self.master, "portdead", False):
+                raise OSError(f"{self.connection}: the port is not accepting data "
+                              "(write timed out) - is the radio still reading?")
 
     def _hb_loop(self):
         while self.running:
@@ -275,6 +297,12 @@ class SwarmEngine:
         self.events = collections.deque(maxlen=500)
         self._eseq = 0
         self._others = set()                 # non-autopilot components noted
+        # Last heartbeat from each non-autopilot device per system ID (a
+        # telemetry radio such as an ESP32 bridge, a companion computer).
+        # When a drone's flight controller goes silent but its own radio is
+        # still heard, the fault is between the two, not on the radio link.
+        self._radio_seen = {}                # sysid -> {comp: (time, text)}
+        self._warned_gcs_id = set()
         # Recent STATUSTEXT per drone, so a refused command can carry the
         # drone's own reason ("Arm: Need Position Estimate").
         self._texts = collections.defaultdict(lambda: collections.deque(maxlen=20))
@@ -325,6 +353,8 @@ class SwarmEngine:
         for v in vs:
             v["hb_age"] = now - v["last_hb"]
             v["link_state"] = link_state(v, now, lost_after)
+            seen = self._radio_seen.get(v["sysid"], {})
+            v["radio_age"] = (now - max(t for t, _ in seen.values())) if seen else None
             lk = self.links.get(v["link_id"])
             v["link_name"] = lk.connection if lk else "closed"
         links = []
@@ -352,12 +382,22 @@ class SwarmEngine:
             if msg.type == MAV.MAV_TYPE_GCS:
                 return
             if not is_autopilot_heartbeat(msg):
+                self._radio_seen.setdefault(sid, {})[comp] = (time.time(), describe_heartbeat(msg))
                 key = (link.id, sid, comp)
                 if key not in self._others:
                     self._others.add(key)
                     self._event(sid, "info",
                                 f"Also on link {link.id}: {describe_heartbeat(msg)} "
                                 "- not a flight controller, ignored")
+                    if sid == GCS_SOURCE_SYSTEM and sid not in self._warned_gcs_id:
+                        self._warned_gcs_id.add(sid)
+                        self._event(None, "warning",
+                                    f"A device on link {link.id} ({describe_heartbeat(msg)}) uses "
+                                    f"system ID {sid}, the same as this GCS. ArduPilot counts any "
+                                    f"heartbeat from its GCS ID as the GCS, so after Apply fail-safe a "
+                                    f"drone may keep hearing 'the GCS' from this device even if the "
+                                    f"GCS itself stops. Give that device another system ID if its "
+                                    f"firmware allows.")
                 return
             self._on_heartbeat(link, msg, sid, comp)
             return

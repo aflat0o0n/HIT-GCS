@@ -258,7 +258,19 @@ class DroneCard(QFrame):
         heart = ("#E2463F" if v["link_state"] in ("lost", "conflict")
                  else g.HIT_GOLD if fresh else "#6E6762")
         self.beat.setStyleSheet(f"color:{heart}; font-size:13px; border:none;")
-        self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {v['link_name']}")
+        radio = v.get("radio_age")
+        if v["link_state"] in ("lost", "stale") and radio is not None and radio < 3:
+            # The drone's own radio still answers: the flight controller is
+            # what went quiet (wiring, baud, power, reboot), not the radio link.
+            self.hbtext.setText(f"FC silent {v['hb_age']:.0f} s · its radio heard {radio:.1f} s ago")
+            self.hbtext.setStyleSheet("color:#E8892B; font-size:11px; border:none;")
+            self.hbtext.setToolTip("No heartbeat from the flight controller, but the drone's radio "
+                                   "(ESP32 / telemetry radio) is still heard. Check the FC-radio "
+                                   "wiring, the baud rate on both sides, and power to the FC.")
+        else:
+            self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {v['link_name']}")
+            self.hbtext.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
+            self.hbtext.setToolTip("")
         self.mode.setText(v["mode"] or "--")
         if v["armed"]:
             self.armed.setText("ARMED")
@@ -1152,6 +1164,7 @@ class SwarmWindow(QMainWindow):
             self._log("Apply fail-safe: disarm first - armed: " + ", ".join(map(str, airborne)), "warning")
             return
         if not vs:
+            self._log("Apply fail-safe: no live drones", "warning")
             return
         if QMessageBox.question(
                 self, "Apply swarm fail-safe",
@@ -1185,6 +1198,8 @@ class SwarmWindow(QMainWindow):
             r = eng.param_set(sid, name, 1)
             out.append(f"{name}=1: {r['result']}")
             return {"accepted": r["accepted"], "result": "; ".join(out)}
+        self._log("Apply fail-safe sent to drone" + ("s " if len(vs) > 1 else " ")
+                  + ", ".join(str(v["sysid"]) for v in vs), "info")
         for v in vs:
             self.thread.submit("failsafe", v["sysid"], "Fail-safe", apply, v["sysid"])
 

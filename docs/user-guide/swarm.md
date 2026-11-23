@@ -99,6 +99,20 @@ Plan each drone's mission on the **Plan** screen: see
 **Guided → Arm → Auto** here. **Auto** starts the mission of a drone that is armed on the
 ground, takeoff included, without the throttle being raised.
 
+## When a drone shows LOST
+
+* **Card says *FC silent … its radio heard*** (and the alarm says *its radio is still heard*): the radio link is
+  working - the drone's radio (ESP32 bridge, telemetry radio) still answers - but the flight controller is not
+  reaching it. Check the FC-radio wiring, the baud rate on both sides, and the FC's power (a brown-out when the
+  motors arm is common on the bench). This is not caused by Apply fail-safe, which only writes three parameters.
+* **Card says *heartbeat … ago*** with nothing heard: the whole radio link is gone (range, power to the radio).
+  The drone's own GCS fail-safe brings it home.
+* A **device using system ID 254** (the GCS's own ID) is reported in the log: ArduPilot counts its heartbeats as
+  the GCS. Give that device another ID if its firmware allows.
+
+Serial links time out a write after 1 s, so a radio that stops reading cannot freeze the GCS; the command is
+reported as failed.
+
 ## Reading command results in the event log
 
 | Log line | Meaning |
