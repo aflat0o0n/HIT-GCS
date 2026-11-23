@@ -143,6 +143,7 @@ Test results at the time of writing:
   firmware.ardupilot.org/Tools/MissionPlanner/sitl/CopterStable/, saved as ArduCopter.exe).
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
+- `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
 - `tools/swarm_radio_diag_check.py`: 8/8 (FC silent vs radio lost, GCS-ID 254 warning, Apply fail-safe keeps the link, stuck serial port).
 - `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).
@@ -266,6 +267,12 @@ Test results at the time of writing:
     read back carry one) was drawn at 0, 0 on the Plan and Data maps, with the dashed
     path line running off the map from it. Draw only `waypoint_drawn()` items
     (on the path AND placed). Check: `tools/takeoff_marker_check.py`.
+  - real hardware (2026-11-23): two drones on one ESP32 ground station, BOTH on system ID 1:
+    one card, and 'Arm drone 1' armed both. Same ID + comp + type on one link defeated the old
+    heartbeat-based conflict check. `SwarmEngine._check_seq` now flags it from any of: heartbeats
+    > 1.5/s, same packet number with different payload, packet counter jumping backwards (exact
+    repeats ignored). Drones booted together count in lockstep, so the counter alone is not
+    enough. Removing a link clears its conflicts. Check: `tools/swarm_dup_id_check.py` (7/7).
   - real hardware (2026-11-23, ESP32 bridge on COM3): drone LOST while the link still carried
     ~3 msg/s = the two ESP32s' heartbeats (system 254 / comp 68 ground, system 1 / comp 68
     air). So the FC stopped reaching its air ESP32 (wiring / baud / power), not the radio

@@ -197,6 +197,7 @@ climbs where it stands. It stays in the table but is not drawn on the map.
 
 | What you see | What to do |
 | --- | --- |
+| Two drones are on, but only **one** card appears (or one Arm arms both) | They share a system ID. The card turns **ID CONFLICT** within seconds and commands are blocked. Give each drone its own `MAV_SYSID` (1, 2, 3), reboot it, then remove the link and add it again. |
 | No drones appear in the Swarm window | Check the simulator window says "3 drones running". Don't connect the header (CONNECT) to UDP 14550, and don't add the same port twice: only one program can use it. Allow ArduCopter.exe through the firewall. |
 | Arm refused: "Need Position Estimate" | GPS and EKF are still settling. Wait about 30 s after the drones appear, then press Arm again. |
 | Armed, but drones disarm before Auto | An armed drone on the ground disarms itself after about 10 s. Press Auto soon after Arm. |

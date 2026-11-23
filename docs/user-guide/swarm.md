@@ -99,6 +99,20 @@ Plan each drone's mission on the **Plan** screen: see
 **Guided → Arm → Auto** here. **Auto** starts the mission of a drone that is armed on the
 ground, takeoff included, without the throttle being raised.
 
+## Two drones on the same system ID
+
+Every drone must have its own `MAV_SYSID` (1, 2, 3 …; `SYSID_THISMAV` before ArduPilot 4.7). Two drones left on
+the default ID 1 on one link (for example one ESP32 ground station) look like **one** drone, and a command to
+that ID reaches **both** - seen on real hardware, where one Arm armed two drones.
+
+The Swarm window catches this within a few seconds and marks the card **ID CONFLICT**, with a log line
+*"TWO flight controllers are sending as system ID 1 …"*; commands to that ID are then refused. It looks for
+heartbeats at twice the normal rate, packet numbers repeated with different contents, and a packet counter
+that keeps jumping backwards. Exact repeats from a duplicating radio are ignored.
+
+To fix: connect each drone on its own (USB is easiest), set `MAV_SYSID` (Parameter screen or Mission
+Planner), reboot it, then in the Swarm window remove the link (✕ on its chip) and add it again.
+
 ## When a drone shows LOST
 
 * **Card says *FC silent … its radio heard*** (and the alarm says *its radio is still heard*): the radio link is

@@ -302,6 +302,8 @@ class SwarmEngine:
         # When a drone's flight controller goes silent but its own radio is
         # still heard, the fault is between the two, not on the radio link.
         self._radio_seen = {}                # sysid -> {comp: (time, text)}
+        # MAVLink packet sequence per (link, sysid, comp): see _check_seq.
+        self._seqstat = {}
         self._warned_gcs_id = set()
         # Recent STATUSTEXT per drone, so a refused command can carry the
         # drone's own reason ("Arm: Need Position Estimate").
@@ -340,6 +342,15 @@ class SwarmEngine:
         if lk is not None:
             lk.close()
             self._event(None, "info", f"Link {link_id} closed: {lk.connection}")
+        # Its drones stay on screen (LOST). Forget an ID conflict found on it,
+        # so after the IDs are fixed the link can be added again and checked
+        # afresh - a conflict that is still there is found again in seconds.
+        with self._vlock:
+            for v in self.vehicles.values():
+                if v["link_id"] == link_id:
+                    v["conflict"] = False
+        for key in [k for k in self._seqstat if k[0] == link_id]:
+            self._seqstat.pop(key, None)
 
     def shutdown(self):
         for lid in list(self.links):
@@ -400,9 +411,12 @@ class SwarmEngine:
                                     f"firmware allows.")
                 return
             self._on_heartbeat(link, msg, sid, comp)
+            self._check_seq(link, msg, sid, comp)
             return
         with self._vlock:
             v = self.vehicles.get(sid)
+        if v is not None and comp == v["comp"]:
+            self._check_seq(link, msg, sid, comp)
         if v is None or comp != v["comp"]:
             if t in ("COMMAND_ACK", "PARAM_VALUE") or t in self._MISSION_MSGS:
                 pass                       # still route answers below
@@ -442,6 +456,95 @@ class SwarmEngine:
             q = self._mq.get(sid)
             if q is not None:
                 q.put(msg)
+
+    # Two flight controllers left on the same system ID (the default 1) and
+    # on the same link look like ONE drone: same ID, same component, same
+    # type, so the heartbeat checks cannot tell them apart. Seen on real
+    # hardware: two drones on one ESP32 ground station, one card, and 'Arm
+    # drone 1' armed both. Three independent signs, any one is enough:
+    #   * heartbeats at twice the normal rate - ArduPilot sends exactly one
+    #     per second per link;
+    #   * the same packet number arriving twice with DIFFERENT contents -
+    #     one sender never reuses a number within 256 packets;
+    #   * the packet counter jumping backwards - two senders interleave two
+    #     unrelated counters (a lossy radio only skips forwards).
+    # An exact byte-for-byte repeat is a duplicating radio, not a second
+    # aircraft, and is ignored. Drones switched on together can count in
+    # lockstep, which is why the counter alone is not trusted.
+    SEQ_WINDOW = 60             # messages per counter verdict
+    SEQ_BACK_RATIO = 0.10       # two interleaved senders give far more
+    SEQ_CLASH_MIN = 3           # same number, different content, per window
+    HB_WINDOW_S, HB_MAX = 10.0, 15   # > 1.5 heartbeats/s from one ID
+    SEQ_GAP_S = 0.7             # silence after which the counter comparison restarts
+
+    def _check_seq(self, link, msg, sid, comp):
+        key = (link.id, sid, comp)
+        st = self._seqstat.get(key)
+        if st is None:
+            st = self._seqstat[key] = {"last": None, "n": 0, "back": 0, "clash": 0,
+                                       "seen": collections.OrderedDict(),
+                                       "hb": collections.deque(), "t": 0.0}
+        now = time.time()
+        if now - st["t"] > self.SEQ_GAP_S:
+            # After a silence (out of range, a burst of loss) the counter has
+            # moved on by an unknown amount - possibly all the way round - so
+            # nothing from before the gap can be compared. Seen in the ESP32
+            # simulation: a drone back from 15 s out of range was flagged as a
+            # duplicate, because its new packet numbers matched old ones with
+            # new contents. A real second aircraft sends continuously.
+            st["last"] = None
+            st["seen"].clear()
+        st["t"] = now
+        seq = msg.get_seq()
+        tag = (seq, msg.get_msgId())
+        try:
+            payload = bytes(msg.get_payload() or b"")
+        except Exception:
+            payload = b""
+        old = st["seen"].get(tag)
+        if old is not None:
+            if old == payload:
+                return                      # an exact repeat: the radio, not a second aircraft
+            st["clash"] += 1
+        st["seen"][tag] = payload
+        while len(st["seen"]) > 120:        # well under one 256-packet wrap
+            st["seen"].popitem(last=False)
+        why = None
+        if msg.get_type() == "HEARTBEAT":
+            hb = st["hb"]
+            hb.append(now)
+            while hb and now - hb[0] > self.HB_WINDOW_S:
+                hb.popleft()
+            if len(hb) > self.HB_MAX:
+                why = f"{len(hb)} heartbeats in {self.HB_WINDOW_S:.0f} s, one aircraft sends {self.HB_WINDOW_S:.0f}"
+        if st["last"] is not None:
+            d = (seq - st["last"]) % 256
+            if d != 0:
+                st["n"] += 1
+                if 129 <= d <= 253:          # backwards by 3..127
+                    st["back"] += 1
+        st["last"] = seq
+        if why is None and st["clash"] >= self.SEQ_CLASH_MIN:
+            why = f"the same packet numbers arrive with different contents ({st['clash']} times)"
+        if why is None and st["n"] >= self.SEQ_WINDOW:
+            ratio = st["back"] / st["n"]
+            if ratio >= self.SEQ_BACK_RATIO:
+                why = f"their packet counters interleave ({ratio:.0%} backward jumps)"
+        if st["n"] >= self.SEQ_WINDOW:
+            st["n"] = st["back"] = st["clash"] = 0
+        if why is None:
+            return
+        with self._vlock:
+            v = self.vehicles.get(sid)
+            if v is None or v["conflict"]:
+                return
+            v["conflict"] = True
+        self._event(sid, "error",
+                    f"Drone {sid}: TWO flight controllers are sending as system ID {sid} on "
+                    f"link {link.id} ({why}). They show as one card and a command reaches "
+                    f"both. Commands to {sid} are blocked. Give each drone its own MAV_SYSID "
+                    f"(SYSID_THISMAV before ArduPilot 4.7), reboot it, then remove this link "
+                    f"and add it again.")
 
     # Waiters: {key: [(Event, box), ...]}. A LIST per key, because two jobs
     # can wait for the same answer at once (two readiness checks reading the
