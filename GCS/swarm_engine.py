@@ -1202,20 +1202,32 @@ class SwarmEngine:
         finally:
             self._wait_drop(self._params, (sysid, name), ev)
 
-    def param_set(self, sysid, name, value, timeout=3.0):
-        """Write and confirm by the vehicle's own PARAM_VALUE echo."""
+    def param_set(self, sysid, name, value, timeout=3.0, tries=3):
+        """Write and confirm by the vehicle's own PARAM_VALUE echo.
+
+        Sent up to `tries` times. On a lossy shared radio the write itself
+        can be lost, and the only PARAM_VALUE that then arrives is a late
+        answer to an earlier read, carrying the OLD value - seen in the
+        ESP serial flight test: 'FS_GCS_ENABLE=1: vehicle holds 0', and the
+        drone really did still hold 0. Writing the same value again is
+        harmless, so a missing or old answer is retried."""
         v, lk = self._target(sysid)
-        ev, box = self._wait_add(self._params, (sysid, name))
-        try:
-            lk.send(lambda mav: mav.param_set_send(
-                sysid, v["comp"], name.encode(), float(value),
-                MAV.MAV_PARAM_TYPE_REAL32))
-            if not ev.wait(timeout):
-                return {"accepted": False, "result": "no reply"}
-            ok = abs(box[0] - float(value)) < 1e-3 * max(1.0, abs(float(value)))
-            return {"accepted": ok, "result": f"vehicle holds {box[0]:g}"}
-        finally:
-            self._wait_drop(self._params, (sysid, name), ev)
+        want = float(value)
+        held = None
+        for _ in range(tries):
+            ev, box = self._wait_add(self._params, (sysid, name))
+            try:
+                lk.send(lambda mav: mav.param_set_send(
+                    sysid, v["comp"], name.encode(), want, MAV.MAV_PARAM_TYPE_REAL32))
+                if ev.wait(timeout):
+                    held = box[0]
+                    if abs(held - want) < 1e-3 * max(1.0, abs(want)):
+                        return {"accepted": True, "result": f"vehicle holds {held:g}"}
+            finally:
+                self._wait_drop(self._params, (sysid, name), ev)
+        if held is None:
+            return {"accepted": False, "result": "no reply"}
+        return {"accepted": False, "result": f"vehicle holds {held:g}"}
 
     def readiness(self, sysid):
         """Read the swarm-relevant parameters. {key: (name, value_SI)}"""
