@@ -213,8 +213,10 @@ climbs where it stands. It stays in the table but is not drawn on the map.
 - **Step 3:** add a **Serial** link on the ESP32-S3's COM port (or your
   radio's) instead of UDP 14550. The drones appear the same way.
 - **Before the flight:**
-  - give every drone its own system ID (`MAV_SYSID` 1, 2, 3). Use **Set ID** with one drone
-    powered at a time;
+  - give every drone its own system ID (`MAV_SYSID` 1, 2, 3). Use **Set ID**, or Mission
+    Planner, with one drone powered at a time;
+  - power each drone's ESP32 from its own 5 V BEC, not from the flight controller's TELEM
+    port (see [Current issues](../current-issues.md));
   - place the drones at least 15 m apart;
   - set a geofence on each drone (Parameter screen) inside your radio's range;
   - do the props-off range test first.

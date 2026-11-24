@@ -163,6 +163,16 @@ These are the settings from the ArduPilot and DroneBridge documentation for an E
 Use `SERIAL1_…` and `BRD_SER1_RTSCTS` instead for TELEM1. Give every air ESP32 and the ground ESP32 the
 same channel and password. ESP-NOW carries about 250 kbit/s, and that is shared by all the drones.
 
+**Power each ESP32 from its own 5 V BEC, not from the flight controller.** On the real bench, two of three
+drones whose ESP32 was fed from the flight controller's TELEM 5 V pin kept restarting or going silent (see
+[Current issues](../current-issues.md)). Wire it like this:
+- 5 V from the BEC into the ESP32's **5V / VIN** pin (never 3V3);
+- GND common to the BEC, ESP32 and flight controller;
+- only TX→RX and RX→TX to the flight controller.
+
+You can also set the system IDs in Mission Planner (Full Parameter List → `MAV_SYSID`). Do it with only that
+drone powered, or over USB.
+
 ## When a drone shows LOST
 
 * **Card says *FC silent … its radio heard*** (and the alarm says *its radio is still heard*): the radio link is

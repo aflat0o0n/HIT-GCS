@@ -7,7 +7,7 @@ before changing this GCS that the code alone does not tell you. Read it
 together with [`PROJECT_CONTEXT.md`](../PROJECT_CONTEXT.md), which describes the
 architecture. **Add to this file whenever you learn something the hard way.**
 
-Last updated: 2026-11-20, branch `dev+copter`.
+Last updated: 2026-11-24, branch `dev+copter`.
 
 ---
 
@@ -16,6 +16,20 @@ Last updated: 2026-11-20, branch `dev+copter`.
 **Where things stand.** Everything below is committed and pushed on `dev+copter`
 (no pull request opened yet). The work is verified in ArduPilot SITL only; **no flight
 on a real aircraft yet**. Advise props-off bench tests first.
+
+**Real-hardware bench (read first): [`current-issues.md`](current-issues.md).** Three
+drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
+**each ESP32 powered from its flight controller**. As of 2026-11-24:
+- **System IDs: fixed.** The user set `MAV_SYSID` 1/2/3 in Mission Planner. Three
+  cards appear; Arm goes to each drone separately.
+- **Drone 3 restarts by itself.** About every 33 s, whole drone dark for ~12 s,
+  its ESP32 silent too, no WDG.
+- **Drone 1's FC goes silent.** Its ESP32 is still heard.
+- **Likely cause of both:** the ESP32 overloading the FC's TELEM 5 V. Advised a
+  separate 5 V BEC (VIN pin, common GND, TX/RX only to the FC); confirm with a USB
+  power bank first.
+- **Drone 3 won't arm:** "RC not found" (no receiver).
+- Waiting on the user's bench results; nothing to code for this unless asked.
 
 **Done on this branch:** VTOL / Copter interface selector and command lock; full Copter
 interface; two real-hardware fixes (battery shown with no battery; companion computer
@@ -129,6 +143,10 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm three-drone simulation of the ESP32 demo kit (distance-based loss, geofence, range probe) | `tools/swarm_esp32_sim.py`, `docs/development/swarm-esp32-simulation.md`, `docs/reports/swarm-esp32-simulation-report.html` | after `41ad9cb` |
 | Swarm two-drone mission flight over an emulated ESP-NOW link | `tools/swarm_mission_flight.py`, `docs/development/swarm-esp-now-flight.md`, `docs/reports/swarm-esp-now-flight-report.html` | after `cd4aae0` |
 | Swarm user guide and report | `docs/user-guide/swarm.md`, `docs/reports/swarm-report.html` | `b8c844d`, `bb8e4a8` |
+| Swarm: two drones on one system ID on one link detected (ID CONFLICT, commands blocked) | `GCS/swarm_engine.py` `_check_seq`, `tools/swarm_dup_id_check.py` | `7a5abba` |
+| Swarm: **Set ID** button, flight-controller RESTARTED warning / alarm, WDG flagged, telemetry re-requested after a restart | `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`, `tools/swarm_setid_check.py` | `8f13b4d` |
+| Swarm: parameter writes retried until confirmed | `GCS/swarm_engine.py` `param_set` | `3931b8d` |
+| Real-hardware bench status (IDs, restarts, ESP32 power) | `docs/current-issues.md` | this commit |
 
 Test results at the time of writing:
 

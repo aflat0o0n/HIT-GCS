@@ -819,7 +819,14 @@ Two layers:
 - **`GCS/swarm_engine.py` — `SwarmEngine`, no Qt.** Several `SwarmLink`s (UDP listen,
   TCP, serial), each with a receive thread and a 1 Hz GCS heartbeat (sysid 254).
   Messages are sorted into one vehicle record per **SYSID**, autopilot heartbeats only;
-  the same SYSID seen on two links/types sets `conflict` and blocks commands. Link IDs
+  the same SYSID seen on two links/types sets `conflict` and blocks commands. Two FCs on
+  the same SYSID on ONE link are caught by `_check_seq` (heartbeat rate, same packet number
+  with different contents, backward counter jumps; restarts after a 0.7 s silence).
+  `_check_uptime` watches each drone's `time_boot_ms`: a restart is logged (RESTARTED),
+  two in 5 min or one while armed is an alarm, and telemetry rates are asked for again
+  (also whenever heartbeats arrive with no time-stamped telemetry for 4 s). WDG /
+  Internal-errors texts are flagged. `set_system_id` (Set ID button) renumbers one FC,
+  refused on conflict / armed / ID in use; `_forget` drops the old ID. Link IDs
   are taken under `_llock` and a link is registered before `open()`.
   Commands: `command_long` (waits for the COMMAND_ACK from that SYSID; `resends=1`
   sends it again with the confirmation field counting up), `set_mode`,
@@ -828,7 +835,7 @@ Two layers:
   with still no reply, the drone's reported state decides (`_confirm`, result
   `CONFIRMED`). Takeoff is never resent, only confirmed by a climb. A refusal
   carries the drone's latest STATUSTEXT as `reason`. Parameters: `param_get` (3 tries), `param_set`
-  (verified by the echoed value), `readiness`, `rtl_alt_param`, `fs_gcs_param`.
+  (up to 3 tries, verified by the echoed value), `readiness`, `rtl_alt_param`, `fs_gcs_param`.
   `READINESS_PARAMS` tries the ArduPilot 4.7 names first (`MAV_SYSID`, `RTL_ALT_M`,
   `FS_GCS_ENABLE`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**
   so two concurrent waits for the same reply both get it. Pure helpers, unit-testable:
