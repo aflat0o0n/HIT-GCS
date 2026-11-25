@@ -146,7 +146,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Work | Where | Commit |
 | --- | --- | --- |
 | VTOL / Copter interface selector in the header, a full Copter interface, and the command lock | `GCS_Project/gcs_frontend_pyqt6.py`, `GCS_Project/mavlink_thread.py`, `GCS/mavlink_bridge.py` | `67d1dcf` |
-| Copter map icon | `GCS_Project/assets/copter.svg` | `67d1dcf` |
+| Copter map icon (2026-11-26: replaced by the team's own top-view quadcopter drawing, white background removed, square view box centred on the motors, nose up; also used on the Swarm map, on a disc in each drone's colour, and on the Plan-screen swarm overlay) | `GCS_Project/assets/copter.svg` | `67d1dcf`, then this change |
 | SITL sortie driver for both airframes | `tools/sitl_interface_flight.py` | `b904438`, `59fcbf7` |
 | Copter functional test (57 checks) | `tools/copter_function_test.py` | `90c9a9d` … `68cafb4` |
 | Fix: battery cell showed `-- %` with no battery monitor | frontend | `2432366` |

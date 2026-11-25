@@ -337,14 +337,23 @@ SWARM_JS = """
   try { map.removeLayer(pathLine); } catch (e) {}
   try { map.off('contextmenu'); } catch (e) {}
   var V = {}, fitted = false;
-  function icon(color, label, hdg, focus, alarm) {
+  // The drone artwork (assets/copter.svg, the same as on the main maps; a VTOL
+  // shown for awareness gets assets/vtol.svg), nose up and turned to the
+  // heading, on a disc in the drone's own colour so the drones stay easy to
+  // tell apart. The focus / alarm ring goes round the disc.
+  function glyphSrc(glyph) {
+    var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
+    return base.slice(0, base.lastIndexOf('/') + 1) + (glyph || 'copter') + '.svg';
+  }
+  function icon(color, label, hdg, focus, alarm, glyph) {
     var ring = alarm ? '0 0 0 3px #E2463F' : (focus ? '0 0 0 3px #D4B02E' : '0 0 0 1px #12100F');
-    return L.divIcon({className: '', iconSize: [34, 46], iconAnchor: [17, 17], html:
-      '<div class="sw-rot" style="width:34px;height:34px;transform:rotate(' + hdg + 'deg);">' +
-      '<svg viewBox="0 0 34 34" width="34" height="34"><circle cx="17" cy="17" r="11" fill="' + color +
-      '" fill-opacity="0.9"/><path d="M17 2 L23 13 L11 13 Z" fill="' + color + '" stroke="#12100F" stroke-width="1"/></svg></div>' +
-      '<div class="sw-ring" style="position:absolute;left:6px;top:6px;width:22px;height:22px;border-radius:11px;box-shadow:' + ring + ';"></div>' +
-      '<div style="position:absolute;left:0;top:34px;width:34px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
+    return L.divIcon({className: '', iconSize: [42, 54], iconAnchor: [21, 21], html:
+      '<div class="sw-ring" style="position:absolute;left:5px;top:5px;width:32px;height:32px;border-radius:16px;' +
+      'background:' + color + '59;border:2px solid ' + color + ';box-sizing:border-box;box-shadow:' + ring + ';"></div>' +
+      '<div class="sw-rot" style="position:absolute;left:0;top:0;width:42px;height:42px;transform:rotate(' + hdg + 'deg);">' +
+      '<img src="' + glyphSrc(glyph) + '" width="42" height="42" style="display:block;width:42px;height:42px;' +
+      'filter:drop-shadow(0 0 1px #14110D);"/></div>' +
+      '<div style="position:absolute;left:0;top:41px;width:42px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
       'text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
   }
   window.swarm = {
@@ -353,13 +362,13 @@ SWARM_JS = """
       list.forEach(function (d) {
         seen[d.id] = true;
         var o = V[d.id];
-        var key = d.color + d.focus + d.alarm;
+        var key = d.color + d.focus + d.alarm + d.glyph;
         if (!o) {
-          o = V[d.id] = {m: L.marker([d.lat, d.lon], {icon: icon(d.color, d.label, d.hdg, d.focus, d.alarm),
+          o = V[d.id] = {m: L.marker([d.lat, d.lon], {icon: icon(d.color, d.label, d.hdg, d.focus, d.alarm, d.glyph),
                          zIndexOffset: 1000}).addTo(map),
                          t: L.polyline([], {color: d.color, weight: 2, opacity: 0.8}).addTo(map), pts: [], key: key};
         } else if (o.key !== key) {
-          o.m.setIcon(icon(d.color, d.label, d.hdg, d.focus, d.alarm)); o.key = key;
+          o.m.setIcon(icon(d.color, d.label, d.hdg, d.focus, d.alarm, d.glyph)); o.key = key;
         }
         o.m.setLatLng([d.lat, d.lon]);
         var el = o.m.getElement(); var r = el && el.querySelector('.sw-rot');
@@ -1015,7 +1024,8 @@ class SwarmWindow(QMainWindow):
             pts = [{"id": v["sysid"], "lat": v["lat"], "lon": v["lon"],
                     "hdg": round(v.get("heading") or 0, 1), "color": self.colors[v["sysid"]],
                     "label": f"D{v['sysid']}", "focus": v["sysid"] == self.focus_id,
-                    "alarm": v["sysid"] in flagged}
+                    "alarm": v["sysid"] in flagged,
+                    "glyph": "copter" if v.get("interface") == "copter" else "vtol"}
                    for v in vs if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
             self._js(f"window.swarm && swarm.update({json.dumps(pts)});")
 

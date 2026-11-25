@@ -326,16 +326,29 @@ OVERLAY_JS = """
       var seen = {};
       list.forEach(function (d) {
         seen[d.id] = true;
-        var html = '<div style="background:' + d.color + ';color:#12100F;border-radius:9px;' +
-                   'padding:1px 6px;font:bold 11px sans-serif;border:2px solid #12100F;' +
-                   'white-space:nowrap;">D' + d.id + '</div>';
-        var icon = L.divIcon({html: html, className: '', iconSize: [30, 18], iconAnchor: [15, 9]});
-        if (!drones[d.id]) {
+        // The copter artwork (assets/copter.svg, as on the main maps), turned
+        // to the heading, over a label in the drone's colour.
+        var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
+        var src = base.slice(0, base.lastIndexOf('/') + 1) + 'copter.svg';
+        var key = d.color;
+        if (!drones[d.id] || drones[d.id]._swKey !== key) {
+          var html = '<div class="sp-rot" style="position:absolute;left:4px;top:0;width:34px;height:34px;' +
+                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="34" height="34" ' +
+                     'style="display:block;filter:drop-shadow(0 0 1px #14110D);"/></div>' +
+                     '<div style="position:absolute;left:4px;top:33px;width:34px;text-align:center;">' +
+                     '<span style="background:' + d.color + ';color:#12100F;border-radius:9px;padding:0 6px;' +
+                     'font:bold 11px sans-serif;border:2px solid #12100F;white-space:nowrap;">D' + d.id + '</span></div>';
+          var icon = L.divIcon({html: html, className: '', iconSize: [42, 52], iconAnchor: [21, 17]});
+          if (drones[d.id]) map.removeLayer(drones[d.id]);
           drones[d.id] = L.marker([d.lat, d.lon], {icon: icon, interactive: false,
                                                    zIndexOffset: 3000}).addTo(map);
+          drones[d.id]._swKey = key;
         } else {
           drones[d.id].setLatLng([d.lat, d.lon]);
         }
+        var el = drones[d.id].getElement();
+        var r = el && el.querySelector('.sp-rot');
+        if (r) r.style.transform = 'rotate(' + (d.hdg || 0) + 'deg)';
       });
       Object.keys(drones).forEach(function (id) {
         if (!seen[id]) { map.removeLayer(drones[id]); delete drones[id]; }
@@ -608,7 +621,8 @@ class SwarmPlanBar(QWidget):
                                f"{json.dumps(active_color)});")
             # Colour change of the active markers needs a redraw.
             self.plan._redraw_markers()
-        pos = [{"id": s, "lat": v["lat"], "lon": v["lon"], "color": self.colors.get(s, "#9A938C")}
+        pos = [{"id": s, "lat": v["lat"], "lon": v["lon"], "color": self.colors.get(s, "#9A938C"),
+                "hdg": round(v.get("heading") or 0, 1)}
                for s, v in vs.items() if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
         page.runJavaScript(f"window.swarmPlan && swarmPlan.drones({json.dumps(pos)});")
         if not self._fitted and pos and not self.plan.waypoints:
