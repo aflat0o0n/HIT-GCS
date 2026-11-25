@@ -44,12 +44,12 @@ fleet stays supervised.
 
 | Area | What it shows |
 | --- | --- |
-| **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % with the cell count (e.g. `90 % 6S`), pack volts and volts per cell (e.g. `20.5 · 3.42`, orange when low, red when critical), GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
+| **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % and volts (the volts turn orange when low and red when critical; hover for volts per cell), GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
 | **Map (centre)** | Every drone in its own colour, with a heading arrow, label and trail. A red banner lists live alarms. The map's buttons sit in one column at the top right: zoom in and out, **Fit all drones** (square-corners icon), download the area for offline use, and street / satellite. |
 | **Selected drones** | Takeoff height and step, then Arm, Takeoff, Guided, Hold, Auto, Disarm, RTL and Land, acting on the ticked drones only. Each drone is checked separately: link, ID conflict, airframe type, armed state, and pre-arm checks for Arm. One confirmation lists who gets the command and who doesn't, and why. Disarm is refused for drones in the air. |
 | **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
 | **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
-| **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout, low-battery % and **low cell voltage** (default 3.50 V; 0.2 V lower is CRITICAL; "off" turns it off), and **battery cells** ("auto" works the count out from the highest voltage seen; set it if your packs are connected part-charged). A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
+| **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout and low-battery %. The battery voltage alarm needs no setting: it fires at 3.5 V per cell (CRITICAL at 3.3 V), with the cell count worked out by itself. A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
 | **Event log (under the map)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
 
 The window fits any screen size. The fleet panel (left) and the control panel (right) run the full height of the window, each about a fifth of the width (250–330 px). The map takes the rest of the width, with the event log under it. Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap between the map and the event log to see more of either.
@@ -157,7 +157,8 @@ battery fail-safe is set. ArduPilot's default is **off** (`BATT_FS_LOW_ACT = 0`)
 off.
 
 - **Check** reads the battery fail-safe of each drone. If it is off, or set for a different pack, the note
-  under the table says *"Battery fail-safe OFF or wrong for the pack on D1, D2, D3: press Apply fail-safe"*.
+  under the table says *"Press Apply fail-safe: battery fail-safe is off (details in the log)"*, and the event log
+  names each drone and what Apply fail-safe will set.
 - **Apply fail-safe** then sets, from each drone's cell count:
 
   | Parameter | 6S example | Meaning |
@@ -172,9 +173,24 @@ off.
     mAh (`BATT_LOW_MAH`).
   - The voltage is written before its action, so the action never runs against an old, wrong voltage.
   - A drone whose battery is not measured (flight battery not connected) is skipped and named in the note.
-  - The confirmation dialog lists the limits per drone, and marks any pack already below its low limit.
+  - The confirmation dialog stays short; the event log lists the limits per drone, and warns about any pack
+    already below its low limit.
 - Once it is set, the note reads *"All drones ready for swarm flight."* Set `BATT_CAPACITY` to your pack's mAh as
   well, so the % on the cards means something.
+
+## Flight logs are saved by themselves
+
+From the moment the first drone arms, the Swarm window saves two files in the same folder as the main screen's
+flight logs (`gcs_flight_logs` in your user folder, e.g. `C:\Users\<you>\gcs_flight_logs`):
+
+| File | Contents |
+| --- | --- |
+| `swarm_<date>_<time>_events.log` | the whole event log of the session, including everything before the arm (checks, fail-safe, warnings) |
+| `swarm_<date>_<time>_telemetry.csv` | once a second, for every drone: link, mode, armed, position, heights, speeds, battery (V, %, per cell), GPS, EKF, throttle |
+
+There is nothing to press. The files close one minute after the last drone disarms, and the log says
+*"Flight log saved: …"*. The next arm starts new files. Any problem the GCS notices (warnings, alarms, a drone
+restarting, a battery fail-safe that is off) goes into the event log, so it is in the saved file too.
 
 ## When a drone restarts by itself
 

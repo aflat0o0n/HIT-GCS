@@ -24,10 +24,14 @@ Three ArduCopter SITL drones ~6 m apart, with home heights 520 / 515 / 510 m
      per cell), keeps a limit the operator set that fits the pack, and the
      note then says all ready;
   6. drone 3's own battery fail-safe acts: RTL at the low limit, then LAND
-     at the critical one.
+     at the critical one;
+  7. the flight log is saved by itself: from the first arm, the session's
+     event log and 1 Hz telemetry go to GCS_LOG_DIR, and the files close
+     once nothing has been armed for a while.
 
     QT_QPA_PLATFORM=offscreen python tools/swarm_height_battery_check.py
 """
+import csv
 import os
 import shutil
 import subprocess
@@ -43,11 +47,14 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox")
 SITL = os.environ.get("SITL", "/tmp/claude-0/sitl/arducopter")
 PARM = os.environ.get("PARM", "/tmp/claude-0/sitl/copter.parm")
 WORK = os.path.abspath(os.environ.get("OUT_DIR", "swarm_height_battery_check"))
+LOGS = os.path.join(WORK, "flight_logs")
+os.environ["GCS_LOG_DIR"] = LOGS           # read when mavlink_bridge is imported
 
 from PyQt6.QtCore import QTimer, QEventLoop                     # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox           # noqa: E402
 
 import gcs_frontend_pyqt6 as g                                  # noqa: E402
+import swarm_window                                             # noqa: E402
 from swarm_engine import (battery_failsafe_plan, cell_count, cell_volts,  # noqa: E402
                           fleet_alarms, height_gap)
 
@@ -176,8 +183,11 @@ def main():
 
     # 3 (before flight) ---------------------------------------------------
     texts = {s: (sw.cards[s].vals["batt"].text(), sw.cards[s].vals["volts"].text()) for s in (1, 2, 3)}
-    check("3. cards show the cell count and volts per cell (3S in SITL)",
-          all(b.endswith("3S") and "·" in v for b, v in texts.values()), texts)
+    check("3. cards stay simple: '100 %' and '12.6 V' (per cell only in the tooltip)",
+          all(b == "100 %" and v == "12.6 V" for b, v in texts.values())
+          and "per cell (3S)" in sw.cards[1].vals["volts"].toolTip(), texts)
+    check("3. no battery settings added to Safety limits",
+          not hasattr(sw, "low_cell") and not hasattr(sw, "cells"))
 
     # 5. readiness: battery fail-safe ------------------------------------
     def readiness():
@@ -186,19 +196,28 @@ def main():
         wait_for(lambda: len(sw.readiness) == 3, 40)
         pump(1)
         return sw.ready_note.text()
+    n0 = len(sw.log.toPlainText().splitlines())
     note_text = readiness()
     acts = {s: sw.readiness[s]["batt_fs"][1] for s in (1, 2, 3)}
-    check("5. readiness: battery fail-safe OFF on D1, D2, D3 (SITL defaults), press Apply fail-safe",
-          acts == {1: 0, 2: 0, 3: 0} and "OFF or wrong for the pack on D1, D2, D3" in note_text
-          and "Apply fail-safe" in note_text and "All drones ready" not in note_text,
-          {"BATT_FS_LOW_ACT": acts, "note": note_text[-200:]})
+    tail = "\n".join(sw.log.toPlainText().splitlines()[n0:])
+    check("5. readiness: a short note; each drone's battery fail-safe problem is in the log",
+          acts == {1: 0, 2: 0, 3: 0} and "Apply fail-safe" in note_text and "All drones ready" not in note_text
+          and all(f"Drone {s}: battery fail-safe off" in tail for s in (1, 2, 3)),
+          {"note": note_text, "log": [l for l in tail.splitlines() if "battery" in l][:3]})
     eng.param_set(1, "BATT_FS_LOW_ACT", 2)
     eng.param_set(1, "BATT_LOW_VOLT", 5.0)            # 1.67 V per cell on 3S: never triggers
     eng.param_set(2, "BATT_LOW_VOLT", 11.1)           # 3.7 V per cell: the operator's, fits
+    n0 = len(sw.log.toPlainText().splitlines())
     note_text = readiness()
-    check("5. a drone with the action on but a voltage too low for the pack is still listed",
-          "on D1, D2, D3" in note_text, note_text[-200:])
+    tail = "\n".join(sw.log.toPlainText().splitlines()[n0:])
+    check("5. a drone with the action on but a voltage too low for the pack is still logged",
+          "Drone 1: battery fail-safe set for a different pack (BATT_LOW_VOLT 5 V)" in tail
+          and "Apply fail-safe" in note_text, [l for l in tail.splitlines() if "Drone 1: battery" in l])
     sw.apply_failsafe()
+    log_now = sw.log.toPlainText()
+    check("5. Apply fail-safe logs each drone's battery limits (short dialog, details in the log)",
+          all(f"Drone {s} (3S): battery fail-safe RTL at 10.5 V, land at 9.9 V" in log_now for s in (1, 2, 3)),
+          [l for l in log_now.splitlines() if "(3S)" in l][:3])
     ok = wait_for(lambda: sw.log.toPlainText().count("Fail-safe accepted") >= 3, 90)
     check("5. Apply fail-safe accepted on all three", ok,
           [l for l in sw.log.toPlainText().splitlines() if "Fail-safe" in l][-3:])
@@ -254,6 +273,21 @@ def main():
     sw.min_v.setValue(3)
     pump(3.8)
 
+    # 7. flight log saved by itself --------------------------------------
+    files = sorted(os.listdir(LOGS)) if os.path.isdir(LOGS) else []
+    ev = [f for f in files if f.endswith("_events.log")]
+    tel = [f for f in files if f.endswith("_telemetry.csv")]
+    check("7. armed: one events log and one telemetry file saved by themselves",
+          len(ev) == 1 and len(tel) == 1, files)
+    if ev and tel:
+        evt = open(os.path.join(LOGS, ev[0]), encoding="utf-8").read()
+        rows = list(csv.reader(open(os.path.join(LOGS, tel[0]), encoding="utf-8")))
+        check("7. the events log holds the session from before the arm (Apply fail-safe) and after",
+              "Apply fail-safe sent" in evt and "Takeoff" in evt and "too close" in evt, len(evt))
+        armed = {r[1] for r in rows[1:] if r[4] == "1"}
+        check("7. telemetry: rows for drones 1, 2, 3, armed, with heights",
+              armed == {"1", "2", "3"} and len(rows) > 10, (rows[0][:6], len(rows)))
+
     # 4. battery falls ------------------------------------------------------
     eng.param_set(3, "SIM_BATT_VOLTAGE", 10.2)        # 3.4 V per cell
     kinds = lambda: {k[0] for k in sw._alarm_keys if k[1] == (3,)}
@@ -281,11 +315,17 @@ def main():
     check("4. clears when the voltage recovers", ok, sorted(kinds()))
     check("4. drones 1 and 2 never got a voltage alarm",
           not any(k[0] == "cell_volts" and k[1] != (3,) for k in sw._alarm_keys)
-          and "Drone 1: battery" not in sw.log.toPlainText()
-          and "Drone 2: battery" not in sw.log.toPlainText())
+          and "ALARM Drone 1: battery" not in sw.log.toPlainText()
+          and "ALARM Drone 2: battery" not in sw.log.toPlainText())
 
     sw.group("land", everyone=True)
     wait_for(lambda: all(not V(s).get("armed") for s in (1, 2, 3)), 60)
+    swarm_window.FLIGHT_LOG_IDLE_S = 4.0
+    ok = wait_for(lambda: "Flight log saved" in sw.log.toPlainText(), 20)
+    evt = open(os.path.join(LOGS, ev[0]), encoding="utf-8").read() if ev else ""
+    check("7. after landing the files are closed and the log says where they are",
+          ok and "Flight log saved" in evt and "Land sent" in evt, [l for l in sw.log.toPlainText().splitlines()
+                                                             if "Flight log" in l])
     with open(os.path.join(WORK, "swarm_log.txt"), "w") as f:
         f.write(sw.log.toPlainText())
     sw._force_close = True

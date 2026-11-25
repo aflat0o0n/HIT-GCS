@@ -33,11 +33,23 @@ from PyQt6.QtWidgets import (
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
+import csv
+from datetime import datetime
+
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
+from mavlink_bridge import LOG_DIR
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
                           SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
+
+# Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
+# worked out from the highest voltage seen. Fixed defaults, not settings: the
+# operator should not have to tune them.
+LOW_CELL_V = 3.5
+# A swarm flight log is saved automatically from the first arm until no
+# drone has been armed for this long (then the next arm starts a new file).
+FLIGHT_LOG_IDLE_S = 60.0
 
 # One colour per drone, assigned in join order and kept for the session.
 DRONE_COLORS = ["#4FA3D8", "#E8892B", "#4FBF72", "#C77DDB", "#E2463F",
@@ -51,6 +63,10 @@ ALARM_HOLD_S = 3.0          # an alarm clears only after this long clear
 SIDE_SHARE, SIDE_MIN, SIDE_MAX = 0.2, 250, 330
 LOG_HEIGHT = 130           # the event log's starting height (under the map); drag to resize
 BTN_H, FIELD_H = 24, 22    # compact controls: more of the panel fits without scrolling
+
+
+def _r(x, nd=1):
+    return None if x is None else round(x, nd)
 
 
 class SwarmThread(QThread):
@@ -236,7 +252,7 @@ class DroneCard(QFrame):
             self.alarm = on
             self._restyle()
 
-    def update_from(self, v, cells=0, low_cell_v=0.0):
+    def update_from(self, v, low_cell_v=LOW_CELL_V):
         g = self.g
         if v["interface"] is None:
             # Shown for awareness only: the Swarm is for copters.
@@ -297,19 +313,14 @@ class DroneCard(QFrame):
             "ekf": "--" if v.get("ekf_ok") is None else ("ok" if v["ekf_ok"] else "BAD"),
             "thr": f(v.get("throttle"), "{}", " %"),
         }
-        # Volts per cell next to the pack voltage: the % is only an estimate
-        # from current drawn, the voltage is measured.
-        cell, n = cell_volts(v, cells)
+        # The pack voltage turns orange when low and red when critical (per
+        # cell, averaged): the % is only an estimate from current drawn.
+        cell, n = cell_volts(v)
         vcol = g.TEXT
         if cell is not None:
-            vals["batt"] += f" {n}S"
-            vals["volts"] = f"{v['batt_v']:.1f} · {cell:.2f}"
-            if low_cell_v and cell < low_cell_v:
+            if cell < low_cell_v:
                 vcol = "#E2463F" if cell < low_cell_v - CELL_CRITICAL_BELOW_V else "#E8892B"
-            self.vals["volts"].setToolTip(
-                f"Pack {v['batt_v']:.1f} V · {cell:.2f} V per cell ({n} cells"
-                + (", set in Safety limits)" if cells else
-                   ", worked out from the highest voltage seen; set it in Safety limits if wrong)"))
+            self.vals["volts"].setToolTip(f"{cell:.2f} V per cell ({n}S)")
         for k, t in vals.items():
             self.vals[k].setText(t)
         self.vals["volts"].setStyleSheet(
@@ -434,6 +445,12 @@ class SwarmWindow(QMainWindow):
         self._alarm_keys = {}
         self._alarm_seen = {}
         self.readiness = {}
+        # Automatic flight log: every event-log line of the session is kept
+        # here, and written to disk from the first arm (see _flight_log_tick).
+        self._log_history = []
+        self._flog = None              # (events file, telemetry file, csv writer, path)
+        self._flog_armed_t = 0.0
+        self._flog_row_t = 0.0
         self._link_chips = {}
 
         self._recheck = QTimer(self)
@@ -806,21 +823,10 @@ class SwarmWindow(QMainWindow):
         self.min_v = self._spin(3, 0, 100, 0.5, " m", 1)
         self.lost_s = self._spin(5, 2, 60, 1, " s")
         self.low_batt = self._spin(25, 0, 90, 1, " %")
-        self.low_cell = self._spin(3.5, 0, 4.2, 0.05, " V", 2)
-        self.low_cell.setSpecialValueText("off")
-        self.cells = self._spin(0, 0, 14, 1, " S")
-        self.cells.setSpecialValueText("auto")
         self._row(b, "Min horizontal gap", self.min_h)
         self._row(b, "Min vertical gap", self.min_v)
         self._row(b, "Link lost after", self.lost_s)
         self._row(b, "Low battery at", self.low_batt)
-        self._row(b, "Low cell voltage", self.low_cell)
-        self._row(b, "Battery cells", self.cells)
-        self.low_cell.setToolTip("Alarm when a drone's battery falls below this per cell (averaged "
-                                 "over a few seconds); 0.2 V lower is CRITICAL. The % is only "
-                                 "estimated from current drawn; the voltage is measured.")
-        self.cells.setToolTip("Cells in the drones' packs. 'auto' works it out from the highest "
-                              "voltage seen, which can be wrong for a pack connected half empty.")
         self.min_h.setToolTip("Alarm when two airborne drones are closer than this sideways "
                               "AND closer than the vertical gap")
         self.min_v.setToolTip("Alarm when two airborne drones are closer than this in height "
@@ -937,7 +943,7 @@ class SwarmWindow(QMainWindow):
     def _cfg(self):
         return {"min_h_m": self.min_h.value(), "min_v_m": self.min_v.value(),
                 "lost_after_s": self.lost_s.value(), "low_batt_pct": self.low_batt.value(),
-                "low_cell_v": self.low_cell.value(), "cells": int(self.cells.value())}
+                "low_cell_v": LOW_CELL_V, "cells": 0}
 
     def _on_fleet(self, snap):
         self.snap = snap
@@ -957,7 +963,7 @@ class SwarmWindow(QMainWindow):
                 pos = sorted(self.cards).index(sid) + 1     # +1: the empty-state label
                 self.cards_lay.insertWidget(pos, card)
                 self.empty.hide()
-            self.cards[sid].update_from(v, self.cells.value(), self.low_cell.value())
+            self.cards[sid].update_from(v)
         # A drone renumbered with Set ID is gone under its old ID.
         for sid in [s for s in self.cards if s not in {v["sysid"] for v in vs}]:
             card = self.cards.pop(sid)
@@ -968,6 +974,8 @@ class SwarmWindow(QMainWindow):
                 self.focus_id = None
         if not self.cards:
             self.empty.show()
+        if self._flog is not False:
+            self._flight_log_tick(vs)
         self.fleet_count.setText(f"{len(vs)} drone{'' if len(vs) == 1 else 's'}")
         self._update_selection_label()
 
@@ -1194,43 +1202,37 @@ class SwarmWindow(QMainWindow):
                 if c == 4:
                     it.setForeground(Qt.GlobalColor.green if not issues else Qt.GlobalColor.red)
                 self.ready_table.setItem(i, c, it)
-        batt = self._battery_failsafe_notes(rows)
+        batt_todo = self._battery_failsafe_notes(rows)
         if issues_total:
             note = "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes."
-        elif batt:
-            note = "Swarm settings OK."
+        elif batt_todo:
+            note = "Press Apply fail-safe: battery fail-safe is off (details in the log)."
         else:
             note = "All drones ready for swarm flight."
-        if batt:
-            note += ("<br><span style='color:#E8892B'>" + "<br>".join(html.escape(t) for t in batt)
-                     + "</span>")
         self.ready_note.setText(note)
 
     def _battery_failsafe_notes(self, rows):
-        """Lines for the note under the readiness table. The battery
-        fail-safe is set on the drone; Apply fail-safe sets it where it is
-        off or made for a different pack (see battery_failsafe_plan)."""
+        """Log, per drone, a battery fail-safe that Apply fail-safe would set
+        (off, or made for a different pack - see battery_failsafe_plan), or a
+        battery that is not measured. Returns the drones that need it."""
         live = {v["sysid"]: v for v in self.snap["vehicles"]}
-        todo, unmeasured = [], []
+        todo = []
         for sid, r in rows:
             cur = {k: r.get(k, (None, None))[1] for k in
                    ("batt_fs", "batt_low_v", "batt_low_mah", "batt_crt_act", "batt_crt_v")}
             if cur["batt_fs"] is None:
                 continue                    # no battery parameters on this drone
-            plan = battery_failsafe_plan(cell_count(live.get(sid, {}), int(self.cells.value())), cur)
+            plan = battery_failsafe_plan(cell_count(live.get(sid, {})), cur)
             if plan is None:
-                unmeasured.append(f"D{sid}")
+                self._log(f"Drone {sid}: battery not measured - connect its flight battery and "
+                          "press Check, so its battery fail-safe can be set", "warning")
             elif plan:
-                todo.append(f"D{sid}")
-        out = []
-        if todo:
-            out.append(f"Battery fail-safe OFF or wrong for the pack on {', '.join(todo)}: press "
-                       f"Apply fail-safe (RTL at {BATT_LOW_CELL_V:.1f} V, land at "
-                       f"{BATT_CRT_CELL_V:.1f} V per cell).")
-        if unmeasured:
-            out.append(f"Battery not measured on {', '.join(unmeasured)}: connect the flight battery "
-                       f"and press Check, so its fail-safe can be set.")
-        return out
+                todo.append(sid)
+                what = ("off" if cur["batt_fs"] == 0 else
+                        f"set for a different pack (BATT_LOW_VOLT {cur['batt_low_v'] or 0:g} V)")
+                self._log(f"Drone {sid}: battery fail-safe {what}. Apply fail-safe sets it: "
+                          + ", ".join(f"{n} = {v:g}" for n, v in plan), "warning")
+        return todo
 
     def apply_failsafe(self):
         vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
@@ -1241,31 +1243,13 @@ class SwarmWindow(QMainWindow):
         if not vs:
             self._log("Apply fail-safe: no live drones", "warning")
             return
-        cells = {v["sysid"]: cell_count(v, int(self.cells.value())) for v in vs}
-        lines = []
-        for v in vs:
-            n = cells[v["sysid"]]
-            if not n:
-                lines.append(f"     D{v['sysid']}: battery not measured - skipped")
-                continue
-            low, crt = BATT_LOW_CELL_V * n, BATT_CRT_CELL_V * n
-            now = v.get("batt_v")
-            warn = "  << below the low limit now: charge it" if now and now < low + 0.1 * n else ""
-            lines.append(f"     D{v['sysid']} ({n}S): RTL at {low:.1f} V, land at {crt:.1f} V"
-                         + (f" (now {now:.1f} V)" if now else "") + warn)
+        cells = {v["sysid"]: cell_count(v) for v in vs}
         if QMessageBox.question(
-                self, "Apply swarm fail-safe",
-                "On every live drone:\n\n"
-                "  1. Let it hear this GCS: MAV_GCS_SYSID = 254, MAV_GCS_SYSID_HI = 255\n"
-                "     (254 is this GCS, 255 Mission Planner)\n"
-                "  2. After 2.5 s, turn on its GCS-loss fail-safe\n"
-                "     (FS_GCS_ENABLE / FS_GCS_ENABL = 1: return home if this GCS goes silent)\n"
-                "  3. Battery fail-safe, only where it is off or set for a different pack:\n"
-                + "\n".join(lines) + "\n"
-                "     (ArduPilot acts after 10 s below a limit, so a short sag does not trigger it.\n"
-                "      Limits you set yourself that fit the pack are kept.)\n\n"
-                "The order matters: turning the GCS fail-safe on before the drone hears this\n"
-                "GCS makes it declare the GCS lost at once.\n\nApply?",
+                self, "Apply fail-safe",
+                "Every live drone will:\n\n"
+                "  • return home if this GCS goes silent\n"
+                "  • return home on low battery, and land on critical battery\n\n"
+                "Apply?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
@@ -1294,6 +1278,18 @@ class SwarmWindow(QMainWindow):
             return {"accepted": ok, "result": "; ".join(out)}
         self._log("Apply fail-safe sent to drone" + ("s " if len(vs) > 1 else " ")
                   + ", ".join(str(v["sysid"]) for v in vs), "info")
+        for v in vs:
+            n = cells[v["sysid"]]
+            if not n:
+                self._log(f"Drone {v['sysid']}: battery not measured - its battery fail-safe is "
+                          "not set (connect the flight battery, then Apply fail-safe again)", "warning")
+                continue
+            low, crt, now = BATT_LOW_CELL_V * n, BATT_CRT_CELL_V * n, v.get("batt_v")
+            self._log(f"Drone {v['sysid']} ({n}S): battery fail-safe RTL at {low:.1f} V, "
+                      f"land at {crt:.1f} V" + (f", now {now:.1f} V" if now else ""), "info")
+            if now and now < low + 0.1 * n:
+                self._log(f"Drone {v['sysid']}: battery {now:.1f} V is at or below its low limit "
+                          f"{low:.1f} V - charge it before flying", "warning")
         for v in vs:
             self.thread.submit("failsafe", v["sysid"], "Fail-safe", apply, v["sysid"])
 
@@ -1407,8 +1403,87 @@ class SwarmWindow(QMainWindow):
         who = f"D{e['sysid']}: " if e["sysid"] is not None and e["severity"] == "vehicle" else ""
         self._log(who + e["text"], sev)
 
+    # ========================================================== flight log
+    # Real flights need a record without anyone remembering to copy the
+    # log: from the first arm, the whole event log of the session (with
+    # what happened before the arm) and the fleet's telemetry once a second
+    # are written to the same folder as the main screen's flight logs
+    # (~/gcs_flight_logs, or GCS_LOG_DIR). The files close once no drone
+    # has been armed for FLIGHT_LOG_IDLE_S; the next arm starts new ones.
+    _FLOG_FIELDS = ["time", "drone", "link", "mode", "armed", "lat", "lon", "alt_rel_m",
+                    "alt_amsl_m", "gs_ms", "climb_ms", "batt_v", "batt_pct", "cell_v",
+                    "gps_fix", "sats", "hdop", "ekf_ok", "throttle"]
+
+    def _flight_log_tick(self, vs):
+        now = time.time()
+        armed = any(v.get("armed") for v in vs)
+        if armed:
+            self._flog_armed_t = now
+        if self._flog is None and armed:
+            self._flight_log_open(vs)
+        elif self._flog and not armed and now - self._flog_armed_t > FLIGHT_LOG_IDLE_S:
+            self._flight_log_close()
+        if self._flog and now - self._flog_row_t >= 1.0:
+            self._flog_row_t = now
+            stamp = datetime.now().strftime("%H:%M:%S")
+            w = self._flog[2]
+            try:
+                for v in vs:
+                    cell, _ = cell_volts(v)
+                    w.writerow([stamp, v["sysid"], v["link_state"], v.get("mode"), int(bool(v.get("armed"))),
+                                v.get("lat"), v.get("lon"), _r(v.get("alt_rel")), _r(v.get("alt_amsl")),
+                                _r(v.get("gs")), _r(v.get("climb")), _r(v.get("batt_v"), 2),
+                                v.get("batt_pct"), _r(cell, 2), v.get("gps_fix"), v.get("sats"),
+                                _r(v.get("hdop")), v.get("ekf_ok"), v.get("throttle")])
+                self._flog[1].flush()
+            except (OSError, ValueError):
+                pass
+
+    def _flight_log_open(self, vs):
+        stem = datetime.now().strftime("swarm_%Y%m%d_%H%M%S")
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            ev = open(LOG_DIR / f"{stem}_events.log", "w", encoding="utf-8")
+            tel = open(LOG_DIR / f"{stem}_telemetry.csv", "w", newline="", encoding="utf-8")
+        except OSError as e:
+            self._flog = False         # do not retry every 200 ms
+            self._log(f"Flight log could not be saved in {LOG_DIR}: {e}", "error")
+            return
+        ev.write(f"HIT GCS swarm flight log, {datetime.now():%Y-%m-%d %H:%M:%S}\n"
+                 f"Links: {', '.join(l['connection'] for l in self.snap.get('links', []))}\n"
+                 f"Drones: {', '.join(str(v['sysid']) for v in vs)}\n\n")
+        ev.write("\n".join(self._log_history) + "\n")
+        ev.flush()
+        w = csv.writer(tel)
+        w.writerow(self._FLOG_FIELDS)
+        self._flog = (ev, tel, w, LOG_DIR / stem)
+        self._log(f"Flight log: saving to {LOG_DIR / stem}_events.log and _telemetry.csv", "info")
+
+    def _flight_log_close(self):
+        if not self._flog:
+            self._flog = None
+            return
+        path = self._flog[3]
+        self._log(f"Flight log saved: {path}_events.log", "success")
+        for f in self._flog[:2]:
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._flog = None
+
     # ================================================================ misc
     def _log(self, text, sev="info"):
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self._log_history.append(line)
+        if len(self._log_history) > 20000:
+            del self._log_history[:5000]
+        if self._flog:
+            try:
+                self._flog[0].write(line + "\n")
+                self._flog[0].flush()
+            except OSError:
+                pass
         col = {"error": "#FF8A80", "warning": "#E8892B", "success": "#4FBF72",
                "notice": "#D4B02E"}.get(sev, self.g.TEXT)
         self.log.appendHtml(f"<span style='color:#8C857E'>{time.strftime('%H:%M:%S')}</span> "
@@ -1427,6 +1502,7 @@ class SwarmWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._force_close:
+            self._flight_log_close()
             self.thread.stop()
             event.accept()
             return

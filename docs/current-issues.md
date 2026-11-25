@@ -99,8 +99,9 @@ the critical one, while drones 1 and 2 flew on. **On the drones:** press Check, 
 note should read "All drones ready for swarm flight". Also set `BATT_CAPACITY`.
 
 **Built (2026-11-25):**
-- **Cards:** show the cell count and volts per cell, orange when low and red when critical.
-- **Safety limits:** new "Low cell voltage" (3.50 V; 0.2 V lower is CRITICAL) and "Battery cells" (auto).
+- **Cards:** the volts turn orange when low and red when critical (volts per cell in the tooltip).
+- **No new settings:** the alarm is fixed at 3.5 V per cell (CRITICAL 3.3 V), and the cell count is worked out by
+  itself. (Two Safety-limit rows were added on 2026-11-25 and removed on 2026-11-26, to keep the screen simple.)
 - **Readiness:** notes a battery fail-safe that is off, has no limit, or has a `BATT_LOW_VOLT` too low for
   the pack. The fail-safe itself is still set on the drone.
 - **Test:** the same check, `tools/swarm_height_battery_check.py`.
