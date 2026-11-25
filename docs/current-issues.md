@@ -1,4 +1,4 @@
-# Current issues: three-drone ESP32 bench (2026-11-24)
+# Current issues: three-drone ESP32 swarm (updated 2026-11-25)
 
 [← Documentation home](Home.md) · [Swarm user guide](user-guide/swarm.md) ·
 [Project memory](memory.md)
@@ -7,6 +7,118 @@ This page records where the real-hardware swarm bench stands: what was found,
 what the GCS now does about it, and what is still open on the drones. It
 comes from the discussion of 2026-11-23 and 2026-11-24. Update it as issues
 are closed.
+
+## First three-drone flight (2026-11-25): issues and plan
+
+All three drones flew together on the ESP32 link: Guided, armed, staggered takeoff to 10 / 15 / 20 m.
+All three cards stayed **LIVE** (heartbeat 0.5 s, 44 msg/s on COM3), EKF ok, GPS 3D with 41-45
+satellites. The drones were placed about 5 m apart. What went wrong, why, and what to do about it:
+
+| # | What was seen | Most likely cause | Fix | Who |
+| --- | --- | --- | --- | --- |
+| F1 | Separation alarm on all three pairs: "4 m apart, **0.6 m in height**", "5 m apart, 0.4 m", "10 m apart, 0.2 m", while the cards showed 8.9 / 14.8 / 19.7 m | The alarm compares **heights above sea level**, and each drone's sea-level height comes from **its own GPS**, which can be several metres off. The real height gaps were about 5 m. | GCS: compare height above take-off for drones launched from the same field | code (plan below) |
+| F2 | During the climb: "2.9 m / 3.0 m / 2.5 m in height" alarms | All three leave the ground together, 5 m apart: for a few seconds they really are at nearly the same height, closer than the 10 m / 3 m limits | Field: place drones 15 m apart. GCS: staged takeoff (one after the other) | field now, code later |
+| F3 | Batteries show 90-94 % but 20.5-22.0 V | The % is counted from current used (`BATT_CAPACITY`), not measured. 20.5 V on a 6S pack is 3.4 V per cell, which is low for a hover | Check `BATT_CAPACITY`, charge fully, set voltage fail-safes. GCS: show volts per cell and alarm on it | field + code |
+| F4 | Drone 1: "EKF3 lane switch 1", "EKF primary changed:1" in flight | Its two IMUs or compass disagreed: vibration, magnetic interference or a sensor issue | Check its onboard log (VIBE, MAG, XKF4) before the next flight | field |
+| F5 | Map was blank grey; the three markers sat on top of each other | No map tiles for this field (offline set does not cover it, or no internet). At 5 m spacing the markers overlap | Download tiles for the field before going out; zoom in. GCS: a later improvement | field |
+
+### F1: why the height gap was wrong
+
+Each drone reports two heights: above its **take-off point** (from its barometer, accurate to well under
+a metre for a short flight) and above **sea level**. The sea-level height starts from the drone's GPS
+reading at power-up. A small GPS's height can easily be 5-10 m off, and three drones get three different
+errors. The Swarm window used the sea-level height to compare drones. Worked through from the
+screenshot:
+
+| Drone | Above take-off (card) | Sea-level gap to drone 1 (alarm) | So its sea-level start point was |
+| --- | --- | --- | --- |
+| 1 | 8.9 m | | (reference) |
+| 2 | 14.8 m | 0.6 m | about 5 m lower than drone 1's |
+| 3 | 19.7 m | 0.4 m | about 10 m lower than drone 1's |
+
+The drones took off side by side on the same ground, so their take-off points are at the same height in
+reality. The 5 m and 10 m differences are GPS error, and the real height gaps were about 6 m and 11 m:
+safe, above the 3 m limit. The alarms were false.
+
+To confirm, either of these:
+- **From the ground:** did the drones look about 5 m apart in height?
+- **From the onboard logs:** compare the three drones' home or origin altitudes (`ORGN` / `GPS.Alt` at
+  arming). If they differ by about 5 m and 10 m, this is confirmed.
+
+**Plan (GCS change):**
+- **Same field:** for two drones whose take-off points are within 50 m of each other, compare their
+  **heights above take-off**. On one field the ground is level to within a metre or so.
+- **Different launch sites:** for drones launched further apart, keep the sea-level comparison.
+- **Alarm text:** show which height was used, e.g. "6 m apart in height (above take-off)".
+- **Test:** in SITL, start three drones with deliberately different GPS heights. There must be no false
+  alarm, and a real conflict (same height, close together) must still alarm.
+
+### F2: drones 5 m apart at take-off
+
+When everyone takes off at once, all the drones pass through the same heights at the same time. For the
+first few seconds they are 4-10 m apart horizontally and 0-3 m apart vertically. That is a real risk:
+GPS drift plus wind can move each drone 1-3 m. The alarm was right to fire then.
+
+**Field rule (from now):**
+- Place the drones **at least 15 m apart**: more than the 10 m limit plus GPS error. The flight guide
+  already says 15 m.
+- Keep the 10 m / 3 m limits as they are.
+
+**Plan (GCS change, later):** an optional **staged takeoff**. Drone 1 climbs first, and each next drone
+starts only when the previous one has passed the vertical limit (3 m) above its own target layer. Until
+then, take off one drone at a time by hand: tick one card, press Takeoff, wait, tick the next.
+
+### F3: battery percentage vs voltage
+
+The card's % is ArduPilot's estimate from the current drawn since power-up. It assumes the pack started
+full and that `BATT_CAPACITY` matches the pack, so it can say 90 % on a half-empty battery. Voltage is
+measured:
+- full 6S pack: 25.2 V (4.2 V per cell);
+- the bench readings before the flight: 24.4-24.7 V;
+- in flight: 20.5-22.0 V, which is 3.4-3.7 V per cell.
+
+Drone 3 at 20.5 V while hovering at 16 % throttle is low.
+
+**Before the next flight, on each drone:**
+- check `BATT_CAPACITY` matches the pack (mAh);
+- check `BATT_LOW_VOLT` (e.g. 21.0 V for 6S) and `BATT_CRT_VOLT` (e.g. 19.8 V);
+- check `BATT_FS_LOW_ACT = 2` (RTL);
+- charge every pack fully.
+
+**Plan (GCS change):**
+- show **volts per cell** on each card (the cell count is worked out from the voltage);
+- add a per-cell low-voltage alarm (e.g. 3.5 V warning, 3.3 V critical) next to the % alarm;
+- add the battery fail-safe to the readiness table.
+
+### F4: drone 1 EKF lane switch
+
+ArduPilot runs one EKF per IMU and switches to the healthier one when they disagree. A switch in flight
+is not a failure by itself, but it is a warning sign. Before the next flight:
+- download drone 1's onboard log and check **VIBE**: X/Y/Z under 30 m/s², no clipping;
+- check its compass (**MAG**) for jumps when the motors run;
+- check the **XKF4** innovations;
+- balance or replace props, check the FC's vibration mounting, and redo the compass calibration away
+  from metal.
+
+### F5: map
+
+- **Tiles:** the Swarm map uses the same tiles as the main map. Before going to a new field, download
+  tiles for it (`GCS_Project/download_tiles.py`, with the field's coordinates), or have internet on the
+  laptop.
+- **Overlapping markers:** at 15 m spacing the markers separate when you zoom in. A future GCS change
+  could fan out overlapping labels.
+
+### Order of work
+
+1. **Field, before the next flight (no code):**
+   - place the drones 15 m apart;
+   - take off one drone at a time;
+   - check the battery parameters and charge the packs;
+   - check drone 1's vibration and compass;
+   - download map tiles for the field.
+2. **GCS, safety first:** F1 (height comparison) and F3 (per-cell voltage alarm), each tested in SITL
+   with the existing swarm tests re-run.
+3. **GCS, convenience:** staged takeoff (F2), then the marker fan-out (F5).
 
 ## The setup
 
@@ -24,8 +136,8 @@ are closed.
 | # | Issue | Status |
 | --- | --- | --- |
 | 1 | All drones on system ID 1: one card, one Arm armed two drones | **Fixed on the drones** (IDs 1, 2, 3 set in Mission Planner). GCS now detects it. |
-| 2 | Drone 3 restarts by itself every ~33 s | **Open**, most likely the ESP32 powered from the FC |
-| 3 | Drone 1 flight controller stops talking (its ESP32 stays on) | **Open**, most likely the same cause |
+| 2 | Drone 3 restarts by itself every ~33 s | All three drones stayed LIVE through the 2026-11-25 flight; **confirm what was changed** and record it here |
+| 3 | Drone 1 flight controller stops talking (its ESP32 stays on) | As above: not seen in the 2026-11-25 flight |
 | 4 | Drone 3 will not arm: "RC not found" | **Open**, needs a bound receiver |
 | 5 | Ground ESP32 uses system ID 254, the same as this GCS | Known, warned in the log; change it if the firmware allows |
 | 6 | Drones armed indoors with no GPS fix and EKF BAD | Reminder: **props off** for all bench tests |
