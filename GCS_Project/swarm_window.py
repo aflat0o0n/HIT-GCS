@@ -35,7 +35,8 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
-                          CELL_CRITICAL_BELOW_V, SwarmEngine, cell_count, cell_volts,
+                          BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
+                          SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 
 # One colour per drone, assigned in join order and kept for the session.
@@ -1193,37 +1194,42 @@ class SwarmWindow(QMainWindow):
                 if c == 4:
                     it.setForeground(Qt.GlobalColor.green if not issues else Qt.GlobalColor.red)
                 self.ready_table.setItem(i, c, it)
-        note = ("All drones ready for swarm flight." if not issues_total else
-                "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes.")
         batt = self._battery_failsafe_notes(rows)
+        if issues_total:
+            note = "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes."
+        elif batt:
+            note = "Swarm settings OK."
+        else:
+            note = "All drones ready for swarm flight."
         if batt:
-            note += ("<br><span style='color:#E8892B'>Battery fail-safe: "
-                     + html.escape("; ".join(batt)) + "</span>")
+            note += ("<br><span style='color:#E8892B'>" + "<br>".join(html.escape(t) for t in batt)
+                     + "</span>")
         self.ready_note.setText(note)
 
     def _battery_failsafe_notes(self, rows):
-        """Per-drone problems with the battery fail-safe, set on the drone
-        (Parameter screen or Mission Planner): ArduPilot only acts on a low
-        battery when BATT_FS_LOW_ACT is set AND a low voltage or mAh limit
-        is set; a voltage limit made for a smaller pack never triggers."""
-        out = []
+        """Lines for the note under the readiness table. The battery
+        fail-safe is set on the drone; Apply fail-safe sets it where it is
+        off or made for a different pack (see battery_failsafe_plan)."""
         live = {v["sysid"]: v for v in self.snap["vehicles"]}
+        todo, unmeasured = [], []
         for sid, r in rows:
-            act = r.get("batt_fs", (None, None))[1]
-            lv = r.get("batt_low_v", (None, None))[1]
-            mah = r.get("batt_low_mah", (None, None))[1]
-            if act is None:
-                continue
-            if act == 0:
-                out.append(f"D{sid} off (BATT_FS_LOW_ACT = 0; 2 = RTL)")
-                continue
-            if not lv and not mah:
-                out.append(f"D{sid} has no limit (BATT_LOW_VOLT and BATT_LOW_MAH are 0)")
-                continue
-            n = cell_count(live.get(sid, {}), int(self.cells.value()))
-            if lv and n and lv / n < 3.0:
-                out.append(f"D{sid} BATT_LOW_VOLT {lv:g} V is {lv / n:.2f} V per cell for a {n}S "
-                           f"pack - it would never trigger (about {3.5 * n:.1f} V)")
+            cur = {k: r.get(k, (None, None))[1] for k in
+                   ("batt_fs", "batt_low_v", "batt_low_mah", "batt_crt_act", "batt_crt_v")}
+            if cur["batt_fs"] is None:
+                continue                    # no battery parameters on this drone
+            plan = battery_failsafe_plan(cell_count(live.get(sid, {}), int(self.cells.value())), cur)
+            if plan is None:
+                unmeasured.append(f"D{sid}")
+            elif plan:
+                todo.append(f"D{sid}")
+        out = []
+        if todo:
+            out.append(f"Battery fail-safe OFF or wrong for the pack on {', '.join(todo)}: press "
+                       f"Apply fail-safe (RTL at {BATT_LOW_CELL_V:.1f} V, land at "
+                       f"{BATT_CRT_CELL_V:.1f} V per cell).")
+        if unmeasured:
+            out.append(f"Battery not measured on {', '.join(unmeasured)}: connect the flight battery "
+                       f"and press Check, so its fail-safe can be set.")
         return out
 
     def apply_failsafe(self):
@@ -1235,14 +1241,30 @@ class SwarmWindow(QMainWindow):
         if not vs:
             self._log("Apply fail-safe: no live drones", "warning")
             return
+        cells = {v["sysid"]: cell_count(v, int(self.cells.value())) for v in vs}
+        lines = []
+        for v in vs:
+            n = cells[v["sysid"]]
+            if not n:
+                lines.append(f"     D{v['sysid']}: battery not measured - skipped")
+                continue
+            low, crt = BATT_LOW_CELL_V * n, BATT_CRT_CELL_V * n
+            now = v.get("batt_v")
+            warn = "  << below the low limit now: charge it" if now and now < low + 0.1 * n else ""
+            lines.append(f"     D{v['sysid']} ({n}S): RTL at {low:.1f} V, land at {crt:.1f} V"
+                         + (f" (now {now:.1f} V)" if now else "") + warn)
         if QMessageBox.question(
                 self, "Apply swarm fail-safe",
                 "On every live drone:\n\n"
                 "  1. Let it hear this GCS: MAV_GCS_SYSID = 254, MAV_GCS_SYSID_HI = 255\n"
                 "     (254 is this GCS, 255 Mission Planner)\n"
                 "  2. After 2.5 s, turn on its GCS-loss fail-safe\n"
-                "     (FS_GCS_ENABLE / FS_GCS_ENABL = 1: return home if this GCS goes silent)\n\n"
-                "The order matters: turning the fail-safe on before the drone hears this\n"
+                "     (FS_GCS_ENABLE / FS_GCS_ENABL = 1: return home if this GCS goes silent)\n"
+                "  3. Battery fail-safe, only where it is off or set for a different pack:\n"
+                + "\n".join(lines) + "\n"
+                "     (ArduPilot acts after 10 s below a limit, so a short sag does not trigger it.\n"
+                "      Limits you set yourself that fit the pack are kept.)\n\n"
+                "The order matters: turning the GCS fail-safe on before the drone hears this\n"
                 "GCS makes it declare the GCS lost at once.\n\nApply?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -1266,11 +1288,37 @@ class SwarmWindow(QMainWindow):
             name = eng.fs_gcs_param(sid)
             r = eng.param_set(sid, name, 1)
             out.append(f"{name}=1: {r['result']}")
-            return {"accepted": r["accepted"], "result": "; ".join(out)}
+            if not r["accepted"]:
+                return {"accepted": False, "result": "; ".join(out)}
+            ok = self._apply_battery_failsafe(eng, sid, cells.get(sid), out)
+            return {"accepted": ok, "result": "; ".join(out)}
         self._log("Apply fail-safe sent to drone" + ("s " if len(vs) > 1 else " ")
                   + ", ".join(str(v["sysid"]) for v in vs), "info")
         for v in vs:
             self.thread.submit("failsafe", v["sysid"], "Fail-safe", apply, v["sysid"])
+
+    @staticmethod
+    def _apply_battery_failsafe(eng, sid, n, out):
+        """Write the battery fail-safe planned for one drone (worker thread).
+        Appends to `out`; returns False only when a write is refused."""
+        names = {"batt_fs": "BATT_FS_LOW_ACT", "batt_low_v": "BATT_LOW_VOLT",
+                 "batt_low_mah": "BATT_LOW_MAH", "batt_crt_act": "BATT_FS_CRT_ACT",
+                 "batt_crt_v": "BATT_CRT_VOLT"}
+        cur = {k: eng.param_get(sid, p) for k, p in names.items()}
+        plan = battery_failsafe_plan(n, cur)
+        if plan is None:
+            out.append("battery fail-safe not set: " + ("no battery parameters" if cur["batt_fs"] is None
+                                                        else "battery not measured"))
+            return True
+        if not plan:
+            out.append("battery fail-safe already set")
+            return True
+        for name, val in plan:
+            r = eng.param_set(sid, name, val)
+            out.append(f"{name}={val:g}: {r['result']}")
+            if not r["accepted"]:
+                return False
+        return True
 
     def set_system_id(self):
         ticked = [v for v in self.snap["vehicles"]

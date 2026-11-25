@@ -33,7 +33,9 @@ fleet stays supervised.
    `MAV_GCS_SYSID_HI` = 255, so the drone hears this GCS. 2.5 s later it
    turns on the GCS-loss fail-safe (`FS_GCS_ENABLE` / `FS_GCS_ENABL` = 1).
    The order matters: the other way round, the drone declares the GCS lost
-   at once.
+   at once. It then sets the **battery fail-safe** where it is off or made for
+   a different pack: return home at 3.5 V per cell and land at 3.3 V per cell
+   (see *Battery fail-safe on the drone* below).
 5. **Write staggered RTL altitudes,** e.g. 30 / 35 / 40 m, so the drones never
    return home at the same height (`RTL_ALT_M`).
 6. **Check again.** Every drone should show **OK**.
@@ -149,11 +151,30 @@ pack started full and that `BATT_CAPACITY` is right, so it can show 90 % on a ti
 measured. The per-cell alarm uses the voltage averaged over a few seconds, so a short sag on a punch-out does
 not trip it.
 
-**Battery fail-safe on the drone.** **Check** also reads `BATT_FS_LOW_ACT`, `BATT_LOW_VOLT` and `BATT_LOW_MAH`,
-and notes under the table any drone whose battery fail-safe is off, has no limit, or has a `BATT_LOW_VOLT`
-below 3.0 V per cell (a 3S value on a 6S pack never triggers). Fix those on the Parameter screen or in Mission
-Planner: for example `BATT_FS_LOW_ACT = 2` (RTL), `BATT_LOW_VOLT = 21.0` for 6S. These notes do not change the
-OK in the Result column, which covers the swarm settings.
+**Battery fail-safe on the drone.** The alarm above only warns you; the drone acts by itself only if its own
+battery fail-safe is set. ArduPilot's default is **off** (`BATT_FS_LOW_ACT = 0`), and its default low voltage,
+10.5 V, is a 3S value that never triggers on a 6S pack. On the first three-drone flight all three drones had it
+off.
+
+- **Check** reads the battery fail-safe of each drone. If it is off, or set for a different pack, the note
+  under the table says *"Battery fail-safe OFF or wrong for the pack on D1, D2, D3: press Apply fail-safe"*.
+- **Apply fail-safe** then sets, from each drone's cell count:
+
+  | Parameter | 6S example | Meaning |
+  | --- | --- | --- |
+  | `BATT_LOW_VOLT` | 21.0 V | 3.5 V per cell |
+  | `BATT_FS_LOW_ACT` | 2 | at the low limit: RTL, at the drone's staggered RTL height |
+  | `BATT_CRT_VOLT` | 19.8 V | 3.3 V per cell |
+  | `BATT_FS_CRT_ACT` | 1 | at the critical limit: land where it is |
+
+  - ArduPilot acts after 10 s below a limit (`BATT_LOW_TIMER`), so a short sag on a climb does not trigger it.
+  - Limits you set yourself are kept if they fit the pack (3.0-3.9 V per cell), and so is a low limit by
+    mAh (`BATT_LOW_MAH`).
+  - The voltage is written before its action, so the action never runs against an old, wrong voltage.
+  - A drone whose battery is not measured (flight battery not connected) is skipped and named in the note.
+  - The confirmation dialog lists the limits per drone, and marks any pack already below its low limit.
+- Once it is set, the note reads *"All drones ready for swarm flight."* Set `BATT_CAPACITY` to your pack's mAh as
+  well, so the % on the cards means something.
 
 ## When a drone restarts by itself
 
@@ -203,7 +224,7 @@ drone powered, or over USB.
 * **Card says *FC silent … its radio heard*** (and the alarm says *its radio is still heard*): the radio link is
   working - the drone's radio (ESP32 bridge, telemetry radio) still answers - but the flight controller is not
   reaching it. Check the FC-radio wiring, the baud rate on both sides, and the FC's power (a brown-out when the
-  motors arm is common on the bench). This is not caused by Apply fail-safe, which only writes three parameters.
+  motors arm is common on the bench). This is not caused by Apply fail-safe, which only writes fail-safe settings.
 * **Card says *heartbeat … ago*** with nothing heard: the whole radio link is gone (range, power to the radio).
   The drone's own GCS fail-safe brings it home.
 * A **device using system ID 254** (the GCS's own ID) is reported in the log: ArduPilot counts its heartbeats as

@@ -90,6 +90,14 @@ Drone 3 at 20.5 V while hovering at 16 % throttle is low.
 - check `BATT_FS_LOW_ACT = 2` (RTL);
 - charge every pack fully.
 
+**Resolved (2026-11-26): battery fail-safe off on all three drones.** The readiness check showed
+`BATT_FS_LOW_ACT = 0` on D1, D2 and D3. A drone with that setting keeps flying until the pack is flat, and
+drone 3 was already at 3.4 V per cell. **Apply fail-safe** now also sets the battery fail-safe from each
+drone's cell count: RTL at 3.5 V per cell (21.0 V for 6S), land at 3.3 V per cell (19.8 V). It keeps limits
+the operator set that fit the pack. In SITL, drone 3 returned home by itself at the low limit and landed at
+the critical one, while drones 1 and 2 flew on. **On the drones:** press Check, then Apply fail-safe; the
+note should read "All drones ready for swarm flight". Also set `BATT_CAPACITY`.
+
 **Built (2026-11-25):**
 - **Cards:** show the cell count and volts per cell, orange when low and red when critical.
 - **Safety limits:** new "Low cell voltage" (3.50 V; 0.2 V lower is CRITICAL) and "Battery cells" (auto).

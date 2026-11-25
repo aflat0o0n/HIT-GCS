@@ -40,6 +40,9 @@ drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
   battery fail-safe notes in readiness.
 
 Still to do when asked: staged takeoff (F2) and fanning out overlapping map markers (F5).
+2026-11-26: Apply fail-safe also sets the battery fail-safe (`battery_failsafe_plan`: RTL 3.5 V,
+land 3.3 V per cell; keeps fitting operator limits and mAh limits). All three real drones had
+`BATT_FS_LOW_ACT = 0`. Test: `tools/swarm_height_battery_check.py` 33/33.
 
 **Done on this branch:** VTOL / Copter interface selector and command lock; full Copter
 interface; two real-hardware fixes (battery shown with no battery; companion computer
@@ -173,7 +176,7 @@ Test results at the time of writing:
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
-- `tools/swarm_height_battery_check.py`: 24/24 (pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
+- `tools/swarm_height_battery_check.py`: 33/33 (battery fail-safe plan + Apply fail-safe sets it, RTL then LAND in SITL; pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
 - `tools/swarm_radio_diag_check.py`: 8/8 (FC silent vs radio lost, GCS-ID 254 warning, Apply fail-safe keeps the link, stuck serial port).
 - `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).

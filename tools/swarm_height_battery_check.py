@@ -20,7 +20,11 @@ Three ArduCopter SITL drones ~6 m apart, with home heights 520 / 515 / 510 m
   4. drone 3's battery falls: 'low' alarm, then 'CRITICAL', card coloured;
      clears when it recovers; the % alarm is separate;
   5. readiness notes a battery fail-safe that is off, or a BATT_LOW_VOLT too
-     low for the pack, and says nothing once it is right.
+     low for the pack; Apply fail-safe sets it (RTL at 3.5 V, land at 3.3 V
+     per cell), keeps a limit the operator set that fits the pack, and the
+     note then says all ready;
+  6. drone 3's own battery fail-safe acts: RTL at the low limit, then LAND
+     at the critical one.
 
     QT_QPA_PLATFORM=offscreen python tools/swarm_height_battery_check.py
 """
@@ -44,7 +48,8 @@ from PyQt6.QtCore import QTimer, QEventLoop                     # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox           # noqa: E402
 
 import gcs_frontend_pyqt6 as g                                  # noqa: E402
-from swarm_engine import cell_count, cell_volts, fleet_alarms, height_gap  # noqa: E402
+from swarm_engine import (battery_failsafe_plan, cell_count, cell_volts,  # noqa: E402
+                          fleet_alarms, height_gap)
 
 RESULTS, PROCS = [], []
 T0 = time.time()
@@ -120,6 +125,21 @@ def pure_checks():
     d["batt_v_avg"] = 19.0
     al = [x for x in fleet_alarms([d], cfg, now) if x["kind"] == "cell_volts"]
     check("0. 3.17 V per cell: CRITICAL", al and "CRITICAL" in al[0]["text"], al[:1])
+    # Battery fail-safe plan. ArduPilot defaults: off, 10.5 V (a 3S value), no critical.
+    dflt = {"batt_fs": 0, "batt_low_v": 10.5, "batt_low_mah": 0, "batt_crt_act": 0, "batt_crt_v": 0}
+    check("0. plan, 6S on defaults: 21.0 V RTL, 19.8 V land (voltage before its action)",
+          battery_failsafe_plan(6, dflt) == [("BATT_LOW_VOLT", 21.0), ("BATT_FS_LOW_ACT", 2),
+                                             ("BATT_CRT_VOLT", 19.8), ("BATT_FS_CRT_ACT", 1)],
+          battery_failsafe_plan(6, dflt))
+    good = {"batt_fs": 2, "batt_low_v": 21.6, "batt_low_mah": 0, "batt_crt_act": 1, "batt_crt_v": 20.4}
+    check("0. plan: an operator's limits that fit the pack are kept (nothing to write)",
+          battery_failsafe_plan(6, good) == [], battery_failsafe_plan(6, good))
+    mah = dict(dflt, batt_fs=2, batt_low_v=0, batt_low_mah=1500, batt_crt_act=1, batt_crt_v=19.8)
+    check("0. plan: a mAh-only low limit is kept", battery_failsafe_plan(6, mah) == [],
+          battery_failsafe_plan(6, mah))
+    check("0. plan: unknown cell count or no battery parameters -> nothing planned",
+          battery_failsafe_plan(None, dflt) is None
+          and battery_failsafe_plan(6, dict(dflt, batt_fs=None)) is None)
     check("0. per-cell alarm off when the limit is 0",
           not [x for x in fleet_alarms([d], dict(cfg, low_cell_v=0), now) if x["kind"] == "cell_volts"])
 
@@ -160,30 +180,45 @@ def main():
           all(b.endswith("3S") and "·" in v for b, v in texts.values()), texts)
 
     # 5. readiness: battery fail-safe ------------------------------------
-    sw.check_readiness()
-    wait_for(lambda: len(sw.readiness) == 3, 40)
-    pump(1)
+    def readiness():
+        sw.readiness = {}
+        sw.check_readiness()
+        wait_for(lambda: len(sw.readiness) == 3, 40)
+        pump(1)
+        return sw.ready_note.text()
+    note_text = readiness()
     acts = {s: sw.readiness[s]["batt_fs"][1] for s in (1, 2, 3)}
-    note_text = sw.ready_note.text()
-    want_off = [s for s in (1, 2, 3) if acts[s] == 0]
-    check("5. readiness names each drone whose battery fail-safe is off",
-          all(f"D{s} off" in note_text for s in want_off)
-          and all(f"D{s} off" not in note_text for s in (1, 2, 3) if s not in want_off),
+    check("5. readiness: battery fail-safe OFF on D1, D2, D3 (SITL defaults), press Apply fail-safe",
+          acts == {1: 0, 2: 0, 3: 0} and "OFF or wrong for the pack on D1, D2, D3" in note_text
+          and "Apply fail-safe" in note_text and "All drones ready" not in note_text,
           {"BATT_FS_LOW_ACT": acts, "note": note_text[-200:]})
     eng.param_set(1, "BATT_FS_LOW_ACT", 2)
     eng.param_set(1, "BATT_LOW_VOLT", 5.0)            # 1.67 V per cell on 3S: never triggers
-    sw.check_readiness()
-    wait_for(lambda: len(sw.readiness) == 3, 40)
-    pump(1)
-    note_text = sw.ready_note.text()
-    check("5. a BATT_LOW_VOLT too low for the pack is reported",
-          "D1 BATT_LOW_VOLT 5 V" in note_text and "never trigger" in note_text, note_text[-220:])
-    eng.param_set(1, "BATT_LOW_VOLT", 10.5)
-    sw.check_readiness()
-    wait_for(lambda: len(sw.readiness) == 3, 40)
-    pump(1)
-    check("5. once set right, drone 1 is not mentioned", "D1" not in sw.ready_note.text(),
-          sw.ready_note.text()[-200:])
+    eng.param_set(2, "BATT_LOW_VOLT", 11.1)           # 3.7 V per cell: the operator's, fits
+    note_text = readiness()
+    check("5. a drone with the action on but a voltage too low for the pack is still listed",
+          "on D1, D2, D3" in note_text, note_text[-200:])
+    sw.apply_failsafe()
+    ok = wait_for(lambda: sw.log.toPlainText().count("Fail-safe accepted") >= 3, 90)
+    check("5. Apply fail-safe accepted on all three", ok,
+          [l for l in sw.log.toPlainText().splitlines() if "Fail-safe" in l][-3:])
+    got = {s: {p: eng.param_get(s, p) for p in ("BATT_FS_LOW_ACT", "BATT_LOW_VOLT",
+                                                 "BATT_FS_CRT_ACT", "BATT_CRT_VOLT")}
+           for s in (1, 2, 3)}
+    want = {1: (2, 10.5, 1, 9.9), 2: (2, 11.1, 1, 9.9), 3: (2, 10.5, 1, 9.9)}
+    check("5. battery fail-safe set: RTL 10.5 V / land 9.9 V (3S); D1's 5 V replaced, D2's 11.1 V kept",
+          all(tuple(round(got[s][p], 1) for p in ("BATT_FS_LOW_ACT", "BATT_LOW_VOLT",
+                                                   "BATT_FS_CRT_ACT", "BATT_CRT_VOLT")) == want[s]
+              for s in (1, 2, 3)), got)
+    sw.write_rtl_altitudes()                          # the other half of a ready swarm
+    wait_for(lambda: sw.log.toPlainText().count("RTL altitude") >= 3
+             and "accepted (RTL_ALT" in sw.log.toPlainText(), 40)
+    pump(3)
+    note_text = readiness()
+    res = [sw.ready_table.item(r, 4).text() for r in range(sw.ready_table.rowCount())]
+    check("5. after Apply fail-safe + RTL altitudes: Result OK and 'All drones ready', no battery line",
+          res == ["OK", "OK", "OK"] and note_text == "All drones ready for swarm flight.",
+          (res, note_text[-160:]))
 
     # 1. staggered takeoff ------------------------------------------------
     sw.group("guided")
@@ -229,10 +264,18 @@ def main():
           banner[:200])
     col = sw.cards[3].vals["volts"].styleSheet()
     check("4. drone 3's volts shown in orange", "#E8892B" in col, sw.cards[3].vals["volts"].text())
+    ok = wait_for(lambda: V(3).get("mode") == "RTL", 30)
+    check("6. drone 3's own battery fail-safe: RTL below 10.5 V (after ArduPilot's 10 s)",
+          ok, V(3).get("mode"))
     eng.param_set(3, "SIM_BATT_VOLTAGE", 9.3)         # 3.1 V per cell
     ok = wait_for(lambda: "CRITICAL" in sw.alarm_banner.text(), 25)
     check("4. ~3.1 V per cell: CRITICAL, shown in red",
           ok and "#E2463F" in sw.cards[3].vals["volts"].styleSheet(), sw.alarm_banner.text()[:200])
+    ok = wait_for(lambda: V(3).get("mode") == "LAND", 30)
+    check("6. below 9.9 V: drone 3 lands where it is (critical action)", ok, V(3).get("mode"))
+    check("6. drones 1 and 2 kept flying in GUIDED",
+          V(1).get("mode") == "GUIDED" and V(2).get("mode") == "GUIDED",
+          (V(1).get("mode"), V(2).get("mode")))
     eng.param_set(3, "SIM_BATT_VOLTAGE", 12.6)
     ok = wait_for(lambda: "cell_volts" not in kinds(), 30)
     check("4. clears when the voltage recovers", ok, sorted(kinds()))

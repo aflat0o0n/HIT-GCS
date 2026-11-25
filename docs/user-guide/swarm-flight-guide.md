@@ -96,7 +96,8 @@ more of either.
    - the GCS-loss fail-safe is off;
    - they would all return home at the same height.
 2. Press **Apply fail-safe** and confirm. From now on, each drone flies home
-   by itself if it loses the GCS.
+   by itself if it loses the GCS. Each drone also gets a battery fail-safe:
+   it returns home at 3.5 V per cell, and lands at 3.3 V per cell.
 3. In **RETURN ALTITUDES**, keep **RTL alt 30 m** and **step 5 m**. Press
    **Write staggered RTL altitudes** and confirm. The drones return at 30 /
    35 / 40 m.

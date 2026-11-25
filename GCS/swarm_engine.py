@@ -82,6 +82,8 @@ READINESS_PARAMS = {
         ("batt_fs", ("BATT_FS_LOW_ACT",), 1.0),
         ("batt_low_v", ("BATT_LOW_VOLT",), 1.0),
         ("batt_low_mah", ("BATT_LOW_MAH",), 1.0),
+        ("batt_crt_act", ("BATT_FS_CRT_ACT",), 1.0),
+        ("batt_crt_v", ("BATT_CRT_VOLT",), 1.0),
     ],
 }
 
@@ -204,6 +206,49 @@ def cell_volts(v, override=0):
     if n is None or avg is None:
         return None, None
     return avg / n, n
+
+
+# Battery fail-safe set by Apply fail-safe, per cell: return home (RTL) at
+# 3.5 V, land where it is at 3.3 V. ArduPilot acts after BATT_LOW_TIMER
+# (10 s) below the limit, so a sag on a climb does not trigger it.
+BATT_LOW_CELL_V = 3.5
+BATT_CRT_CELL_V = 3.3
+BATT_ACT_RTL, BATT_ACT_LAND = 2, 1
+
+
+def battery_failsafe_plan(cells, cur):
+    """Parameter writes that give one drone a working battery fail-safe.
+
+    cur: readiness values {"batt_fs", "batt_low_v", "batt_low_mah",
+    "batt_crt_act", "batt_crt_v"} (None = not read). Returns [(name,
+    value), ...] - empty when it is already right - or None when it cannot
+    be planned (no battery parameters, or the cell count is unknown).
+
+    Seen on the first three-drone flight: every drone had BATT_FS_LOW_ACT
+    = 0, so a drone would have flown its pack flat. Only what is off or
+    wrong is changed: a limit the operator set that fits the pack (3.0-3.9
+    V per cell for low, a mAh limit) is kept. A voltage made for a smaller
+    pack (10.5 V, the 3S default, on 6S) never triggers, so it is replaced.
+    The low limit is written before its action, so the action never runs
+    against an old, wrong voltage."""
+    if cur.get("batt_fs") is None or not cells:
+        return None
+    n = int(cells)
+    out = []
+    lv, mah = cur.get("batt_low_v") or 0, cur.get("batt_low_mah") or 0
+    low = lv if lv and 3.0 <= lv / n <= 3.9 else None
+    if low is None and not (lv == 0 and mah > 0):
+        low = round(BATT_LOW_CELL_V * n, 1)
+        out.append(("BATT_LOW_VOLT", low))
+    if cur["batt_fs"] == 0:
+        out.append(("BATT_FS_LOW_ACT", BATT_ACT_RTL))
+    ref = low or round(BATT_LOW_CELL_V * n, 1)
+    cv = cur.get("batt_crt_v") or 0
+    if not (cv and cv / n >= 2.9 and cv < ref):
+        out.append(("BATT_CRT_VOLT", round(min(BATT_CRT_CELL_V * n, ref - 0.1 * n), 1)))
+    if cur.get("batt_crt_act") == 0:
+        out.append(("BATT_FS_CRT_ACT", BATT_ACT_LAND))
+    return out
 
 
 def fleet_alarms(vehicles, cfg, now=None):
