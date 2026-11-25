@@ -35,8 +35,8 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
-                          SwarmEngine, not_in_swarm,
-                          fleet_alarms, haversine_m, prearm_warnings, stagger)
+                          CELL_CRITICAL_BELOW_V, SwarmEngine, cell_count, cell_volts,
+                          not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 
 # One colour per drone, assigned in join order and kept for the session.
 DRONE_COLORS = ["#4FA3D8", "#E8892B", "#4FBF72", "#C77DDB", "#E2463F",
@@ -235,7 +235,7 @@ class DroneCard(QFrame):
             self.alarm = on
             self._restyle()
 
-    def update_from(self, v):
+    def update_from(self, v, cells=0, low_cell_v=0.0):
         g = self.g
         if v["interface"] is None:
             # Shown for awareness only: the Swarm is for copters.
@@ -296,8 +296,23 @@ class DroneCard(QFrame):
             "ekf": "--" if v.get("ekf_ok") is None else ("ok" if v["ekf_ok"] else "BAD"),
             "thr": f(v.get("throttle"), "{}", " %"),
         }
+        # Volts per cell next to the pack voltage: the % is only an estimate
+        # from current drawn, the voltage is measured.
+        cell, n = cell_volts(v, cells)
+        vcol = g.TEXT
+        if cell is not None:
+            vals["batt"] += f" {n}S"
+            vals["volts"] = f"{v['batt_v']:.1f} · {cell:.2f}"
+            if low_cell_v and cell < low_cell_v:
+                vcol = "#E2463F" if cell < low_cell_v - CELL_CRITICAL_BELOW_V else "#E8892B"
+            self.vals["volts"].setToolTip(
+                f"Pack {v['batt_v']:.1f} V · {cell:.2f} V per cell ({n} cells"
+                + (", set in Safety limits)" if cells else
+                   ", worked out from the highest voltage seen; set it in Safety limits if wrong)"))
         for k, t in vals.items():
             self.vals[k].setText(t)
+        self.vals["volts"].setStyleSheet(
+            f"color:{vcol}; font-size:11.5px; font-family:monospace; border:none;")
         bad = vals["ekf"] == "BAD"
         self.vals["ekf"].setStyleSheet(
             f"color:{'#E2463F' if bad else g.TEXT}; font-size:11.5px; font-family:monospace; border:none;")
@@ -790,10 +805,21 @@ class SwarmWindow(QMainWindow):
         self.min_v = self._spin(3, 0, 100, 0.5, " m", 1)
         self.lost_s = self._spin(5, 2, 60, 1, " s")
         self.low_batt = self._spin(25, 0, 90, 1, " %")
+        self.low_cell = self._spin(3.5, 0, 4.2, 0.05, " V", 2)
+        self.low_cell.setSpecialValueText("off")
+        self.cells = self._spin(0, 0, 14, 1, " S")
+        self.cells.setSpecialValueText("auto")
         self._row(b, "Min horizontal gap", self.min_h)
         self._row(b, "Min vertical gap", self.min_v)
         self._row(b, "Link lost after", self.lost_s)
         self._row(b, "Low battery at", self.low_batt)
+        self._row(b, "Low cell voltage", self.low_cell)
+        self._row(b, "Battery cells", self.cells)
+        self.low_cell.setToolTip("Alarm when a drone's battery falls below this per cell (averaged "
+                                 "over a few seconds); 0.2 V lower is CRITICAL. The % is only "
+                                 "estimated from current drawn; the voltage is measured.")
+        self.cells.setToolTip("Cells in the drones' packs. 'auto' works it out from the highest "
+                              "voltage seen, which can be wrong for a pack connected half empty.")
         self.min_h.setToolTip("Alarm when two airborne drones are closer than this sideways "
                               "AND closer than the vertical gap")
         self.min_v.setToolTip("Alarm when two airborne drones are closer than this in height "
@@ -909,7 +935,8 @@ class SwarmWindow(QMainWindow):
     # ================================================================ fleet
     def _cfg(self):
         return {"min_h_m": self.min_h.value(), "min_v_m": self.min_v.value(),
-                "lost_after_s": self.lost_s.value(), "low_batt_pct": self.low_batt.value()}
+                "lost_after_s": self.lost_s.value(), "low_batt_pct": self.low_batt.value(),
+                "low_cell_v": self.low_cell.value(), "cells": int(self.cells.value())}
 
     def _on_fleet(self, snap):
         self.snap = snap
@@ -929,7 +956,7 @@ class SwarmWindow(QMainWindow):
                 pos = sorted(self.cards).index(sid) + 1     # +1: the empty-state label
                 self.cards_lay.insertWidget(pos, card)
                 self.empty.hide()
-            self.cards[sid].update_from(v)
+            self.cards[sid].update_from(v, self.cells.value(), self.low_cell.value())
         # A drone renumbered with Set ID is gone under its old ID.
         for sid in [s for s in self.cards if s not in {v["sysid"] for v in vs}]:
             card = self.cards.pop(sid)
@@ -1166,9 +1193,38 @@ class SwarmWindow(QMainWindow):
                 if c == 4:
                     it.setForeground(Qt.GlobalColor.green if not issues else Qt.GlobalColor.red)
                 self.ready_table.setItem(i, c, it)
-        self.ready_note.setText(
-            "All drones ready for swarm flight." if not issues_total else
-            "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes.")
+        note = ("All drones ready for swarm flight." if not issues_total else
+                "Fix with Apply fail-safe (GCS ID + fail-safe) and Write staggered RTL altitudes.")
+        batt = self._battery_failsafe_notes(rows)
+        if batt:
+            note += ("<br><span style='color:#E8892B'>Battery fail-safe: "
+                     + html.escape("; ".join(batt)) + "</span>")
+        self.ready_note.setText(note)
+
+    def _battery_failsafe_notes(self, rows):
+        """Per-drone problems with the battery fail-safe, set on the drone
+        (Parameter screen or Mission Planner): ArduPilot only acts on a low
+        battery when BATT_FS_LOW_ACT is set AND a low voltage or mAh limit
+        is set; a voltage limit made for a smaller pack never triggers."""
+        out = []
+        live = {v["sysid"]: v for v in self.snap["vehicles"]}
+        for sid, r in rows:
+            act = r.get("batt_fs", (None, None))[1]
+            lv = r.get("batt_low_v", (None, None))[1]
+            mah = r.get("batt_low_mah", (None, None))[1]
+            if act is None:
+                continue
+            if act == 0:
+                out.append(f"D{sid} off (BATT_FS_LOW_ACT = 0; 2 = RTL)")
+                continue
+            if not lv and not mah:
+                out.append(f"D{sid} has no limit (BATT_LOW_VOLT and BATT_LOW_MAH are 0)")
+                continue
+            n = cell_count(live.get(sid, {}), int(self.cells.value()))
+            if lv and n and lv / n < 3.0:
+                out.append(f"D{sid} BATT_LOW_VOLT {lv:g} V is {lv / n:.2f} V per cell for a {n}S "
+                           f"pack - it would never trigger (about {3.5 * n:.1f} V)")
+        return out
 
     def apply_failsafe(self):
         vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]

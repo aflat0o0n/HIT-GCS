@@ -80,6 +80,8 @@ READINESS_PARAMS = {
         ("fs_gcs", ("FS_GCS_ENABLE",), 1.0),
         ("rtl_alt", ("RTL_ALT_M", "RTL_ALT"), None),   # RTL_ALT is in cm
         ("batt_fs", ("BATT_FS_LOW_ACT",), 1.0),
+        ("batt_low_v", ("BATT_LOW_VOLT",), 1.0),
+        ("batt_low_mah", ("BATT_LOW_MAH",), 1.0),
     ],
 }
 
@@ -101,6 +103,13 @@ _FIX_NAMES = {0: "No GPS", 1: "No Fix", 2: "2D", 3: "3D", 4: "DGPS",
               5: "RTK Float", 6: "RTK Fixed"}
 BATTERY_PRESENT_MIN_V = 2.0
 BATTERY_NOT_MEASURED_V = 65.0
+CELL_CRITICAL_BELOW_V = 0.2     # critical this far under the low limit
+# A LiPo cell is at most ~4.2 V (4.35 V for LiHV). The cell count is taken
+# from the highest pack voltage seen, which is close to the resting voltage.
+CELL_MAX_V = 4.25
+# Drones whose take-off points are this close took off from the same field:
+# compare their heights above take-off, not their GPS sea-level heights.
+SAME_FIELD_M = 50.0
 
 # Pre-arm thresholds, the same as the single-vehicle GCS.
 MIN_SATS = 6
@@ -157,6 +166,46 @@ def prearm_warnings(v):
     return w
 
 
+def height_gap(a, b, same_field_m=SAME_FIELD_M):
+    """Vertical gap between two drones: (metres, basis).
+
+    Sea-level height (GLOBAL_POSITION_INT.alt) starts from each drone's own
+    GPS height at power-up, which can be 5-10 m off - and differently off on
+    every drone. Seen on the first real three-drone flight: cards at 8.9 /
+    14.8 / 19.7 m above take-off, but the alarm said 0.6 / 0.4 / 0.2 m apart
+    in height, because the drones' GPS sea-level start points were about 5 m
+    and 10 m apart. Drones that took off from the same field start from the
+    same ground, and their barometric height above take-off is accurate to
+    well under a metre, so that is compared instead. Drones launched far
+    apart (different ground heights) still use sea level."""
+    ha, hb = a.get("home"), b.get("home")
+    ra, rb = a.get("alt_rel"), b.get("alt_rel")
+    if (ha and hb and ra is not None and rb is not None
+            and haversine_m(ha[0], ha[1], hb[0], hb[1]) <= same_field_m):
+        return abs(ra - rb), "above take-off"
+    return abs((a.get("alt_amsl") or 0) - (b.get("alt_amsl") or 0)), "GPS sea level"
+
+
+def cell_count(v, override=0):
+    """Number of cells in the pack: the operator's setting, else worked out
+    from the highest voltage seen (None when there is no battery)."""
+    if override:
+        return int(override)
+    vmax = v.get("batt_v_max")
+    if not v.get("batt_present") or not vmax:
+        return None
+    return max(1, math.ceil(vmax / CELL_MAX_V))
+
+
+def cell_volts(v, override=0):
+    """(volts per cell, cells), averaged over a few seconds, or (None, None)."""
+    n = cell_count(v, override)
+    avg = v.get("batt_v_avg")
+    if n is None or avg is None:
+        return None, None
+    return avg / n, n
+
+
 def fleet_alarms(vehicles, cfg, now=None):
     """Safety supervisor. vehicles: snapshot dicts. cfg: min_h_m, min_v_m,
     lost_after_s, low_batt_pct. Returns [{kind, sysids, text}] - the same
@@ -169,12 +218,12 @@ def fleet_alarms(vehicles, cfg, now=None):
     for i, a in enumerate(airborne):
         for b in airborne[i + 1:]:
             dh = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
-            dv = abs((a.get("alt_amsl") or 0) - (b.get("alt_amsl") or 0))
+            dv, basis = height_gap(a, b)
             if dh < cfg["min_h_m"] and dv < cfg["min_v_m"]:
                 alarms.append({
                     "kind": "separation", "sysids": (a["sysid"], b["sysid"]),
                     "text": f"Drones {a['sysid']} and {b['sysid']} too close: "
-                            f"{dh:.0f} m apart, {dv:.1f} m in height"})
+                            f"{dh:.0f} m apart, {dv:.1f} m in height ({basis})"})
     for v in vehicles:
         st = link_state(v, now, cfg["lost_after_s"])
         if st == "lost":
@@ -198,6 +247,17 @@ def fleet_alarms(vehicles, cfg, now=None):
                 and 0 <= v["batt_pct"] < cfg["low_batt_pct"]):
             alarms.append({"kind": "battery", "sysids": (v["sysid"],),
                            "text": f"Drone {v['sysid']}: battery {v['batt_pct']}%"})
+        # The % is ArduPilot's estimate from current drawn since power-up
+        # (it assumes a full pack and a correct BATT_CAPACITY); the voltage
+        # is measured. Seen in flight: 90 % shown at 3.4 V per cell.
+        low = cfg.get("low_cell_v", 0)
+        cell, n = cell_volts(v, cfg.get("cells", 0))
+        if low and cell is not None and cell < low:
+            crit = cell < low - CELL_CRITICAL_BELOW_V
+            alarms.append({"kind": "cell_volts", "sysids": (v["sysid"],),
+                           "text": f"Drone {v['sysid']}: battery {cell:.2f} V per cell "
+                                   f"({n}S, {v.get('batt_v_avg') or 0:.1f} V)"
+                                   + (" - CRITICAL, land it now" if crit else " - low")})
     return alarms
 
 
@@ -451,6 +511,13 @@ class SwarmEngine:
         elif t == "SYS_STATUS":
             volts = msg.voltage_battery / 1000.0
             present = BATTERY_PRESENT_MIN_V <= volts < BATTERY_NOT_MEASURED_V
+            if present:
+                # Averaged over a few seconds, so a short sag on a punch-out
+                # does not raise the per-cell alarm; the highest reading
+                # (close to the resting voltage) gives the cell count.
+                avg = v.get("batt_v_avg")
+                v["batt_v_avg"] = volts if avg is None else avg + 0.35 * (volts - avg)
+                v["batt_v_max"] = max(v.get("batt_v_max") or 0.0, volts)
             v.update(batt_present=present, batt_v=volts if present else None,
                      batt_pct=msg.battery_remaining if present else None,
                      batt_a=(msg.current_battery / 100.0

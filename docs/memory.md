@@ -31,6 +31,16 @@ drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
 - **Drone 3 won't arm:** "RC not found" (no receiver).
 - Waiting on the user's bench results; nothing to code for this unless asked.
 
+**First real three-drone flight (2026-11-25): it flew.** Issues and plan are in
+`current-issues.md` (F1-F5). Built the same day:
+- **F1:** separation now uses height above take-off for drones launched within 50 m
+  (`height_gap`). GPS sea-level heights were 5-10 m off per drone, so every pair falsely
+  alarmed.
+- **F3:** per-cell voltage alarm and card display (`cell_count` / `cell_volts`), plus
+  battery fail-safe notes in readiness.
+
+Still to do when asked: staged takeoff (F2) and fanning out overlapping map markers (F5).
+
 **Done on this branch:** VTOL / Copter interface selector and command lock; full Copter
 interface; two real-hardware fixes (battery shown with no battery; companion computer
 heartbeat taken for the vehicle); the **Swarm window** (several drones, phases 1–2).
@@ -163,6 +173,7 @@ Test results at the time of writing:
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
+- `tools/swarm_height_battery_check.py`: 24/24 (pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
 - `tools/swarm_radio_diag_check.py`: 8/8 (FC silent vs radio lost, GCS-ID 254 warning, Apply fail-safe keeps the link, stuck serial port).
 - `tools/swarm_copter_only_check.py`: 14/14 (copter + QuadPlane on swarm links: VTOL shown, never commanded).
 - `tools/swarm_plan_check.py`: 17/17 (Plan screen, 3 drones: copy route, spacing check + fix, Upload all over 3 % loss, read-back, flight on 20/25/30 m).

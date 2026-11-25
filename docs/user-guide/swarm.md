@@ -42,12 +42,12 @@ fleet stays supervised.
 
 | Area | What it shows |
 | --- | --- |
-| **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % and volts, GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
+| **Fleet (left)** | One card per drone, in ID order. The heart lights gold on every heartbeat and turns red when the link is lost. Link state is LIVE / STALE / LOST / ID CONFLICT. Each card also shows mode, armed, altitude, vertical and ground speed, distance home, battery % with the cell count (e.g. `90 % 6S`), pack volts and volts per cell (e.g. `20.5 · 3.42`, orange when low, red when critical), GPS fix and satellites, HDOP, EKF and throttle. The tick box includes the drone in group commands; click a card to centre the map on it. |
 | **Map (centre)** | Every drone in its own colour, with a heading arrow, label and trail. A red banner lists live alarms. The map's buttons sit in one column at the top right: zoom in and out, **Fit all drones** (square-corners icon), download the area for offline use, and street / satellite. |
 | **Selected drones** | Takeoff height and step, then Arm, Takeoff, Guided, Hold, Auto, Disarm, RTL and Land, acting on the ticked drones only. Each drone is checked separately: link, ID conflict, airframe type, armed state, and pre-arm checks for Arm. One confirmation lists who gets the command and who doesn't, and why. Disarm is refused for drones in the air. |
 | **Takeoff heights** | Base height for the lowest ID, plus a step for each drone after it. Heights follow each drone's place in the selection, so an excluded drone never hands its height to another. |
 | **Whole fleet** | **RTL ALL** and **LAND ALL**: every connected drone, never locked. |
-| **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout and low-battery warning. A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
+| **Safety limits** | Minimum horizontal (default 10 m) and vertical (default 3 m, under the 5 m takeoff step) separation, link-lost timeout, low-battery % and **low cell voltage** (default 3.50 V; 0.2 V lower is CRITICAL; "off" turns it off), and **battery cells** ("auto" works the count out from the highest voltage seen; set it if your packs are connected part-charged). A vertical limit equal to the height step would alarm on every normal staggered takeoff. Alarms stay up until clear for 3 s, so drones sitting at a limit don't flicker. |
 | **Event log (under the map)** | Links, drones joining, each drone's own messages (prefixed D1:, D2: …), every command result and every alarm. |
 
 The window fits any screen size. The fleet panel (left) and the control panel (right) run the full height of the window, each about a fifth of the width (250–330 px). The map takes the rest of the width, with the event log under it. Drag the thin gaps between the panels to resize them, or drag a side panel fully closed to give the map the whole width. Drag the gap between the map and the event log to see more of either.
@@ -129,6 +129,31 @@ The Swarm window can renumber a drone over the radio, one drone at a time:
 Set ID is refused while the card shows ID CONFLICT, while the drone is armed, and for an ID that another
 drone already uses. You can also set `MAV_SYSID` by hand: connect each drone on its own (USB is easiest),
 set it on the Parameter screen or in Mission Planner, and reboot it.
+
+## How the separation and battery alarms decide
+
+**Height gap.** Drones whose take-off points are within 50 m of each other are compared by their **height
+above take-off** (barometer, accurate to well under a metre). Each drone's sea-level height starts from its
+own GPS, which can be 5-10 m off: on the first real three-drone flight the drones were 5 m apart in height,
+but their sea-level heights said 0.2-0.6 m, and every pair alarmed. Drones launched more than 50 m apart may
+stand on different ground, so they are compared by sea-level height. The alarm says which it used: "4 m apart,
+5.0 m in height (above take-off)". Launch spots within 50 m are assumed to be at about the same ground height:
+on a slope, allow for the difference.
+
+**Take-off spacing.** When all drones take off at once, they pass through the same heights at the same time.
+For those seconds only the horizontal gap protects them, so place them **at least 15 m apart** (the 10 m limit
+plus GPS error), or take off one drone at a time.
+
+**Battery.** The % on the card is ArduPilot's estimate from the current drawn since power-up: it assumes the
+pack started full and that `BATT_CAPACITY` is right, so it can show 90 % on a tired pack. The voltage is
+measured. The per-cell alarm uses the voltage averaged over a few seconds, so a short sag on a punch-out does
+not trip it.
+
+**Battery fail-safe on the drone.** **Check** also reads `BATT_FS_LOW_ACT`, `BATT_LOW_VOLT` and `BATT_LOW_MAH`,
+and notes under the table any drone whose battery fail-safe is off, has no limit, or has a `BATT_LOW_VOLT`
+below 3.0 V per cell (a 3S value on a 6S pack never triggers). Fix those on the Parameter screen or in Mission
+Planner: for example `BATT_FS_LOW_ACT = 2` (RTL), `BATT_LOW_VOLT = 21.0` for 6S. These notes do not change the
+OK in the Result column, which covers the swarm settings.
 
 ## When a drone restarts by itself
 

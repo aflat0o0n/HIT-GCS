@@ -839,7 +839,10 @@ Two layers:
   `READINESS_PARAMS` tries the ArduPilot 4.7 names first (`MAV_SYSID`, `RTL_ALT_M`,
   `FS_GCS_ENABLE`, `MAV_GCS_SYSID`). Reply waiters are **lists per key**
   so two concurrent waits for the same reply both get it. Pure helpers, unit-testable:
-  `stagger()`, `link_state()`, `prearm_warnings()`, `fleet_alarms()`.
+  `stagger()`, `link_state()`, `prearm_warnings()`, `fleet_alarms()`, `height_gap()` (height above
+  take-off for drones launched within `SAME_FIELD_M` = 50 m, else GPS sea level, which is 5-10 m off
+  per drone), `cell_count()` / `cell_volts()` (cells from the highest voltage seen, or the operator's
+  setting; the voltage is averaged over a few seconds for the per-cell alarm).
 - **`GCS_Project/swarm_window.py` — Qt.** `SwarmThread` polls `snapshot()` every 200 ms
   and runs commands on an 8-worker pool. Layout: links bar (chips) on top; **fleet panel
   on the left** with one `DroneCard` per drone in SYSID order (tick box, colour, LIVE /

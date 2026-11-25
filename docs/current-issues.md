@@ -16,9 +16,9 @@ satellites. The drones were placed about 5 m apart. What went wrong, why, and wh
 
 | # | What was seen | Most likely cause | Fix | Who |
 | --- | --- | --- | --- | --- |
-| F1 | Separation alarm on all three pairs: "4 m apart, **0.6 m in height**", "5 m apart, 0.4 m", "10 m apart, 0.2 m", while the cards showed 8.9 / 14.8 / 19.7 m | The alarm compares **heights above sea level**, and each drone's sea-level height comes from **its own GPS**, which can be several metres off. The real height gaps were about 5 m. | GCS: compare height above take-off for drones launched from the same field | code (plan below) |
+| F1 (**fixed in the GCS**) | Separation alarm on all three pairs: "4 m apart, **0.6 m in height**", "5 m apart, 0.4 m", "10 m apart, 0.2 m", while the cards showed 8.9 / 14.8 / 19.7 m | The alarm compares **heights above sea level**, and each drone's sea-level height comes from **its own GPS**, which can be several metres off. The real height gaps were about 5 m. | GCS: compare height above take-off for drones launched from the same field | code (plan below) |
 | F2 | During the climb: "2.9 m / 3.0 m / 2.5 m in height" alarms | All three leave the ground together, 5 m apart: for a few seconds they really are at nearly the same height, closer than the 10 m / 3 m limits | Field: place drones 15 m apart. GCS: staged takeoff (one after the other) | field now, code later |
-| F3 | Batteries show 90-94 % but 20.5-22.0 V | The % is counted from current used (`BATT_CAPACITY`), not measured. 20.5 V on a 6S pack is 3.4 V per cell, which is low for a hover | Check `BATT_CAPACITY`, charge fully, set voltage fail-safes. GCS: show volts per cell and alarm on it | field + code |
+| F3 (**GCS part built**) | Batteries show 90-94 % but 20.5-22.0 V | The % is counted from current used (`BATT_CAPACITY`), not measured. 20.5 V on a 6S pack is 3.4 V per cell, which is low for a hover | Check `BATT_CAPACITY`, charge fully, set voltage fail-safes. GCS: show volts per cell and alarm on it | field + code |
 | F4 | Drone 1: "EKF3 lane switch 1", "EKF primary changed:1" in flight | Its two IMUs or compass disagreed: vibration, magnetic interference or a sensor issue | Check its onboard log (VIBE, MAG, XKF4) before the next flight | field |
 | F5 | Map was blank grey; the three markers sat on top of each other | No map tiles for this field (offline set does not cover it, or no internet). At 5 m spacing the markers overlap | Download tiles for the field before going out; zoom in. GCS: a later improvement | field |
 
@@ -45,7 +45,12 @@ To confirm, either of these:
 - **From the onboard logs:** compare the three drones' home or origin altitudes (`ORGN` / `GPS.Alt` at
   arming). If they differ by about 5 m and 10 m, this is confirmed.
 
-**Plan (GCS change):**
+**Built (2026-11-25):** `height_gap()` in the engine, with the alarm saying which height it used. Test:
+`tools/swarm_height_battery_check.py`. In SITL, three drones about 6 m apart with GPS sea-level heights 5 m
+apart reached 10 / 15 / 20 m above take-off, all at the same sea-level height (530.1 m): no false alarm, and
+a real conflict (limit raised to 6 m) still alarmed "(above take-off)".
+
+**Plan (GCS change, as built):**
 - **Same field:** for two drones whose take-off points are within 50 m of each other, compare their
   **heights above take-off**. On one field the ground is level to within a metre or so.
 - **Different launch sites:** for drones launched further apart, keep the sea-level comparison.
@@ -85,7 +90,14 @@ Drone 3 at 20.5 V while hovering at 16 % throttle is low.
 - check `BATT_FS_LOW_ACT = 2` (RTL);
 - charge every pack fully.
 
-**Plan (GCS change):**
+**Built (2026-11-25):**
+- **Cards:** show the cell count and volts per cell, orange when low and red when critical.
+- **Safety limits:** new "Low cell voltage" (3.50 V; 0.2 V lower is CRITICAL) and "Battery cells" (auto).
+- **Readiness:** notes a battery fail-safe that is off, has no limit, or has a `BATT_LOW_VOLT` too low for
+  the pack. The fail-safe itself is still set on the drone.
+- **Test:** the same check, `tools/swarm_height_battery_check.py`.
+
+**Plan (GCS change, as built):**
 - show **volts per cell** on each card (the cell count is worked out from the voltage);
 - add a per-cell low-voltage alarm (e.g. 3.5 V warning, 3.3 V critical) next to the % alarm;
 - add the battery fail-safe to the readiness table.
@@ -116,8 +128,8 @@ is not a failure by itself, but it is a warning sign. Before the next flight:
    - check the battery parameters and charge the packs;
    - check drone 1's vibration and compass;
    - download map tiles for the field.
-2. **GCS, safety first:** F1 (height comparison) and F3 (per-cell voltage alarm), each tested in SITL
-   with the existing swarm tests re-run.
+2. **GCS, safety first:** F1 (height comparison) and F3 (per-cell voltage alarm). **Done 2026-11-25**,
+   tested in SITL; the existing swarm tests were re-run.
 3. **GCS, convenience:** staged takeoff (F2), then the marker fan-out (F5).
 
 ## The setup

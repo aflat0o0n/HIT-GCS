@@ -206,7 +206,9 @@ climbs where it stands. It stays in the table but is not drawn on the map.
 | A chip shows "offline" or "failed" | The drone's link is lost or the transfer failed. Check its card is LIVE, then press **Write** (that drone) or **Upload all** again. |
 | A drone shows **LOST** but the link chip still shows messages per second | The link still carries something - often the radios' own heartbeats (an ESP32 bridge, a telemetry radio). If the drone's card says **FC silent … its radio heard**, the radio link is fine and the flight controller is not reaching its radio: check the FC-radio wiring (TX/RX, ground), the baud rate on both sides (`SERIALx_BAUD` and the bridge's UART), and power to the FC (a brown-out when the motors arm). Then press Check again. |
 | The log warns that a device uses **system ID 254, the same as this GCS** | Usually the ground radio (e.g. an ESP32 bridge). ArduPilot counts any heartbeat from its GCS ID as the GCS, so after Apply fail-safe the drone may not notice the GCS itself stopping while that radio is on. If the radio's firmware lets you, give it another system ID. |
-| Separation alarm in flight | Two drones came closer than the safety limits. Press **Hold** on one, or **RTL ALL**. Plan routes on separate heights to avoid it. |
+| Separation alarm in flight | Two drones came closer than the safety limits. Press **Hold** on one, or **RTL ALL**. Plan routes on separate heights to avoid it. The alarm says which height it compared: "(above take-off)" for drones launched from the same field. |
+| Separation alarm right after a group takeoff | The drones climb through the same heights together. Place them at least 15 m apart, or take off one at a time. |
+| Battery shows a high % but the volts per cell are low (orange / red) | Trust the voltage: the % is only an estimate. Land, and check `BATT_CAPACITY` and that the packs were fully charged. |
 
 ## On real drones, what changes
 
