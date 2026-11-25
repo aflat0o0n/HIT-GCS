@@ -89,8 +89,12 @@ def main():
     win = g.GroundControlStation()
     win.show()
     pump(2)
+    win._switch_tab(1)                     # creates the Plan screen
+    pump(2)
     plan = win.mission_planner_window
     wait_for(lambda: win.map_ready and plan.map_ready, 30)
+    win._switch_tab(0)
+    pump(1)
 
     # A. main window ------------------------------------------------------
     win.vehicle_buttons["copter"].click()
