@@ -23,3 +23,4 @@ swarm_radio_diag_check/
 swarm_dup_id_check/
 swarm_setid_check/
 swarm_height_battery_check/
+copter_spin_check/

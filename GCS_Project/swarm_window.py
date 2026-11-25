@@ -40,7 +40,7 @@ import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from mavlink_bridge import LOG_DIR
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
-                          SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
+                          SwarmEngine, battery_failsafe_plan, cell_count, cell_volts, is_flying,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 
 # Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
@@ -1025,7 +1025,9 @@ class SwarmWindow(QMainWindow):
                     "hdg": round(v.get("heading") or 0, 1), "color": self.colors[v["sysid"]],
                     "label": f"D{v['sysid']}", "focus": v["sysid"] == self.focus_id,
                     "alarm": v["sysid"] in flagged,
-                    "glyph": "copter" if v.get("interface") == "copter" else "vtol"}
+                    # The copter's propellers spin from take-off until it has landed.
+                    "glyph": (("copter_spin" if is_flying(v) else "copter")
+                              if v.get("interface") == "copter" else "vtol")}
                    for v in vs if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
             self._js(f"window.swarm && swarm.update({json.dumps(pts)});")
 

@@ -168,6 +168,22 @@ def prearm_warnings(v):
     return w
 
 
+def is_flying(v):
+    """Armed and off the ground: the map then draws the copter with spinning
+    propellers. ArduPilot's landed state (EXTENDED_SYS_STATE) decides - in
+    air, taking off and landing spin, on ground stops; without it, more than
+    1 m above home."""
+    if not v.get("armed"):
+        return False
+    landed = v.get("landed")
+    if landed in (MAV.MAV_LANDED_STATE_IN_AIR, MAV.MAV_LANDED_STATE_TAKEOFF,
+                  MAV.MAV_LANDED_STATE_LANDING):
+        return True
+    if landed == MAV.MAV_LANDED_STATE_ON_GROUND:
+        return False
+    return (v.get("alt_rel") or 0) > 1.0
+
+
 def height_gap(a, b, same_field_m=SAME_FIELD_M):
     """Vertical gap between two drones: (metres, basis).
 

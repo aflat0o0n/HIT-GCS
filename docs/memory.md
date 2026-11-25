@@ -146,7 +146,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Work | Where | Commit |
 | --- | --- | --- |
 | VTOL / Copter interface selector in the header, a full Copter interface, and the command lock | `GCS_Project/gcs_frontend_pyqt6.py`, `GCS_Project/mavlink_thread.py`, `GCS/mavlink_bridge.py` | `67d1dcf` |
-| Copter map icon (2026-11-26: replaced by the team's own top-view quadcopter drawing, white background removed, square view box centred on the motors, nose up; also used on the Swarm map, on a disc in each drone's colour, and on the Plan-screen swarm overlay) | `GCS_Project/assets/copter.svg` | `67d1dcf`, then this change |
+| Copter map icon: the team's animated quadcopter (2026-11-26). `copter_spin.svg` = their file as given (four rotor groups, SMIL `animateTransform`, works inside `<img>`); `copter.svg` = the same with the animation and blur discs removed. Drawn spinning while flying (armed + landed state in air / takeoff / landing, else > 1 m): main maps via `map_glyph_drawn()` (`map_glyph()` still names the airframe), Swarm map and Plan overlay via `swarm_engine.is_flying()`. Swapping the file is more reliable than pausing SMIL. Check: `tools/copter_spin_check.py` | `GCS_Project/assets/copter.svg`, `copter_spin.svg` | `67d1dcf`, `38f5794`, then this change |
 | SITL sortie driver for both airframes | `tools/sitl_interface_flight.py` | `b904438`, `59fcbf7` |
 | Copter functional test (57 checks) | `tools/copter_function_test.py` | `90c9a9d` … `68cafb4` |
 | Fix: battery cell showed `-- %` with no battery monitor | frontend | `2432366` |

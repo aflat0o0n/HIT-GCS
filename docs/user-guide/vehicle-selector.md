@@ -41,6 +41,10 @@ The aircraft icon on both maps shows the **connected** vehicle once one is
 identified, even while you preview the other interface. With nothing connected, it
 follows the interface on screen.
 
+The copter's propellers spin on the map while it flies: from take-off (armed and
+leaving the ground) until it has landed. On the ground, armed or not, they are still.
+The VTOL icon does not animate.
+
 ---
 
 ## Automatic and manual selection

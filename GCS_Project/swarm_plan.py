@@ -32,6 +32,9 @@ from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton,
                              QSizePolicy, QVBoxLayout, QWidget)
 
+import backend_link  # noqa: F401  (puts GCS/ on sys.path)
+from swarm_engine import is_flying
+
 CMD_WAYPOINT, CMD_LOITER_UNLIM, CMD_LOITER_TURNS, CMD_LOITER_TIME = 16, 17, 18, 19
 CMD_RTL, CMD_LAND, CMD_TAKEOFF, CMD_LOITER_TO_ALT = 20, 21, 22, 31
 CMD_SPLINE, CMD_VTOL_TAKEOFF, CMD_VTOL_LAND, CMD_PAYLOAD_PLACE = 82, 84, 85, 94
@@ -329,8 +332,9 @@ OVERLAY_JS = """
         // The copter artwork (assets/copter.svg, as on the main maps), turned
         // to the heading, over a label in the drone's colour.
         var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
-        var src = base.slice(0, base.lastIndexOf('/') + 1) + 'copter.svg';
-        var key = d.color;
+        // Propellers spin from take-off until the drone has landed.
+        var src = base.slice(0, base.lastIndexOf('/') + 1) + (d.spin ? 'copter_spin.svg' : 'copter.svg');
+        var key = d.color + (d.spin ? '/spin' : '');
         if (!drones[d.id] || drones[d.id]._swKey !== key) {
           var html = '<div class="sp-rot" style="position:absolute;left:4px;top:0;width:34px;height:34px;' +
                      'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="34" height="34" ' +
@@ -622,7 +626,7 @@ class SwarmPlanBar(QWidget):
             # Colour change of the active markers needs a redraw.
             self.plan._redraw_markers()
         pos = [{"id": s, "lat": v["lat"], "lon": v["lon"], "color": self.colors.get(s, "#9A938C"),
-                "hdg": round(v.get("heading") or 0, 1)}
+                "hdg": round(v.get("heading") or 0, 1), "spin": is_flying(v)}
                for s, v in vs.items() if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
         page.runJavaScript(f"window.swarmPlan && swarmPlan.drones({json.dumps(pos)});")
         if not self._fitted and pos and not self.plan.waypoints:

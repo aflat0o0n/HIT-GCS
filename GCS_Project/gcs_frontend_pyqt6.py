@@ -5248,7 +5248,9 @@ class MissionPlannerWindow(QMainWindow):
         main = getattr(self, "main_app", None)
         if main is None:
             return
-        if hasattr(main, "map_glyph"):
+        if hasattr(main, "map_glyph_drawn"):
+            self.set_drone_glyph(main.map_glyph_drawn())
+        elif hasattr(main, "map_glyph"):
             self.set_drone_glyph(main.map_glyph())
         if main.drone_lat is not None and main.drone_lon is not None:
             self.update_drone_position(main.drone_lat, main.drone_lon,
@@ -7662,6 +7664,10 @@ class GroundControlStation(QMainWindow):
         self.detected_vehicle_type = None
         self.detected_vehicle_family = None    # Bridge family, e.g. "plane"
         self.detected_vehicle_id = None        # (sysid, mav_type)
+        # Flying (armed and off the ground): the copter on the maps is then
+        # drawn with spinning propellers (assets/copter_spin.svg).
+        self.drone_landed_state = None
+        self._drone_flying = False
         self.selected_interface = "vtol"
         self.selection_mode = "auto"
         self._manual_vehicle_id = None   # vehicle the manual choice was made on
@@ -8473,8 +8479,38 @@ class GroundControlStation(QMainWindow):
         prof = det if det in VEHICLE_PROFILES else self.selected_interface
         return VEHICLE_PROFILES[prof]["glyph"]
 
-    def _apply_map_glyph(self):
+    def map_glyph_drawn(self):
+        """The artwork actually drawn: the copter's propellers spin while it
+        flies (assets/copter_spin.svg, an animated SVG) and stop once it has
+        landed. map_glyph() stays the airframe."""
         glyph = self.map_glyph()
+        if glyph == "copter" and getattr(self, "_drone_flying", False):
+            return "copter_spin"
+        return glyph
+
+    def _update_drone_flying(self, data):
+        """Flying = armed and off the ground. ArduPilot's landed state
+        (EXTENDED_SYS_STATE) decides: in air / taking off / landing spin, on
+        ground stops. Without it, the height above home decides (with a
+        little hysteresis so the props do not flicker near the ground)."""
+        if "landed_state" in data:
+            self.drone_landed_state = data["landed_state"]
+        ls = self.drone_landed_state
+        if not self.armed:
+            flying = False
+        elif ls in (2, 3, 4):                 # IN_AIR, TAKEOFF, LANDING
+            flying = True
+        elif ls == 1:                         # ON_GROUND
+            flying = False
+        else:
+            alt = self.drone_alt or 0.0
+            flying = alt > (0.5 if self._drone_flying else 1.0)
+        if flying != self._drone_flying:
+            self._drone_flying = flying
+            self._apply_map_glyph()
+
+    def _apply_map_glyph(self):
+        glyph = self.map_glyph_drawn()
         if getattr(self, "map_ready", False):
             self.map_view.page().runJavaScript(f"setDroneGlyph('{glyph}');")
         if getattr(self, "mission_planner_window", None) is not None:
@@ -8531,6 +8567,8 @@ class GroundControlStation(QMainWindow):
         self.detected_vehicle_family = None
         self.detected_vehicle_id = None
         self._vehicle_tele = {}
+        self.drone_landed_state = None
+        self._drone_flying = False            # props stop when the link goes down
         self._refresh_vehicle_selector()
 
     def _refresh_connect_button(self, state):
@@ -11015,6 +11053,8 @@ class GroundControlStation(QMainWindow):
             self.horizon_widget.update_field(armed=data["armed"])
             self._refresh_arm_button()
             self._set_arm_status(self.armed)
+        if any(k in data for k in ("armed", "landed_state", "alt")):
+            self._update_drone_flying(data)
 
     @pyqtSlot(float, float)
     def update_position(self, lat, lon):

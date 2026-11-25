@@ -331,6 +331,9 @@ class MavlinkThread(QThread):
             "vtol_state": _VTOL_STATE_NUM.get(vtol, 0),
             "mode": snap["mode"],
             "armed": snap["armed"],
+            # 1 on ground, 2 in air, 3 taking off, 4 landing (EXTENDED_SYS_STATE):
+            # the copter on the maps spins its propellers only while flying.
+            "landed_state": snap.get("landed_state"),
             # Vehicle identity, for the GUI's VTOL / Copter interface
             # selection. sysid + mav_type tell a re-dial of the SAME
             # aircraft from a different one arriving on the port.
