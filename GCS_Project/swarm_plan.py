@@ -341,13 +341,18 @@ OVERLAY_JS = """
                     : base.slice(0, base.lastIndexOf('/') + 1) + (d.spin ? 'copter_spin.svg' : 'copter.svg');
         var key = d.color + (d.spin ? '/spin' : '') + (a ? '/art' : '');
         if (!drones[d.id] || drones[d.id]._swKey !== key) {
-          var html = '<div class="sp-rot" style="position:absolute;left:2px;top:0;width:38px;height:38px;' +
-                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="38" height="38" ' +
-                     'style="display:block;filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/></div>' +
-                     '<div style="position:absolute;left:2px;top:37px;width:38px;text-align:center;">' +
+          // The heading arrow sits just ahead of the nose and turns with it.
+          var html = '<div class="sp-rot" style="position:absolute;left:0;top:0;width:46px;height:46px;' +
+                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="36" height="36" ' +
+                     'style="position:absolute;left:5px;top:5px;width:36px;height:36px;' +
+                     'filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/>' +
+                     '<svg viewBox="0 0 46 46" width="46" height="46" style="position:absolute;left:0;top:0;">' +
+                     '<path d="M23 0 L29 8 L17 8 Z" fill="' + d.color + '" stroke="#12100F" stroke-width="1.2" ' +
+                     'stroke-linejoin="round"/></svg></div>' +
+                     '<div style="position:absolute;left:4px;top:43px;width:38px;text-align:center;">' +
                      '<span style="background:' + d.color + ';color:#12100F;border-radius:9px;padding:0 6px;' +
                      'font:bold 11px sans-serif;border:2px solid #12100F;white-space:nowrap;">D' + d.id + '</span></div>';
-          var icon = L.divIcon({html: html, className: '', iconSize: [42, 56], iconAnchor: [21, 19]});
+          var icon = L.divIcon({html: html, className: '', iconSize: [46, 60], iconAnchor: [23, 23]});
           if (drones[d.id]) map.removeLayer(drones[d.id]);
           drones[d.id] = L.marker([d.lat, d.lon], {icon: icon, interactive: false,
                                                    zIndexOffset: 3000}).addTo(map);

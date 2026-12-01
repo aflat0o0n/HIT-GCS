@@ -355,13 +355,16 @@ SWARM_JS = """
   }
   function icon(color, label, hdg, focus, alarm, glyph) {
     var ring = alarm ? '#E2463F' : (focus ? '#D4B02E' : '');
-    return L.divIcon({className: '', iconSize: [48, 60], iconAnchor: [24, 24], html:
-      '<div class="sw-ring" style="position:absolute;left:0;top:0;width:48px;height:48px;border-radius:24px;' +
+    // The heading arrow sits just ahead of the nose and turns with the drone.
+    return L.divIcon({className: '', iconSize: [58, 70], iconAnchor: [29, 29], html:
+      '<div class="sw-ring" style="position:absolute;left:5px;top:5px;width:48px;height:48px;border-radius:24px;' +
       'box-sizing:border-box;' + (ring ? 'border:3px solid ' + ring + ';' : '') + '"></div>' +
-      '<div class="sw-rot" style="position:absolute;left:1px;top:1px;width:46px;height:46px;transform:rotate(' + hdg + 'deg);">' +
-      '<img src="' + droneSrc(color, glyph) + '" width="46" height="46" style="display:block;width:46px;height:46px;' +
-      'filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/></div>' +
-      '<div style="position:absolute;left:0;top:46px;width:48px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
+      '<div class="sw-rot" style="position:absolute;left:0;top:0;width:58px;height:58px;transform:rotate(' + hdg + 'deg);">' +
+      '<img src="' + droneSrc(color, glyph) + '" width="46" height="46" style="position:absolute;left:6px;top:6px;' +
+      'width:46px;height:46px;filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/>' +
+      '<svg class="sw-arrow" viewBox="0 0 58 58" width="58" height="58" style="position:absolute;left:0;top:0;">' +
+      '<path d="M29 0 L36 10 L22 10 Z" fill="' + color + '" stroke="#12100F" stroke-width="1.2" stroke-linejoin="round"/></svg></div>' +
+      '<div style="position:absolute;left:0;top:55px;width:58px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
       'text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
   }
   window.swarm = {

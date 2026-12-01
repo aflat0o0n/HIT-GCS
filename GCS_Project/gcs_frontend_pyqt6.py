@@ -1060,14 +1060,22 @@ DRONE_GLYPH_JS = """
         var imgs = document.querySelectorAll('.drone-rot img');
         for (var i = 0; i < imgs.length; i++) imgs[i].src = droneGlyphSrc();
     }
+    // The heading arrow (HIT gold) sits just ahead of the nose, outside the
+    // drawing, and turns with it: the artwork alone does not show which way
+    // the nose points at marker size.
     function droneGlyph(size) {
-        return '<div class="drone-rot" style="width:' + size + 'px;height:' + size + 'px;' +
+        var h = size / 2;
+        return '<div class="drone-rot" style="position:relative;width:' + size + 'px;height:' + size + 'px;' +
                'transform:rotate(0deg);transform-origin:50% 50%;' +
                'transition:transform 120ms linear;">' +
           '<img src="' + droneGlyphSrc() + '" ' +
                'width="' + size + '" height="' + size + '" ' +
                'style="display:block;width:' + size + 'px;height:' + size + 'px;' +
                'filter:drop-shadow(0 0 1px #14110D) drop-shadow(0 0 2px #14110D);"/>' +
+          '<svg class="drone-arrow" width="16" height="12" viewBox="0 0 16 12" ' +
+               'style="position:absolute;left:' + (h - 8) + 'px;top:-11px;overflow:visible;">' +
+               '<path d="M8 0 L15 11 L1 11 Z" fill="#D4B02E" stroke="#14110D" stroke-width="1.3" ' +
+               'stroke-linejoin="round"/></svg>' +
           '</div>';
     }
 """
