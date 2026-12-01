@@ -412,6 +412,10 @@ class SwarmEngine:
         # When a drone's flight controller goes silent but its own radio is
         # still heard, the fault is between the two, not on the radio link.
         self._radio_seen = {}                # sysid -> {comp: (time, text)}
+        # Telemetry rates asked for, and when each message last arrived:
+        # see _check_streams.
+        self._stream_seen = {}               # sysid -> {msgid: time}
+        self._stream_asked = {}              # sysid -> {msgid: (time, count)}
         # MAVLink packet sequence per (link, sysid, comp): see _check_seq.
         self._seqstat = {}
         self._warned_gcs_id = set()
@@ -542,9 +546,10 @@ class SwarmEngine:
                 pass                       # still route answers below
             else:
                 return
+        if v is not None and comp == v["comp"]:
+            self._stream_seen.setdefault(sid, {})[msg.get_msgId()] = time.time()
         boot_ms = getattr(msg, "time_boot_ms", None)
         if boot_ms is not None and v is not None and comp == v["comp"]:
-            v["last_stamped"] = time.time()
             self._check_uptime(v, boot_ms)
         if t == "GLOBAL_POSITION_INT":
             v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7,
@@ -848,6 +853,8 @@ class SwarmEngine:
         for key in [k for k in self._seqstat if k[1] == sysid]:
             self._seqstat.pop(key, None)
         self._uptime.pop(sysid, None)
+        self._stream_seen.pop(sysid, None)
+        self._stream_asked.pop(sysid, None)
 
     def _wait_add(self, table, key):
         ev, box = threading.Event(), []
@@ -910,13 +917,8 @@ class SwarmEngine:
         v.update(mode=mavutil.mode_string_v10(msg),
                  armed=bool(msg.base_mode & MAV.MAV_MODE_FLAG_SAFETY_ARMED),
                  last_hb=now, hb_count=v["hb_count"] + 1)
-        # Heartbeats but no telemetry: the flight controller restarted and
-        # forgot the rates asked for at join (its card froze, and the
-        # restart could not be seen). Ask again, at most every few seconds.
-        if (not new and not v["conflict"]
-                and now - v.get("last_stamped", v["first_seen"]) > self.STREAM_STALL_S
-                and now - v.get("streams_asked", 0) > self.STREAM_RETRY_S):
-            self._request_streams(v)
+        if not new and not v["conflict"]:
+            self._check_streams(v, now)
         if new:
             iface = INTERFACE_NAMES.get(v["interface"])
             if iface is None:
@@ -931,21 +933,55 @@ class SwarmEngine:
             # out of the swarm shows on the map and in the separation alarm.
             self._request_streams(v)
 
-    STREAM_STALL_S = 4.0
+    # The telemetry rates are asked for once at join, and nothing confirms
+    # them. On a lossy shared radio one of those requests can be lost, and
+    # that message then never comes: seen in 4 of 6 runs on a link losing 3 %
+    # (like ESP-NOW without retries) - a drone without GPS_RAW_INT or
+    # EKF_STATUS_REPORT never looks ready, so Arm is refused for good. A
+    # flight controller that restarts forgets every rate in the same way.
+    # So each requested message is watched: one that has not arrived for
+    # STREAM_STALE_S (or three of its own intervals) is asked for again, on
+    # its own, every STREAM_RETRY_S at first and then every STREAM_SLOW_S
+    # (a message the drone cannot send - HOME_POSITION before it has a home
+    # - costs one small request then).
+    STREAM_STALE_S = 4.0
     STREAM_RETRY_S = 5.0
+    STREAM_SLOW_S = 30.0
+    STREAM_FAST_TRIES = 6
 
     def _request_streams(self, v):
-        v["streams_asked"] = time.time()
+        for msg_id, us in STREAM_INTERVALS_US.items():
+            if not self._request_stream(v, msg_id, us):
+                return
+
+    def _request_stream(self, v, msg_id, us):
+        asked = self._stream_asked.setdefault(v["sysid"], {})
+        n = asked.get(msg_id, (0.0, 0))[1]
+        asked[msg_id] = (time.time(), n + 1)
         lk = self.links.get(v["link_id"])
         if lk is None:
-            return
+            return False
+        try:
+            lk.send(lambda mav: mav.command_long_send(
+                v["sysid"], v["comp"], MAV.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                msg_id, us, 0, 0, 0, 0, 0))
+            return True
+        except (OSError, AttributeError, ValueError):
+            return False
+
+    def _check_streams(self, v, now):
+        seen = self._stream_seen.get(v["sysid"], {})
+        asked = self._stream_asked.get(v["sysid"], {})
         for msg_id, us in STREAM_INTERVALS_US.items():
-            try:
-                lk.send(lambda mav, m=msg_id, u=us: mav.command_long_send(
-                    v["sysid"], v["comp"], MAV.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
-                    m, u, 0, 0, 0, 0, 0))
-            except (OSError, AttributeError, ValueError):
-                return
+            last = seen.get(msg_id, v["first_seen"])
+            if now - last <= max(self.STREAM_STALE_S, 3 * us / 1e6):
+                if msg_id in seen and asked.get(msg_id, (0, 0))[1] > 1:
+                    asked[msg_id] = (asked[msg_id][0], 1)      # flowing again: back to fast retries
+                continue
+            t, n = asked.get(msg_id, (0.0, 0))
+            wait = self.STREAM_RETRY_S if n <= self.STREAM_FAST_TRIES else self.STREAM_SLOW_S
+            if now - t > wait:
+                self._request_stream(v, msg_id, us)
 
     # ------------------------------------------------------------- commands
     def _target(self, sysid):
