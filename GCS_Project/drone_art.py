@@ -1,15 +1,12 @@
 """The team's quadcopter artwork in a swarm drone's own colour.
 
-assets/copter_spin.svg is the team's drawing: a body group (598 shaded grey
+assets/copter.svg is the team's drawing: a body group (598 shaded grey
 shapes and a blue status light) and four propeller groups, each spun by an
-SVG animateTransform. For the swarm maps every drone is drawn in the colour
-the GCS gave it (its card, trail and label colour):
-
-  * the body and arms are re-shaded in that colour - each grey keeps its
-    lightness, so the drawing keeps its shading - and the blue light and
-    the dark propellers are left as drawn;
-  * "spin": the drawing as given, propellers turning (used while flying);
-  * "still": the same without the animation and the motion-blur discs.
+SVG animateTransform (always turning). For the swarm maps every drone is
+drawn in the colour the GCS gave it (its card, trail and label colour): the
+body and arms are re-shaded in that colour - each grey keeps its lightness,
+so the drawing keeps its shading - and the blue light and the dark
+propellers are left as drawn.
 
 The result is an image data URI, made once per colour and cached: the swarm
 pages keep one copy per colour and every marker in that colour uses it.
@@ -31,15 +28,15 @@ def _hex(c):
 
 @functools.lru_cache(maxsize=1)
 def _source():
-    """copter_spin.svg, with the path data rounded to whole units.
+    """copter.svg, with the path data rounded to whole units.
 
-    The view box is 1660 units wide and the marker about 46 px, so a unit is
-    under 0.03 px: rounding is invisible and halves the size of what each
+    The view box is 1660 units wide and the marker about 34 px, so a unit is
+    about 0.02 px: rounding is invisible and halves the size of what each
     swarm page has to hold. Only path data is rounded (not opacities or
     gradient stops)."""
-    with open(os.path.join(ASSETS, "copter_spin.svg"), encoding="utf-8") as f:
+    with open(os.path.join(ASSETS, "copter.svg"), encoding="utf-8") as f:
         svg = f.read()
-    svg = re.sub(r'\s*role="img"|\s*aria-label="[^"]*"|<title>.*?</title>', "", svg, flags=re.S)
+    svg = re.sub(r'\s*role="img"|\s*aria-label="[^"]*"|<title>.*?</title>|<!--.*?-->', "", svg, flags=re.S)
     return re.sub(r'd="([^"]*)"', lambda m: 'd="' + _NUM.sub(
         lambda n: str(round(float(n.group()))), m.group(1)) + '"', svg)
 
@@ -67,18 +64,11 @@ def _is_grey(h):
     return max(r, g, b) - min(r, g, b) <= 20
 
 
-def _still(svg):
-    svg = re.sub(r"<animateTransform\b[^>]*/>", "", svg)
-    svg = re.sub(r'<circle\b[^>]*fill="url\(#blur\)"[^>]*/>', "", svg)
-    return re.sub(r"<defs>.*?</defs>", "", svg, flags=re.S)
-
-
 def _uri(svg):
     return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
 @functools.lru_cache(maxsize=32)
-def art_uris(color):
-    """(still, spinning) data URIs of the drone drawn in `color` ('#RRGGBB')."""
-    spin = _tint(_source(), color)
-    return _uri(_still(spin)), _uri(spin)
+def art_uri(color):
+    """Data URI of the drone, propellers spinning, drawn in `color` ('#RRGGBB')."""
+    return _uri(_tint(_source(), color))

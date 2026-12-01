@@ -38,10 +38,10 @@ from datetime import datetime
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from mavlink_bridge import LOG_DIR
-from drone_art import art_uris
+from drone_art import art_uri
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
-                          SwarmEngine, battery_failsafe_plan, cell_count, cell_volts, is_flying,
+                          SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 
 # Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
@@ -340,35 +340,37 @@ SWARM_JS = """
   var V = {}, fitted = false;
   // The team's quadcopter drawing, nose up and turned to the heading, with
   // its body in the drone's own colour (drone_art.py; one copy per colour,
-  // sent by the window as swarm.art). Propellers spin while it flies
-  // (glyph 'copter_spin'). A VTOL shown for awareness gets assets/vtol.svg.
-  // A ring appears round the drone only to mark the focus or an alarm.
+  // sent by the window as swarm.art) and its propellers always spinning.
+  // Drawn at about the VTOL's size on the map (same area). A VTOL shown for
+  // awareness gets assets/vtol.svg. A ring marks only the focus or an alarm.
   var ART = {};
   function glyphSrc(glyph) {
     var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
     return base.slice(0, base.lastIndexOf('/') + 1) + (glyph || 'copter') + '.svg';
   }
   function droneSrc(color, glyph) {
-    var a = ART[color];
-    if (a && glyph && glyph.indexOf('copter') === 0) return glyph === 'copter_spin' ? a.spin : a.still;
-    return glyphSrc(glyph);
+    return (glyph === 'copter' && ART[color]) || glyphSrc(glyph);
   }
   function icon(color, label, hdg, focus, alarm, glyph) {
     var ring = alarm ? '#E2463F' : (focus ? '#D4B02E' : '');
     // The heading arrow sits just ahead of the nose and turns with the drone.
-    return L.divIcon({className: '', iconSize: [58, 70], iconAnchor: [29, 29], html:
-      '<div class="sw-ring" style="position:absolute;left:5px;top:5px;width:48px;height:48px;border-radius:24px;' +
-      'box-sizing:border-box;' + (ring ? 'border:3px solid ' + ring + ';' : '') + '"></div>' +
-      '<div class="sw-rot" style="position:absolute;left:0;top:0;width:58px;height:58px;transform:rotate(' + hdg + 'deg);">' +
-      '<img src="' + droneSrc(color, glyph) + '" width="46" height="46" style="position:absolute;left:6px;top:6px;' +
-      'width:46px;height:46px;filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/>' +
-      '<svg class="sw-arrow" viewBox="0 0 58 58" width="58" height="58" style="position:absolute;left:0;top:0;">' +
-      '<path d="M29 0 L36 10 L22 10 Z" fill="' + color + '" stroke="#12100F" stroke-width="1.2" stroke-linejoin="round"/></svg></div>' +
-      '<div style="position:absolute;left:0;top:55px;width:58px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
-      'text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
+    var big = glyph === 'vtol' ? 44 : 34;      // the VTOL's box; the copter at the same area
+    var B = big + 12, off = 6;
+    return L.divIcon({className: '', iconSize: [B, B + 12], iconAnchor: [B / 2, B / 2], html:
+      '<div class="sw-ring" style="position:absolute;left:2px;top:2px;width:' + (B - 4) + 'px;height:' + (B - 4) + 'px;' +
+      'border-radius:' + (B / 2) + 'px;box-sizing:border-box;' + (ring ? 'border:3px solid ' + ring + ';' : '') + '"></div>' +
+      '<div class="sw-rot" style="position:absolute;left:0;top:0;width:' + B + 'px;height:' + B + 'px;transform:rotate(' + hdg + 'deg);">' +
+      '<img src="' + droneSrc(color, glyph) + '" width="' + big + '" height="' + big + '" style="position:absolute;' +
+      'left:' + off + 'px;top:' + off + 'px;width:' + big + 'px;height:' + big + 'px;' +
+      'filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/>' +
+      '<svg class="sw-arrow" viewBox="0 0 ' + B + ' ' + B + '" width="' + B + '" height="' + B + '" style="position:absolute;left:0;top:0;">' +
+      '<path d="M' + (B / 2) + ' 0 L' + (B / 2 + 6) + ' 8 L' + (B / 2 - 6) + ' 8 Z" fill="' + color + '" stroke="#12100F" ' +
+      'stroke-width="1.2" stroke-linejoin="round"/></svg></div>' +
+      '<div style="position:absolute;left:0;top:' + (B - 2) + 'px;width:' + B + 'px;text-align:center;font:bold 11px sans-serif;' +
+      'color:#12100F;text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
   }
   window.swarm = {
-    art: function (color, still, spin) { ART[color] = {still: still, spin: spin}; },
+    art: function (color, uri) { ART[color] = uri; },
     update: function (list) {
       var seen = {};
       list.forEach(function (d) {
@@ -1039,9 +1041,7 @@ class SwarmWindow(QMainWindow):
                     "hdg": round(v.get("heading") or 0, 1), "color": self.colors[v["sysid"]],
                     "label": f"D{v['sysid']}", "focus": v["sysid"] == self.focus_id,
                     "alarm": v["sysid"] in flagged,
-                    # The copter's propellers spin from take-off until it has landed.
-                    "glyph": (("copter_spin" if is_flying(v) else "copter")
-                              if v.get("interface") == "copter" else "vtol")}
+                    "glyph": "copter" if v.get("interface") == "copter" else "vtol"}
                    for v in vs if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
             self._js(f"window.swarm && swarm.update({json.dumps(pts)});")
 
@@ -1536,9 +1536,8 @@ class SwarmWindow(QMainWindow):
             color = self.colors.get(v["sysid"])
             if v.get("interface") != "copter" or not color or color in self._art_sent:
                 continue
-            still, spin = art_uris(color)
             self.map_view.page().runJavaScript(
-                f"window.swarm && swarm.art({json.dumps(color)}, {json.dumps(still)}, {json.dumps(spin)});")
+                f"window.swarm && swarm.art({json.dumps(color)}, {json.dumps(art_uri(color))});")
             self._art_sent.add(color)
 
     def closeEvent(self, event):

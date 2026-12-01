@@ -32,9 +32,7 @@ from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton,
                              QSizePolicy, QVBoxLayout, QWidget)
 
-import backend_link  # noqa: F401  (puts GCS/ on sys.path)
-from swarm_engine import is_flying
-from drone_art import art_uris
+from drone_art import art_uri
 
 CMD_WAYPOINT, CMD_LOITER_UNLIM, CMD_LOITER_TURNS, CMD_LOITER_TIME = 16, 17, 18, 19
 CMD_RTL, CMD_LAND, CMD_TAKEOFF, CMD_LOITER_TO_ALT = 20, 21, 22, 31
@@ -309,7 +307,7 @@ OVERLAY_JS = """
   };
   function clear() { layers.forEach(function (l) { map.removeLayer(l); }); layers = []; }
   window.swarmPlan = {
-    art: function (color, still, spin) { ART[color] = {still: still, spin: spin}; },
+    art: function (color, uri) { ART[color] = uri; },
     routes: function (list, activeColor) {
       clear();
       window.__wpColor = activeColor;
@@ -332,27 +330,25 @@ OVERLAY_JS = """
       list.forEach(function (d) {
         seen[d.id] = true;
         // The team's quadcopter drawing with its body in the drone's colour
-        // (drone_art.py, sent once per colour as swarmPlan.art), turned to
-        // the heading, over its label. Propellers spin from take-off until
-        // the drone has landed.
+        // (drone_art.py, sent once per colour as swarmPlan.art), propellers
+        // always spinning, turned to the heading, over its label.
         var a = ART[d.color];
         var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
-        var src = a ? (d.spin ? a.spin : a.still)
-                    : base.slice(0, base.lastIndexOf('/') + 1) + (d.spin ? 'copter_spin.svg' : 'copter.svg');
-        var key = d.color + (d.spin ? '/spin' : '') + (a ? '/art' : '');
+        var src = a || base.slice(0, base.lastIndexOf('/') + 1) + 'copter.svg';
+        var key = d.color + (a ? '/art' : '');
         if (!drones[d.id] || drones[d.id]._swKey !== key) {
           // The heading arrow sits just ahead of the nose and turns with it.
-          var html = '<div class="sp-rot" style="position:absolute;left:0;top:0;width:46px;height:46px;' +
-                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="36" height="36" ' +
-                     'style="position:absolute;left:5px;top:5px;width:36px;height:36px;' +
+          var html = '<div class="sp-rot" style="position:absolute;left:0;top:0;width:42px;height:42px;' +
+                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="32" height="32" ' +
+                     'style="position:absolute;left:5px;top:5px;width:32px;height:32px;' +
                      'filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/>' +
-                     '<svg viewBox="0 0 46 46" width="46" height="46" style="position:absolute;left:0;top:0;">' +
-                     '<path d="M23 0 L29 8 L17 8 Z" fill="' + d.color + '" stroke="#12100F" stroke-width="1.2" ' +
+                     '<svg viewBox="0 0 42 42" width="42" height="42" style="position:absolute;left:0;top:0;">' +
+                     '<path d="M21 0 L27 8 L15 8 Z" fill="' + d.color + '" stroke="#12100F" stroke-width="1.2" ' +
                      'stroke-linejoin="round"/></svg></div>' +
-                     '<div style="position:absolute;left:4px;top:43px;width:38px;text-align:center;">' +
+                     '<div style="position:absolute;left:2px;top:39px;width:38px;text-align:center;">' +
                      '<span style="background:' + d.color + ';color:#12100F;border-radius:9px;padding:0 6px;' +
                      'font:bold 11px sans-serif;border:2px solid #12100F;white-space:nowrap;">D' + d.id + '</span></div>';
-          var icon = L.divIcon({html: html, className: '', iconSize: [46, 60], iconAnchor: [23, 23]});
+          var icon = L.divIcon({html: html, className: '', iconSize: [42, 56], iconAnchor: [21, 21]});
           if (drones[d.id]) map.removeLayer(drones[d.id]);
           drones[d.id] = L.marker([d.lat, d.lon], {icon: icon, interactive: false,
                                                    zIndexOffset: 3000}).addTo(map);
@@ -639,13 +635,12 @@ class SwarmPlanBar(QWidget):
             # Colour change of the active markers needs a redraw.
             self.plan._redraw_markers()
         pos = [{"id": s, "lat": v["lat"], "lon": v["lon"], "color": self.colors.get(s, "#9A938C"),
-                "hdg": round(v.get("heading") or 0, 1), "spin": is_flying(v)}
+                "hdg": round(v.get("heading") or 0, 1)}
                for s, v in vs.items() if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
         for p in pos:                      # the drone drawing in each colour, once per page
             if p["color"] not in self._art_sent:
-                still, spin = art_uris(p["color"])
                 page.runJavaScript(f"window.swarmPlan && swarmPlan.art({json.dumps(p['color'])}, "
-                                   f"{json.dumps(still)}, {json.dumps(spin)});")
+                                   f"{json.dumps(art_uri(p['color']))});")
                 self._art_sent.add(p["color"])
         page.runJavaScript(f"window.swarmPlan && swarmPlan.drones({json.dumps(pos)});")
         if not self._fitted and pos and not self.plan.waypoints:

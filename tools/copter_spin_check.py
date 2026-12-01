@@ -1,24 +1,25 @@
 #!/usr/bin/env python
-"""The copter on the maps spins its propellers while it flies, and stops when
-it has landed.
+"""The copter on the maps: the team's animated drawing, propellers always
+spinning (fast), at about the VTOL's size, with its heading arrow.
 
-The artwork is the team's animated SVG: assets/copter_spin.svg (rotors
-animated) while flying, assets/copter.svg (the same drawing, still) on the
-ground. "Flying" = armed and ArduPilot's landed state is in air / taking off
-/ landing; without a landed state, more than 1 m above home.
+assets/copter.svg is the drawing with four rotor groups each turned by an SVG
+animation (0.1 s a turn). It is the only copter artwork: drawn on the ground
+and in the air alike. The swarm maps re-shade its body in each drone's GCS
+colour (GCS_Project/drone_art.py).
 
-  A. main window (Data and Plan maps), driven by telemetry, no simulator:
-     still when disarmed or armed on the ground; spinning from take-off,
-     in the air and while landing; still again on the ground and when
-     disarmed; height fallback; the VTOL never spins; a lost link stops it;
+  A. main window (Data and Plan maps), no simulator: the copter interface
+     draws copter.svg (animated, 0.1 s a turn), scaled to 78 % so it takes
+     about the VTOL's space, with the gold heading arrow; the propellers turn
+     (the map changes between frames) with the drone on the ground; the VTOL
+     interface draws vtol.svg full size and still;
   B. Swarm map and Plan-screen swarm overlay with one ArduCopter SITL drone:
-     drawn in the drone's own GCS colour (drone_art.py); still on the
-     ground, spinning after a Takeoff (and the map pixels really change
-     from frame to frame), still after it lands.
+     drawn in its own colour, 34 px (the VTOL box is 44 px), with the arrow;
+     spinning on the ground (frames differ) and still spinning in flight.
 
     QT_QPA_PLATFORM=offscreen python tools/copter_spin_check.py
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,7 +39,7 @@ from PyQt6.QtCore import QTimer, QEventLoop                     # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox           # noqa: E402
 
 import gcs_frontend_pyqt6 as g                                  # noqa: E402
-from drone_art import art_uris                                  # noqa: E402
+from drone_art import art_uri                                   # noqa: E402
 
 RESULTS, PROCS = [], []
 T0 = time.time()
@@ -78,15 +79,32 @@ def js(view, code):
     return box.get("r")
 
 
-def src(view, sel):
-    s = js(view, f"(function(){{var i=document.querySelector('{sel} img');"
-                 "return i?i.getAttribute('src'):null;})()") or ""
-    return s.rsplit("/", 1)[-1]
+def img(view, sel):
+    """src, width and transform of the first marker image under `sel`."""
+    return js(view, f"(function(){{var i=document.querySelector('{sel} img'); if(!i) return null;"
+                    "return {src:i.getAttribute('src'), w:i.width, tf:i.style.transform||'',"
+                    "arrow:!!i.parentNode.querySelector('svg')};})()") or {}
+
+
+def turning(view):
+    """Do the propellers turn? Two grabs of the map a moment apart differ."""
+    f1 = view.grab().toImage()
+    pump(0.04)
+    f2 = view.grab().toImage()
+    return sum(1 for x in range(0, f1.width(), 2) for y in range(0, f1.height(), 2)
+               if f1.pixel(x, y) != f2.pixel(x, y))
 
 
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
+    with open(os.path.join(ROOT, "GCS_Project", "assets", "copter.svg"), encoding="utf-8") as f:
+        art = f.read()
+    durs = re.findall(r'<animateTransform[^>]*dur="([0-9.]+)s"', art)
+    check("0. copter.svg: four rotors animated, 0.1 s a turn", durs == ["0.1"] * 4, durs)
+    check("0. the old two-file set-up is gone (no copter_spin.svg)",
+          not os.path.exists(os.path.join(ROOT, "GCS_Project", "assets", "copter_spin.svg")))
+
     app = QApplication(sys.argv)
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
     win = g.GroundControlStation()
@@ -104,41 +122,30 @@ def main():
     pump(0.5)
     win.update_position(33.675, 72.95)
     plan.update_drone_position(33.675, 72.95, 0.0)
-    pump(1)
-
-    def both():
-        return src(win.map_view, ".drone-rot"), src(plan.map_view, ".drone-rot")
-
-    def step(name, data, want):
-        win.update_telemetry(data)
-        pump(0.6)
-        got = both()
-        check(f"A. {name}: {want} on the Data and Plan maps", got == (want, want), got)
-
-    step("disarmed", {"armed": False, "landed_state": 1, "alt": 0.0}, "copter.svg")
-    step("armed on the ground", {"armed": True, "landed_state": 1}, "copter.svg")
-    step("taking off", {"landed_state": 3, "alt": 0.8}, "copter_spin.svg")
-    step("in the air", {"landed_state": 2, "alt": 12.0}, "copter_spin.svg")
-    step("landing", {"landed_state": 4, "alt": 2.0}, "copter_spin.svg")
-    step("landed", {"landed_state": 1, "alt": 0.0}, "copter.svg")
-    step("disarmed after landing", {"armed": False}, "copter.svg")
-    win.drone_landed_state = None
-    step("no landed state, armed, 3 m up (height fallback)",
-         {"armed": True, "alt": 3.0}, "copter_spin.svg")
-    step("no landed state, 0.3 m (down again)", {"alt": 0.3}, "copter.svg")
-    check("A. map_glyph() still names the airframe ('copter')", win.map_glyph() == "copter")
-    win.update_telemetry({"armed": True, "landed_state": 2, "alt": 10.0})
-    pump(0.5)
+    win.update_telemetry({"armed": False, "alt": 0.0, "heading": 30.0})
+    win.map_view.page().runJavaScript("map.setView([33.675, 72.95], 19);")
+    pump(1.5)
+    d, p = img(win.map_view, ".drone-rot"), img(plan.map_view, ".drone-rot")
+    check("A. Copter: copter.svg on the Data and Plan maps, on the ground",
+          d.get("src", "").endswith("/copter.svg") and p.get("src", "").endswith("/copter.svg"),
+          (d.get("src"), p.get("src")))
+    check("A. drawn at 78 % so it takes about the VTOL's space, with the heading arrow",
+          "scale(0.78)" in d.get("tf", "") and d.get("arrow"), d)
+    n = turning(win.map_view)
+    check("A. propellers turn with the drone on the ground, disarmed (the map changes between frames)", n > 20, n)
+    win.update_telemetry({"armed": True, "alt": 12.0})
+    pump(0.8)
+    check("A. still the same spinning drawing in flight",
+          img(win.map_view, ".drone-rot").get("src", "").endswith("/copter.svg"))
     win.vehicle_buttons["vtol"].click()
-    pump(0.8)
-    check("A. VTOL interface: the VTOL artwork, never spinning", both() == ("vtol.svg", "vtol.svg"), both())
+    pump(1)
+    v = img(win.map_view, ".drone-rot")
+    n = turning(win.map_view)
+    check("A. VTOL: vtol.svg, full size, not animated",
+          v.get("src", "").endswith("/vtol.svg") and "scale" not in v.get("tf", "") and n == 0, (v, n))
     win.vehicle_buttons["copter"].click()
-    pump(0.8)
-    check("A. back to Copter in the air: spinning again", both() == ("copter_spin.svg",) * 2, both())
-    win._clear_vehicle_detection()
-    pump(0.8)
-    check("A. link lost: the propellers stop", both() == ("copter.svg",) * 2, both())
-    win.update_telemetry({"armed": False, "landed_state": 1, "alt": 0.0})
+    pump(0.5)
+    win.update_telemetry({"armed": False, "alt": 0.0})
 
     # B. Swarm map + Plan overlay, one SITL copter -------------------------
     d = os.path.join(WORK, "sitl")
@@ -155,25 +162,23 @@ def main():
     V = lambda: sw._vehicle(1) or {}
     ok = wait_for(lambda: V().get("ekf_ok") and (V().get("gps_fix") or 0) >= 3, 120)
     check("B. drone 1 LIVE with GPS and EKF", ok)
-    win._switch_tab(1)                     # the Plan screen shows the swarm overlay
+    pump(2)
+    sw.map_view.page().runJavaScript("map.setView([33.675, 72.95], 19);")
+    pump(2)
+    color = sw.colors.get(1)
+    s = img(sw.map_view, ".sw-rot")
+    check("B. Swarm map: drone 1 in its own colour, 34 px (VTOL box 44 px), with its arrow",
+          s.get("src") == art_uri(color) and s.get("w") == 34 and s.get("arrow"),
+          (color, s.get("w"), s.get("arrow"), (s.get("src") or "")[:30]))
+    n = turning(sw.map_view)
+    check("B. propellers turn on the ground, disarmed (Swarm map frames differ)", n > 20, n)
+    win._switch_tab(1)
     pump(3)
-
-    def full(view, sel):
-        return js(view, f"(function(){{var i=document.querySelector('{sel} img');"
-                        "return i?i.getAttribute('src'):null;})()") or ""
-
-    def kind(s, color):
-        still, spin = art_uris(color)
-        return {still: "still in its colour", spin: "spinning in its colour"}.get(s, s.rsplit("/", 1)[-1][:40])
-
-    def swarm_srcs():
-        c = sw.colors.get(1)
-        return kind(full(sw.map_view, ".sw-rot"), c), kind(full(plan.map_view, ".sp-rot"), c)
-    STILL, SPIN = ("still in its colour",) * 2, ("spinning in its colour",) * 2
-    ok = wait_for(lambda: swarm_srcs() == STILL, 20)
-    check("B. on the ground: still, in its GCS colour, on the Swarm map and the Plan overlay",
-          ok, (sw.colors.get(1), swarm_srcs()))
-
+    pl = img(plan.map_view, ".sp-rot")
+    check("B. Plan overlay: the same coloured, spinning drone, with its arrow",
+          pl.get("src") == art_uri(color) and pl.get("arrow"), (pl.get("w"), pl.get("arrow")))
+    win._switch_tab(4)
+    pump(1)
     sw.group("guided")
     wait_for(lambda: V().get("mode") == "GUIDED", 10)
     for _ in range(8):
@@ -181,28 +186,15 @@ def main():
         if wait_for(lambda: V().get("armed"), 6):
             break
         pump(2)
-    pump(2)
-    check("B. armed on the ground: still", swarm_srcs() == STILL, swarm_srcs())
     sw.takeoff_alt.setValue(10)
     sw.group("takeoff")
     ok = wait_for(lambda: (V().get("alt_rel") or 0) > 3, 40)
     pump(2)
-    check("B. after Takeoff: spinning, in its colour, on the Swarm map and the Plan overlay",
-          ok and swarm_srcs() == SPIN, (V().get("alt_rel"), swarm_srcs()))
-    win._switch_tab(4)
-    pump(2)
-    f1 = sw.map_view.grab().toImage()
-    pump(0.06)
-    f2 = sw.map_view.grab().toImage()
-    changed = sum(1 for x in range(0, f1.width(), 2) for y in range(0, f1.height(), 2)
-                  if f1.pixel(x, y) != f2.pixel(x, y))
-    check("B. the propellers really turn: the Swarm map changes between frames", changed > 50, changed)
-    win._switch_tab(1)
-    pump(1)
+    n = turning(sw.map_view)
+    check("B. in flight: still the same coloured drone, propellers turning",
+          ok and img(sw.map_view, ".sw-rot").get("src") == art_uri(color) and n > 20, (V().get("alt_rel"), n))
     sw.group("land")
-    ok = wait_for(lambda: not V().get("armed"), 90)
-    pump(2)
-    check("B. landed and disarmed: still again", ok and swarm_srcs() == STILL, swarm_srcs())
+    wait_for(lambda: not V().get("armed"), 90)
 
     sw._force_close = True
     win.close()
