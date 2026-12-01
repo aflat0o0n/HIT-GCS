@@ -1411,7 +1411,9 @@ class SwarmWindow(QMainWindow):
             self._log(f"{who}{r['label']} done - reply lost on the radio, the drone's state "
                       "confirms it", "success")
         elif r["accepted"]:
-            again = " (sent twice: first reply lost)" if r.get("sends", 1) > 1 else ""
+            n = r.get("sends", 1)
+            again = (" (sent twice: first reply lost)" if n == 2 else
+                     f" (sent {n} times: earlier tries lost)" if n > 2 else "")
             self._log(f"{who}{r['label']} accepted{again}", "success")
         elif res == "TIMEOUT_NO_ACK":
             sends = r.get("sends", 1)

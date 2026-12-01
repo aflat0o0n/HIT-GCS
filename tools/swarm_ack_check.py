@@ -14,6 +14,10 @@ here it is done on purpose so every case is tested.
   F. every reply lost (takeoff)   -> CONFIRMED because the drone climbs
   G. every command lost           -> FAILED, because the drone's state shows
                                      the command did not happen
+  H. RTL, every command lost       -> keeps trying (8 tries, ~12 s), then FAILED
+  I. RTL, first 3 commands lost    -> keeps trying, accepted on the 4th: an
+                                     emergency RTL / RTL ALL is not given up
+                                     after two tries
 
     SITL=/path/to/arducopter PARM=/path/to/copter.parm python tools/swarm_ack_check.py
 
@@ -208,6 +212,21 @@ def main():
         check("G. every command lost: FAILED, and the drone really did not change mode",
               not r["accepted"] and r["result"] == "TIMEOUT_NO_ACK" and r["sends"] == 2
               and st().get("mode") == "GUIDED", r)
+
+        relay.drop_down[COMMAND_LONG] = 99
+        t = time.time()
+        r = eng.action(1, "rtl")
+        took = round(time.time() - t, 1)
+        relay.drop_down[COMMAND_LONG] = 0
+        check("H. RTL with every command lost: tried 8 times (~12 s), then FAILED; the drone did not move",
+              not r["accepted"] and r["sends"] == 8 and st().get("mode") == "GUIDED" and took < 20,
+              (r, f"{took} s"))
+        relay.drop_down[COMMAND_LONG] = 3
+        r = eng.action(1, "rtl")
+        relay.drop_down[COMMAND_LONG] = 0
+        wait(lambda: st().get("mode") == "RTL", 5)
+        check("I. RTL with the first 3 commands lost: kept trying, accepted on the 4th, drone in RTL",
+              r["accepted"] and r["sends"] == 4 and st().get("mode") == "RTL", r)
 
         r = eng.set_mode(1, "LAND")
         wait(lambda: st().get("armed") is False, 60)

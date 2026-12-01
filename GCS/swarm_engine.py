@@ -1059,11 +1059,35 @@ class SwarmEngine:
         r.update(accepted=True, result="CONFIRMED", confirmed=True)
         return r
 
-    def set_mode(self, sysid, name):
+    # RTL and LAND bring drones home or down: on a lossy shared radio two
+    # tries were not enough. Seen in the full swarm mission test (3 % loss,
+    # like ESP-NOW without retries): RTL ALL reached drones 2 and 3, but
+    # both tries to drone 1 were lost, and it hovered at its last waypoint
+    # until its battery ran low. These keep trying, with a shorter wait per
+    # try, until the drone accepts or its heartbeat shows the new mode -
+    # about 12 s at most. A mode change is safe to receive more than once.
+    URGENT_TRIES = 8
+    URGENT_TIMEOUT_S = 1.5
+
+    def set_mode(self, sysid, name, urgent=False):
         v, _ = self._target(sysid)
         num = _MODES[v["interface"]].get(name)
         if num is None:
             raise ValueError(f"{name} is not a {INTERFACE_NAMES[v['interface']]} mode")
+        if urgent:
+            r = None
+            for n in range(self.URGENT_TRIES):
+                r = self.command_long(sysid, MAV.MAV_CMD_DO_SET_MODE,
+                                      [MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, num],
+                                      timeout=self.URGENT_TIMEOUT_S)
+                r["sends"] = n + 1
+                if r["accepted"] or r["result"] != "TIMEOUT_NO_ACK":
+                    return r                    # done, or refused by the drone (with its reason)
+                if self._state(sysid).get("mode") == name:
+                    return self._confirmed(r)   # obeyed; only the replies were lost
+            if self._confirm(sysid, lambda st: st.get("mode") == name):
+                return self._confirmed(r)
+            return r
         r = self.command_long(sysid, MAV.MAV_CMD_DO_SET_MODE,
                               [MAV.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, num], resends=1)
         if r["result"] == "TIMEOUT_NO_ACK" and self._confirm(sysid, lambda st: st.get("mode") == name):
@@ -1084,7 +1108,7 @@ class SwarmEngine:
                 v = self._state(sysid)
             if v.get("armed"):
                 return self.mission_start(sysid)
-        return self.set_mode(sysid, ACTIONS[v["interface"]][kind])
+        return self.set_mode(sysid, ACTIONS[v["interface"]][kind], urgent=kind in ("rtl", "land"))
 
     @staticmethod
     def _on_ground(v):
