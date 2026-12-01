@@ -438,6 +438,19 @@ ul.plain {{ margin: 6px 0 0; padding-left: 20px; color: var(--ink-2); max-width:
   <pre class="log">{log}</pre>
   <p class="note">The GCS saved its own flight log during the flight, without being asked: {logs} ({tel_rows} telemetry rows).</p>
 
+  <h2>Found and fixed while testing</h2>
+  <div class="two">
+    <div class="card"><h3>RTL ALL gave up on a drone after two tries</h3>
+      <p class="note">On the lossy link, both RTL commands to one drone were lost and it hovered at its last waypoint until
+      its battery ran low. RTL and Land (one drone, RTL ALL, LAND ALL) now keep trying for about 12 s, until the drone
+      accepts or its heartbeat shows the new mode. Proved by the lost-reply test: first three RTLs dropped, accepted on the
+      fourth.</p></div>
+    <div class="card"><h3>A lost telemetry request left a drone never ready</h3>
+      <p class="note">The GCS asked each drone once for its telemetry. When one request was lost, that message (GPS or EKF
+      status) never came, the drone never looked ready, and Arm was refused: 4 of 6 runs at 3 % loss. Every requested
+      message is now watched and asked for again if it stays silent: 8 of 8 runs complete in about 36 s.</p></div>
+  </div>
+
   <h2>About this run</h2>
   <ul class="plain">
     <li>Simulated with ArduCopter SITL (the same firmware as the real drones), three instances, driven through the real GCS
