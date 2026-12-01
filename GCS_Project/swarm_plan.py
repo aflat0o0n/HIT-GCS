@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton,
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from swarm_engine import is_flying
+from drone_art import art_uris
 
 CMD_WAYPOINT, CMD_LOITER_UNLIM, CMD_LOITER_TURNS, CMD_LOITER_TIME = 16, 17, 18, 19
 CMD_RTL, CMD_LAND, CMD_TAKEOFF, CMD_LOITER_TO_ALT = 20, 21, 22, 31
@@ -295,7 +296,7 @@ class MissionJob(QThread):
 OVERLAY_JS = """
 (function () {
   if (window.swarmPlan) return;
-  var layers = [], drones = {};
+  var layers = [], drones = {}, ART = {};
   window.__wpColor = null;
   // Waypoint markers in the selected drone's colour (red for this vehicle).
   makeIcon = function (index) {
@@ -308,6 +309,7 @@ OVERLAY_JS = """
   };
   function clear() { layers.forEach(function (l) { map.removeLayer(l); }); layers = []; }
   window.swarmPlan = {
+    art: function (color, still, spin) { ART[color] = {still: still, spin: spin}; },
     routes: function (list, activeColor) {
       clear();
       window.__wpColor = activeColor;
@@ -329,20 +331,23 @@ OVERLAY_JS = """
       var seen = {};
       list.forEach(function (d) {
         seen[d.id] = true;
-        // The copter artwork (assets/copter.svg, as on the main maps), turned
-        // to the heading, over a label in the drone's colour.
+        // The team's quadcopter drawing with its body in the drone's colour
+        // (drone_art.py, sent once per colour as swarmPlan.art), turned to
+        // the heading, over its label. Propellers spin from take-off until
+        // the drone has landed.
+        var a = ART[d.color];
         var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
-        // Propellers spin from take-off until the drone has landed.
-        var src = base.slice(0, base.lastIndexOf('/') + 1) + (d.spin ? 'copter_spin.svg' : 'copter.svg');
-        var key = d.color + (d.spin ? '/spin' : '');
+        var src = a ? (d.spin ? a.spin : a.still)
+                    : base.slice(0, base.lastIndexOf('/') + 1) + (d.spin ? 'copter_spin.svg' : 'copter.svg');
+        var key = d.color + (d.spin ? '/spin' : '') + (a ? '/art' : '');
         if (!drones[d.id] || drones[d.id]._swKey !== key) {
-          var html = '<div class="sp-rot" style="position:absolute;left:4px;top:0;width:34px;height:34px;' +
-                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="34" height="34" ' +
-                     'style="display:block;filter:drop-shadow(0 0 1px #14110D);"/></div>' +
-                     '<div style="position:absolute;left:4px;top:33px;width:34px;text-align:center;">' +
+          var html = '<div class="sp-rot" style="position:absolute;left:2px;top:0;width:38px;height:38px;' +
+                     'transform:rotate(' + (d.hdg || 0) + 'deg);"><img src="' + src + '" width="38" height="38" ' +
+                     'style="display:block;filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/></div>' +
+                     '<div style="position:absolute;left:2px;top:37px;width:38px;text-align:center;">' +
                      '<span style="background:' + d.color + ';color:#12100F;border-radius:9px;padding:0 6px;' +
                      'font:bold 11px sans-serif;border:2px solid #12100F;white-space:nowrap;">D' + d.id + '</span></div>';
-          var icon = L.divIcon({html: html, className: '', iconSize: [42, 52], iconAnchor: [21, 17]});
+          var icon = L.divIcon({html: html, className: '', iconSize: [42, 56], iconAnchor: [21, 19]});
           if (drones[d.id]) map.removeLayer(drones[d.id]);
           drones[d.id] = L.marker([d.lat, d.lon], {icon: icon, interactive: false,
                                                    zIndexOffset: 3000}).addTo(map);
@@ -383,6 +388,7 @@ class SwarmPlanBar(QWidget):
         self._vehicle_wps = []          # the header vehicle's plan while a drone is shown
         self._job = None
         self._overlay_key = None
+        self._art_sent = set()          # colours whose drone drawing the overlay holds
         self._fitted = False
         self._build()
         self.timer = QTimer(self)
@@ -618,6 +624,8 @@ class SwarmPlanBar(QWidget):
                 routes.append({"label": f"D{s}", "color": self.colors.get(s, "#9A938C"), "pts": pts})
         active_color = self.colors.get(self.active) if self.active is not None else None
         key = json.dumps([routes, active_color])
+        if self._overlay_key is None:
+            self._art_sent = set()         # a fresh (or reloaded) overlay holds no artwork
         if key != self._overlay_key:
             self._overlay_key = key
             page.runJavaScript(OVERLAY_JS)
@@ -628,6 +636,12 @@ class SwarmPlanBar(QWidget):
         pos = [{"id": s, "lat": v["lat"], "lon": v["lon"], "color": self.colors.get(s, "#9A938C"),
                 "hdg": round(v.get("heading") or 0, 1), "spin": is_flying(v)}
                for s, v in vs.items() if v.get("lat") is not None and abs(v["lat"]) > 1e-6]
+        for p in pos:                      # the drone drawing in each colour, once per page
+            if p["color"] not in self._art_sent:
+                still, spin = art_uris(p["color"])
+                page.runJavaScript(f"window.swarmPlan && swarmPlan.art({json.dumps(p['color'])}, "
+                                   f"{json.dumps(still)}, {json.dumps(spin)});")
+                self._art_sent.add(p["color"])
         page.runJavaScript(f"window.swarmPlan && swarmPlan.drones({json.dumps(pos)});")
         if not self._fitted and pos and not self.plan.waypoints:
             self._fitted = True

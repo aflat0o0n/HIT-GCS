@@ -12,7 +12,9 @@ ground. "Flying" = armed and ArduPilot's landed state is in air / taking off
      in the air and while landing; still again on the ground and when
      disarmed; height fallback; the VTOL never spins; a lost link stops it;
   B. Swarm map and Plan-screen swarm overlay with one ArduCopter SITL drone:
-     still on the ground, spinning after a Takeoff, still after it lands.
+     drawn in the drone's own GCS colour (drone_art.py); still on the
+     ground, spinning after a Takeoff (and the map pixels really change
+     from frame to frame), still after it lands.
 
     QT_QPA_PLATFORM=offscreen python tools/copter_spin_check.py
 """
@@ -36,6 +38,7 @@ from PyQt6.QtCore import QTimer, QEventLoop                     # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox           # noqa: E402
 
 import gcs_frontend_pyqt6 as g                                  # noqa: E402
+from drone_art import art_uris                                  # noqa: E402
 
 RESULTS, PROCS = [], []
 T0 = time.time()
@@ -155,10 +158,21 @@ def main():
     win._switch_tab(1)                     # the Plan screen shows the swarm overlay
     pump(3)
 
+    def full(view, sel):
+        return js(view, f"(function(){{var i=document.querySelector('{sel} img');"
+                        "return i?i.getAttribute('src'):null;})()") or ""
+
+    def kind(s, color):
+        still, spin = art_uris(color)
+        return {still: "still in its colour", spin: "spinning in its colour"}.get(s, s.rsplit("/", 1)[-1][:40])
+
     def swarm_srcs():
-        return src(sw.map_view, ".sw-rot"), src(plan.map_view, ".sp-rot")
-    ok = wait_for(lambda: swarm_srcs() == ("copter.svg", "copter.svg"), 15)
-    check("B. on the ground: still on the Swarm map and the Plan overlay", ok, swarm_srcs())
+        c = sw.colors.get(1)
+        return kind(full(sw.map_view, ".sw-rot"), c), kind(full(plan.map_view, ".sp-rot"), c)
+    STILL, SPIN = ("still in its colour",) * 2, ("spinning in its colour",) * 2
+    ok = wait_for(lambda: swarm_srcs() == STILL, 20)
+    check("B. on the ground: still, in its GCS colour, on the Swarm map and the Plan overlay",
+          ok, (sw.colors.get(1), swarm_srcs()))
 
     sw.group("guided")
     wait_for(lambda: V().get("mode") == "GUIDED", 10)
@@ -168,18 +182,27 @@ def main():
             break
         pump(2)
     pump(2)
-    check("B. armed on the ground: still", swarm_srcs() == ("copter.svg", "copter.svg"), swarm_srcs())
+    check("B. armed on the ground: still", swarm_srcs() == STILL, swarm_srcs())
     sw.takeoff_alt.setValue(10)
     sw.group("takeoff")
     ok = wait_for(lambda: (V().get("alt_rel") or 0) > 3, 40)
     pump(2)
-    check("B. after Takeoff: spinning on the Swarm map and the Plan overlay",
-          ok and swarm_srcs() == ("copter_spin.svg", "copter_spin.svg"), (V().get("alt_rel"), swarm_srcs()))
+    check("B. after Takeoff: spinning, in its colour, on the Swarm map and the Plan overlay",
+          ok and swarm_srcs() == SPIN, (V().get("alt_rel"), swarm_srcs()))
+    win._switch_tab(4)
+    pump(2)
+    f1 = sw.map_view.grab().toImage()
+    pump(0.06)
+    f2 = sw.map_view.grab().toImage()
+    changed = sum(1 for x in range(0, f1.width(), 2) for y in range(0, f1.height(), 2)
+                  if f1.pixel(x, y) != f2.pixel(x, y))
+    check("B. the propellers really turn: the Swarm map changes between frames", changed > 50, changed)
+    win._switch_tab(1)
+    pump(1)
     sw.group("land")
     ok = wait_for(lambda: not V().get("armed"), 90)
     pump(2)
-    check("B. landed and disarmed: still again", ok and swarm_srcs() == ("copter.svg", "copter.svg"),
-          swarm_srcs())
+    check("B. landed and disarmed: still again", ok and swarm_srcs() == STILL, swarm_srcs())
 
     sw._force_close = True
     win.close()

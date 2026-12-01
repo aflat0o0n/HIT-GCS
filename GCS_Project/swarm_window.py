@@ -38,6 +38,7 @@ from datetime import datetime
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from mavlink_bridge import LOG_DIR
+from drone_art import art_uris
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
                           SwarmEngine, battery_failsafe_plan, cell_count, cell_volts, is_flying,
@@ -337,32 +338,40 @@ SWARM_JS = """
   try { map.removeLayer(pathLine); } catch (e) {}
   try { map.off('contextmenu'); } catch (e) {}
   var V = {}, fitted = false;
-  // The drone artwork (assets/copter.svg, the same as on the main maps; a VTOL
-  // shown for awareness gets assets/vtol.svg), nose up and turned to the
-  // heading, on a disc in the drone's own colour so the drones stay easy to
-  // tell apart. The focus / alarm ring goes round the disc.
+  // The team's quadcopter drawing, nose up and turned to the heading, with
+  // its body in the drone's own colour (drone_art.py; one copy per colour,
+  // sent by the window as swarm.art). Propellers spin while it flies
+  // (glyph 'copter_spin'). A VTOL shown for awareness gets assets/vtol.svg.
+  // A ring appears round the drone only to mark the focus or an alarm.
+  var ART = {};
   function glyphSrc(glyph) {
     var base = (typeof droneGlyphSrc === 'function') ? droneGlyphSrc() : '';
     return base.slice(0, base.lastIndexOf('/') + 1) + (glyph || 'copter') + '.svg';
   }
+  function droneSrc(color, glyph) {
+    var a = ART[color];
+    if (a && glyph && glyph.indexOf('copter') === 0) return glyph === 'copter_spin' ? a.spin : a.still;
+    return glyphSrc(glyph);
+  }
   function icon(color, label, hdg, focus, alarm, glyph) {
-    var ring = alarm ? '0 0 0 3px #E2463F' : (focus ? '0 0 0 3px #D4B02E' : '0 0 0 1px #12100F');
-    return L.divIcon({className: '', iconSize: [42, 54], iconAnchor: [21, 21], html:
-      '<div class="sw-ring" style="position:absolute;left:5px;top:5px;width:32px;height:32px;border-radius:16px;' +
-      'background:' + color + '59;border:2px solid ' + color + ';box-sizing:border-box;box-shadow:' + ring + ';"></div>' +
-      '<div class="sw-rot" style="position:absolute;left:0;top:0;width:42px;height:42px;transform:rotate(' + hdg + 'deg);">' +
-      '<img src="' + glyphSrc(glyph) + '" width="42" height="42" style="display:block;width:42px;height:42px;' +
-      'filter:drop-shadow(0 0 1px #14110D);"/></div>' +
-      '<div style="position:absolute;left:0;top:41px;width:42px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
+    var ring = alarm ? '#E2463F' : (focus ? '#D4B02E' : '');
+    return L.divIcon({className: '', iconSize: [48, 60], iconAnchor: [24, 24], html:
+      '<div class="sw-ring" style="position:absolute;left:0;top:0;width:48px;height:48px;border-radius:24px;' +
+      'box-sizing:border-box;' + (ring ? 'border:3px solid ' + ring + ';' : '') + '"></div>' +
+      '<div class="sw-rot" style="position:absolute;left:1px;top:1px;width:46px;height:46px;transform:rotate(' + hdg + 'deg);">' +
+      '<img src="' + droneSrc(color, glyph) + '" width="46" height="46" style="display:block;width:46px;height:46px;' +
+      'filter:drop-shadow(0 0 1.5px rgba(0,0,0,0.85));"/></div>' +
+      '<div style="position:absolute;left:0;top:46px;width:48px;text-align:center;font:bold 11px sans-serif;color:#12100F;' +
       'text-shadow:0 0 3px #fff,0 0 3px #fff;">' + label + '</div>'});
   }
   window.swarm = {
+    art: function (color, still, spin) { ART[color] = {still: still, spin: spin}; },
     update: function (list) {
       var seen = {};
       list.forEach(function (d) {
         seen[d.id] = true;
         var o = V[d.id];
-        var key = d.color + d.focus + d.alarm + d.glyph;
+        var key = d.color + d.focus + d.alarm + d.glyph + (ART[d.color] ? '/art' : '');
         if (!o) {
           o = V[d.id] = {m: L.marker([d.lat, d.lon], {icon: icon(d.color, d.label, d.hdg, d.focus, d.alarm, d.glyph),
                          zIndexOffset: 1000}).addTo(map),
@@ -460,6 +469,7 @@ class SwarmWindow(QMainWindow):
         self._flog = None              # (events file, telemetry file, csv writer, path)
         self._flog_armed_t = 0.0
         self._flog_row_t = 0.0
+        self._art_sent = set()         # colours whose drone drawing the map holds
         self._link_chips = {}
 
         self._recheck = QTimer(self)
@@ -1021,6 +1031,7 @@ class SwarmWindow(QMainWindow):
             self.alarm_list.setText("None")
 
         if self.map_ready:
+            self._send_art(vs)
             pts = [{"id": v["sysid"], "lat": v["lat"], "lon": v["lon"],
                     "hdg": round(v.get("heading") or 0, 1), "color": self.colors[v["sysid"]],
                     "label": f"D{v['sysid']}", "focus": v["sysid"] == self.focus_id,
@@ -1509,8 +1520,21 @@ class SwarmWindow(QMainWindow):
 
     def _on_map_loaded(self, ok):
         self.map_ready = ok
+        self._art_sent = set()             # a (re)loaded page holds no artwork yet
         if ok:
             self.map_view.page().runJavaScript(SWARM_JS)
+
+    def _send_art(self, vs):
+        """Give the map the drone drawing in each copter's colour, once per
+        colour per page load (each copy is a few hundred kB)."""
+        for v in vs:
+            color = self.colors.get(v["sysid"])
+            if v.get("interface") != "copter" or not color or color in self._art_sent:
+                continue
+            still, spin = art_uris(color)
+            self.map_view.page().runJavaScript(
+                f"window.swarm && swarm.art({json.dumps(color)}, {json.dumps(still)}, {json.dumps(spin)});")
+            self._art_sent.add(color)
 
     def closeEvent(self, event):
         if self._force_close:
