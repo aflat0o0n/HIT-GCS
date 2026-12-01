@@ -161,6 +161,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | **Swarm window** (fleet cards with heartbeat, group commands, readiness, safety alarms) | `GCS/swarm_engine.py`, `GCS_Project/swarm_window.py`, Swarm tab in the frontend | `1c3f9f1` … `c327798` |
 | Swarm acceptance test (3 SITL copters) | `tools/swarm_check.py` | `1c3f9f1` … `b2bcc1d` |
 | Swarm three-drone simulation of the ESP32 demo kit (distance-based loss, geofence, range probe) | `tools/swarm_esp32_sim.py`, `docs/development/swarm-esp32-simulation.md`, `docs/reports/swarm-esp32-simulation-report.html` | after `41ad9cb` |
+| Full three-drone swarm mission run + HTML report (16/16); found RTL ALL giving up after 2 tries on a lossy link -> RTL/Land now urgent (8 tries) | `tools/swarm_mission_report.py`, `tools/build_mission_report.py`, `docs/reports/swarm-mission-report.html`, `GCS/swarm_engine.py` | `3b3c97f` and after |
 | Swarm two-drone mission flight over an emulated ESP-NOW link | `tools/swarm_mission_flight.py`, `docs/development/swarm-esp-now-flight.md`, `docs/reports/swarm-esp-now-flight-report.html` | after `cd4aae0` |
 | Swarm user guide and report | `docs/user-guide/swarm.md`, `docs/reports/swarm-report.html` | `b8c844d`, `bb8e4a8` |
 | Swarm: two drones on one system ID on one link detected (ID CONFLICT, commands blocked) | `GCS/swarm_engine.py` `_check_seq`, `tools/swarm_dup_id_check.py` | `7a5abba` |

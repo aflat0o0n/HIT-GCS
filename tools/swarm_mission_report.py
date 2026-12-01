@@ -102,7 +102,8 @@ def main():
     check("1. three drones on one shared lossy link", ok, [v["sysid"] for v in sw.snap["vehicles"]])
     ok = wait_for(lambda: all(V(s).get("ekf_ok") and (V(s).get("gps_fix") or 0) >= 3 and V(s).get("home")
                               for s in DRONES), 120)
-    check("1. GPS, EKF and home on all three", ok)
+    check("1. GPS, EKF and home on all three", ok,
+          {s: {k: V(s).get(k) for k in ("ekf_ok", "gps_fix", "sats", "home", "lat")} for s in DRONES})
     pump(3)
     sw.check_readiness()
     wait_for(lambda: len(sw.readiness) == 3, 60)
