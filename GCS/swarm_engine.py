@@ -434,6 +434,10 @@ class SwarmEngine:
         # A system ID just given up by Set ID: ignore stray heartbeats under
         # it for a moment, so the renumbered drone does not reappear twice.
         self._forgotten = {}
+        # Heartbeats that disagree with a drone's own (component, type), and
+        # IDs a garbled heartbeat was reported for: see _on_heartbeat.
+        self._odd_hb = {}
+        self._malformed_warned = set()
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
@@ -513,6 +517,19 @@ class SwarmEngine:
         sid, comp = msg.get_srcSystem(), msg.get_srcComponent()
         if t == "HEARTBEAT":
             if msg.type == MAV.MAV_TYPE_GCS:
+                return
+            if not self._heartbeat_well_formed(msg):
+                # A MAV_TYPE / autopilot no MAVLink device uses: a packet the
+                # radio garbled that still passed the checksum (seen over
+                # LoRa: "type 74" under drone 2's ID). Taken seriously it
+                # blocked drone 2 as a duplicate ID, and under an unused ID
+                # it would add a phantom drone.
+                if sid not in self._malformed_warned:
+                    self._malformed_warned.add(sid)
+                    self._event(sid, "info",
+                                f"Ignored a garbled heartbeat on link {link.id} "
+                                f"({describe_heartbeat(msg)}, autopilot {msg.autopilot}) "
+                                "- a damaged radio packet, not a vehicle")
                 return
             if not is_autopilot_heartbeat(msg):
                 self._radio_seen.setdefault(sid, {})[comp] = (time.time(), describe_heartbeat(msg))
@@ -598,53 +615,75 @@ class SwarmEngine:
     # on the same link look like ONE drone: same ID, same component, same
     # type, so the heartbeat checks cannot tell them apart. Seen on real
     # hardware: two drones on one ESP32 ground station, one card, and 'Arm
-    # drone 1' armed both. Three independent signs, any one is enough:
-    #   * heartbeats at twice the normal rate - ArduPilot sends exactly one
-    #     per second per link;
-    #   * the same packet number arriving twice with DIFFERENT contents -
-    #     one sender never reuses a number within 256 packets;
-    #   * the packet counter jumping backwards - two senders interleave two
-    #     unrelated counters (a lossy radio only skips forwards).
+    # drone 1' armed both.
+    #
+    # Every sign has to hold up on a poor radio too. Seen on real hardware
+    # (2026-12-02): three drones, each on its OWN ID, on one LoRa ground
+    # module carrying ~3 messages a second in all. The old test - the packet
+    # counter (0-255) stepping "backwards" in >= 10 % of packets - flagged
+    # drones 1 and 3 and blocked them. Such a radio keeps short runs of
+    # packets with seconds of dropped output between them and sends runs
+    # back to back, so two packets arriving together can be 129-255 apart in
+    # the drone's counter, which modulo 256 IS a backward step. So the
+    # counter is now only compared between packets that the drone's own
+    # uptime clock (time_boot_ms) puts less than SEQ_SAME_MS apart: no
+    # flight controller sends 129 packets in half a second, however much the
+    # radio lost. The signs, any one is enough:
+    #   * two uptime clocks: time_boot_ms falls more than CLOCK_SPLIT_MS
+    #     below the highest seen, then comes back up, again and again (one
+    #     sender's clock only goes forward; a restart drops it once, and it
+    #     stays down);
+    #   * the counter steps back by 16..127 between two packets sent less
+    #     than SEQ_SAME_MS apart by the clock (two drones switched on
+    #     together share a clock, but not a counter);
+    #   * the same packet number and message with different contents, sent
+    #     less than SEQ_SAME_MS apart (switched on together, counting in
+    #     lockstep);
+    #   * more than 1.5 heartbeats a second over HB_WINDOW_S (ArduPilot
+    #     sends one a second per link; a queue releasing held-back heartbeats
+    #     cannot keep that up for 30 s).
     # An exact byte-for-byte repeat is a duplicating radio, not a second
-    # aircraft, and is ignored. Drones switched on together can count in
-    # lockstep, which is why the counter alone is not trusted.
-    SEQ_WINDOW = 60             # messages per counter verdict
+    # aircraft, and is ignored.
+    SEQ_SAME_MS = 500           # sent this close together by the drone's clock
+    SEQ_WINDOW = 40             # clock-checked counter steps per verdict
     SEQ_BACK_RATIO = 0.10       # two interleaved senders give far more
+    SEQ_BACK_MIN = 3
     SEQ_CLASH_MIN = 3           # same number, different content, per window
-    HB_WINDOW_S, HB_MAX = 10.0, 15   # > 1.5 heartbeats/s from one ID
-    SEQ_GAP_S = 0.7             # silence after which the counter comparison restarts
+    CLOCK_SPLIT_MS = 1000       # one clock this far below the other
+    CLOCK_RETURNS = 6           # back up to the higher clock this often ...
+    CLOCK_WINDOW_S = 60.0       # ... within this time
+    CLOCK_SETTLE_S = 5.0        # only the lower clock for this long: a restart
+    HB_WINDOW_S, HB_MAX = 30.0, 45   # > 1.5 heartbeats/s from one ID
+    REPEAT_KEEP = 240           # packets remembered to spot exact repeats
 
     def _check_seq(self, link, msg, sid, comp):
         key = (link.id, sid, comp)
         st = self._seqstat.get(key)
         if st is None:
-            st = self._seqstat[key] = {"last": None, "n": 0, "back": 0, "clash": 0,
-                                       "seen": collections.OrderedDict(),
-                                       "hb": collections.deque(), "t": 0.0}
+            st = self._seqstat[key] = {
+                "n": 0, "back": 0, "clash": 0, "seen": collections.OrderedDict(),
+                "prev": None, "hb": collections.deque(),
+                "hi": None, "low_since": None, "low_ms": None,
+                "returns": collections.deque()}
         now = time.time()
-        if now - st["t"] > self.SEQ_GAP_S:
-            # After a silence (out of range, a burst of loss) the counter has
-            # moved on by an unknown amount - possibly all the way round - so
-            # nothing from before the gap can be compared. Seen in the ESP32
-            # simulation: a drone back from 15 s out of range was flagged as a
-            # duplicate, because its new packet numbers matched old ones with
-            # new contents. A real second aircraft sends continuously.
-            st["last"] = None
-            st["seen"].clear()
-        st["t"] = now
         seq = msg.get_seq()
         tag = (seq, msg.get_msgId())
         try:
             payload = bytes(msg.get_payload() or b"")
         except Exception:
             payload = b""
+        boot = getattr(msg, "time_boot_ms", None)
+        if boot is not None and not isinstance(boot, int):
+            boot = None
         old = st["seen"].get(tag)
-        if old is not None:
-            if old == payload:
-                return                      # an exact repeat: the radio, not a second aircraft
+        if old is not None and old[0] == payload:
+            return                          # an exact repeat: the radio, not a second aircraft
+        if (old is not None and boot is not None and old[1] is not None
+                and abs(boot - old[1]) < self.SEQ_SAME_MS):
             st["clash"] += 1
-        st["seen"][tag] = payload
-        while len(st["seen"]) > 120:        # well under one 256-packet wrap
+        st["seen"][tag] = (payload, boot)
+        st["seen"].move_to_end(tag)
+        while len(st["seen"]) > self.REPEAT_KEEP:
             st["seen"].popitem(last=False)
         why = None
         if msg.get_type() == "HEARTBEAT":
@@ -653,20 +692,26 @@ class SwarmEngine:
             while hb and now - hb[0] > self.HB_WINDOW_S:
                 hb.popleft()
             if len(hb) > self.HB_MAX:
-                why = f"{len(hb)} heartbeats in {self.HB_WINDOW_S:.0f} s, one aircraft sends {self.HB_WINDOW_S:.0f}"
-        if st["last"] is not None:
-            d = (seq - st["last"]) % 256
-            if d != 0:
-                st["n"] += 1
-                if 129 <= d <= 253:          # backwards by 3..127
-                    st["back"] += 1
-        st["last"] = seq
+                why = (f"{len(hb)} heartbeats in {self.HB_WINDOW_S:.0f} s, one aircraft "
+                       f"sends {self.HB_WINDOW_S:.0f}")
+        if boot is not None:
+            prev = st["prev"]
+            if prev is not None and abs(boot - prev[1]) < self.SEQ_SAME_MS:
+                d = (seq - prev[0]) % 256
+                if d != 0:
+                    st["n"] += 1
+                    if 129 <= d <= 240:     # backwards by 16..127
+                        st["back"] += 1
+            st["prev"] = (seq, boot)
+            if why is None:
+                why = self._check_clock(st, boot, now)
         if why is None and st["clash"] >= self.SEQ_CLASH_MIN:
             why = f"the same packet numbers arrive with different contents ({st['clash']} times)"
         if why is None and st["n"] >= self.SEQ_WINDOW:
             ratio = st["back"] / st["n"]
-            if ratio >= self.SEQ_BACK_RATIO:
-                why = f"their packet counters interleave ({ratio:.0%} backward jumps)"
+            if ratio >= self.SEQ_BACK_RATIO and st["back"] >= self.SEQ_BACK_MIN:
+                why = (f"their packet counters interleave ({ratio:.0%} of packets sent "
+                       f"within {self.SEQ_SAME_MS} ms of each other jump backwards)")
         if st["n"] >= self.SEQ_WINDOW:
             st["n"] = st["back"] = st["clash"] = 0
         if why is None:
@@ -683,6 +728,31 @@ class SwarmEngine:
                     f"only ONE of them, remove this link and add it again, tick that drone and "
                     f"press Set ID (SWARM READINESS). Or set MAV_SYSID (SYSID_THISMAV before "
                     f"ArduPilot 4.7) on each drone by itself and reboot it.")
+
+    def _check_clock(self, st, boot, now):
+        """Two uptime clocks under one ID: see _check_seq. Returns why, or None."""
+        if st["hi"] is None or boot >= st["hi"] - self.CLOCK_SPLIT_MS:
+            if st["low_since"] is not None:          # back on the higher clock
+                st["returns"].append(now)
+                st["low_since"] = None
+            st["hi"] = boot if st["hi"] is None else max(st["hi"], boot)
+        else:
+            if st["low_since"] is None:
+                st["low_since"] = now
+            st["low_ms"] = boot
+            if now - st["low_since"] > self.CLOCK_SETTLE_S:
+                # Only the lower clock for a while: the drone restarted (or
+                # the other sender went quiet). Follow the new clock.
+                st["hi"], st["low_since"] = boot, None
+        r = st["returns"]
+        while r and now - r[0] > self.CLOCK_WINDOW_S:
+            r.popleft()
+        if len(r) >= self.CLOCK_RETURNS:
+            return (f"two uptime clocks: messages switch back and forth between a flight "
+                    f"controller running {st['hi'] / 1000:.0f} s and one running "
+                    f"{(st['low_ms'] or 0) / 1000:.0f} s, {len(r)} times in "
+                    f"{self.CLOCK_WINDOW_S:.0f} s")
+        return None
 
     # Waiters: {key: [(Event, box), ...]}. A LIST per key, because two jobs
     # can wait for the same answer at once (two readiness checks reading the
@@ -721,11 +791,19 @@ class SwarmEngine:
             st["pend_t"] = now
         st["pend"] += 1
         if (st["pend"] < self.RESTART_CONFIRM or now - st["pend_t"] < self.RESTART_HOLD_S
-                or v.get("conflict")):
+                or v.get("conflict") or self._two_clocks_seen(sid, now)):
             return
         was_s, was_armed = st["hi"] / 1000.0, st["armed"]
         st.update(hi=boot_ms, pend=0, armed=v.get("armed"))
         self._on_restart(v, was_s, was_armed)
+
+    def _two_clocks_seen(self, sid, now):
+        """The uptime has lately gone back UP to an older clock under this ID:
+        two flight controllers (being confirmed by _check_seq), not a restart."""
+        for key, st in list(self._seqstat.items()):
+            if key[1] == sid and st["returns"] and now - st["returns"][-1] < self.CLOCK_WINDOW_S:
+                return True
+        return False
 
     def _on_restart(self, v, was_s, was_armed):
         sid = v["sysid"]
@@ -877,6 +955,24 @@ class SwarmEngine:
             box.append(value)
             ev.set()
 
+    ODD_HB_MIN, ODD_HB_WINDOW_S = 3, 60.0
+
+    def _odd_heartbeat_repeats(self, sid, comp, mav_type, now):
+        times = self._odd_hb.setdefault((sid, comp, mav_type), collections.deque())
+        times.append(now)
+        while times and now - times[0] > self.ODD_HB_WINDOW_S:
+            times.popleft()
+        return len(times) >= self.ODD_HB_MIN
+
+    @staticmethod
+    def _heartbeat_well_formed(msg):
+        """False for a MAV_TYPE or autopilot number that MAVLink does not define."""
+        for enum, value in (("MAV_TYPE", msg.type), ("MAV_AUTOPILOT", msg.autopilot)):
+            entry = MAV.enums[enum].get(value)
+            if entry is None or entry.name.endswith("_ENUM_END"):
+                return False
+        return True
+
     def _on_heartbeat(self, link, msg, sid, comp):
         now = time.time()
         with self._vlock:
@@ -900,8 +996,14 @@ class SwarmEngine:
                 new = False
                 other_link = link.id != v["link_id"]
                 own_fresh = now - v["last_hb"] < LINK_STALE_S
-                if (comp != v["comp"] or msg.type != v["mav_type"]
-                        or (other_link and own_fresh and v["hb_count"] > 1)):
+                odd = comp != v["comp"] or msg.type != v["mav_type"]
+                if odd or (other_link and own_fresh and v["hb_count"] > 1):
+                    # A different component or airframe type under this ID
+                    # must keep coming before it counts as a second flight
+                    # controller (which sends one a second): a single
+                    # garbled packet is not one.
+                    if odd and not self._odd_heartbeat_repeats(sid, comp, msg.type, now):
+                        return
                     if not v["conflict"]:
                         v["conflict"] = True
                         self._event(sid, "error",

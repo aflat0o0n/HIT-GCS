@@ -109,8 +109,11 @@ that ID reaches **both** - seen on real hardware, where one Arm armed two drones
 
 The Swarm window catches this within a few seconds and marks the card **ID CONFLICT**, with a log line
 *"TWO flight controllers are sending as system ID 1 …"*; commands to that ID are then refused. It looks for
-heartbeats at twice the normal rate, packet numbers repeated with different contents, and a packet counter
-that keeps jumping backwards. Exact repeats from a duplicating radio are ignored.
+heartbeats at twice the normal rate, two different uptime clocks under one ID, packet numbers repeated with
+different contents, and a packet counter that keeps jumping backwards. The packet-counter checks only compare
+packets sent within half a second of each other, so a slow, lossy radio such as LoRa (which drops most packets
+and delivers the rest in bursts) does not trigger them. Exact repeats from a duplicating radio and single
+garbled heartbeats are ignored. Over LoRa a real duplicate can take a minute or two to be caught.
 
 ### Renumber the drones with Set ID
 

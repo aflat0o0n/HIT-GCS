@@ -1,4 +1,4 @@
-# Current issues: three-drone ESP32 swarm (updated 2026-11-25)
+# Current issues: three-drone ESP32 / LoRa swarm (updated 2026-12-02)
 
 [← Documentation home](Home.md) · [Swarm user guide](user-guide/swarm.md) ·
 [Project memory](memory.md)
@@ -7,6 +7,31 @@ This page records where the real-hardware swarm bench stands: what was found,
 what the GCS now does about it, and what is still open on the drones. It
 comes from the discussion of 2026-11-23 and 2026-11-24. Update it as issues
 are closed.
+
+## LoRa link (2026-12-02): false ID CONFLICT, fixed in the GCS
+
+Three drones (IDs 1, 2, 3) with a LoRa module each, one LoRa ground module on COM6 at 115200. The
+link carried only **~3 messages a second for all three drones**. Within minutes drones 1 and 3 showed
+**ID CONFLICT** ("their packet counters interleave (13% backward jumps)") and drone 2 too, after one
+heartbeat claiming "type 74" (no such MAV_TYPE: a garbled packet). Commands to all three were blocked.
+
+| Seen | Cause | Fix |
+| --- | --- | --- |
+| ID CONFLICT on drones 1 and 3 | The duplicate-ID check read big jumps in the packet counter (0-255) as "backwards". A LoRa module drops most of the drone's output and sends what it kept in runs, so two packets that arrive together can be 129-255 apart in the counter, which looks like a backward step. | The counter is compared only between packets that the drone's own clock (`time_boot_ms`) says were sent < 0.5 s apart. New sign for a real duplicate: two different uptime clocks under one ID. |
+| ID CONFLICT on drone 2 ("type 74") | One damaged packet that still passed the checksum | A heartbeat with an undefined type is ignored and logged once ("Ignored a garbled heartbeat"). A real second FC must send its own heartbeat 3 times within 60 s. |
+
+Test: `tools/swarm_lora_link_check.py` (18/18). After updating: remove the link and add it again (this clears
+the old flags). If a drone is still flagged, read the reason in the log. "two uptime clocks: ... running
+X s and one running Y s" means there really are two flight controllers on that ID.
+
+Still open on the drones (not GCS faults):
+- **LoRa bandwidth.** About 1 message a second per drone gets through. The GCS asks each drone for ~10
+  messages a second, and ArduPilot's own stream rates on that port add more, so the modules drop most
+  of it and commands need retries. Lower the stream rates of the serial port the LoRa module is on
+  (`SRn_*` for `SERIALn`, e.g. 1 Hz or 0), match `SERIALn_BAUD` to the module, and use the module's
+  highest air rate that still gives the range you need.
+- **Battery alarms on the bench.** Drone 1 reads 5.1 V and drone 2 4.4-4.6 V: that is the USB / 5 V supply,
+  not a flight battery, so "CRITICAL, land it now" is expected with no pack connected.
 
 ## First three-drone flight (2026-11-25): issues and plan
 

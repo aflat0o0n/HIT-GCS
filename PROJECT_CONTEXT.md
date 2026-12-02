@@ -821,7 +821,9 @@ Two layers:
   Messages are sorted into one vehicle record per **SYSID**, autopilot heartbeats only;
   the same SYSID seen on two links/types sets `conflict` and blocks commands. Two FCs on
   the same SYSID on ONE link are caught by `_check_seq` (heartbeat rate, same packet number
-  with different contents, backward counter jumps; restarts after a 0.7 s silence).
+  with different contents, backward counter jumps - both only between packets the drone's
+  own `time_boot_ms` puts < 0.5 s apart, so a lossy LoRa link is not flagged - and two
+  uptime clocks under one ID). Heartbeats with an undefined MAV_TYPE are ignored.
   `_check_uptime` watches each drone's `time_boot_ms`: a restart is logged (RESTARTED),
   two in 5 min or one while armed is an alarm, and telemetry rates are asked for again
   (also whenever heartbeats arrive with no time-stamped telemetry for 4 s). WDG /

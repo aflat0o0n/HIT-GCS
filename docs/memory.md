@@ -183,6 +183,7 @@ Test results at the time of writing:
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
+- `tools/swarm_lora_link_check.py`: 18/18 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, corrupt heartbeats ignored, real duplicates still caught: clean link 1-23 s, LoRa 46-73 s).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
 - `tools/swarm_height_battery_check.py`: 39/39 (flight log files saved and closed; simple cards; battery fail-safe plan + Apply fail-safe sets it, RTL then LAND in SITL; pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
 - `tools/swarm_stream_check.py`: 5 runs, 3 SITL drones on one link at 3 % loss: every drone gets EKF, fix, home, position and battery within 90 s. Before `SwarmEngine._check_streams` (per-message watch + re-request) 4 of 6 runs left a drone without GPS or EKF status for good (its one SET_MESSAGE_INTERVAL lost), so Arm was refused.
@@ -317,6 +318,19 @@ Test results at the time of writing:
     enough. Removing a link clears its conflicts. Check: `tools/swarm_dup_id_check.py` (7/7).
     Compare only within a burst: after > `SEQ_GAP_S` (0.7 s) of silence the comparison restarts,
     or a drone back from out of range is flagged (seen in swarm_esp32_sim).
+  - real hardware (2026-12-02): three drones on their OWN IDs on a LoRa ground module (COM6,
+    ~3 msg/s for all three). Drones 1 and 3 flagged ID CONFLICT ("13% backward jumps"), drone 2 by
+    ONE heartbeat claiming MAV_TYPE 74; all blocked. LoRa modules keep short runs of packets with
+    seconds dropped between them and send runs back to back, so two packets arriving together can
+    be 129-255 apart in the counter = "backwards" mod 256. Now (`_check_seq` / `_check_clock`): the
+    counter (back-steps, same-number clashes) is compared only between packets the drone's own
+    `time_boot_ms` puts < 0.5 s apart; new sign = two uptime clocks under one ID (time_boot_ms drops
+    > 1 s below the highest and comes back, 6x in 60 s); heartbeat-rate window 30 s; exact-repeat
+    memory no longer cleared by gaps (`SEQ_GAP_S` gone). A heartbeat with an undefined MAV_TYPE /
+    autopilot is ignored (logged once), and a different comp/type must repeat 3x in 60 s.
+    `_check_uptime` skips 'RESTARTED' while two clocks are seen. Check: `tools/swarm_lora_link_check.py`
+    (18/18, no SITL: simulated FCs + LoRa model on a fake clock; the old code fails 7). The SITL
+    tests (`swarm_dup_id_check`, `swarm_setid_check`, ...) were NOT re-run (no SITL in that container).
   - same bench, later: one FC rebooting every ~33 s, unnoticed (same ID, card carried on).
     Now `_check_uptime` watches time_boot_ms (restart = stays > 3 s lower for 3 msgs / 1.5 s,
     so two clocks on one ID don't count), logs RESTARTED, alarms on 2 in 5 min, flags WDG /
