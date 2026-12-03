@@ -1,4 +1,4 @@
-# Current issues: three-drone ESP32 / LoRa swarm (updated 2026-12-02)
+# Current issues: three-drone ESP32 / LoRa swarm (updated 2026-12-03)
 
 [← Documentation home](Home.md) · [Swarm user guide](user-guide/swarm.md) ·
 [Project memory](memory.md)
@@ -20,7 +20,18 @@ heartbeat claiming "type 74" (no such MAV_TYPE: a garbled packet). Commands to a
 | ID CONFLICT on drones 1 and 3 | The duplicate-ID check read big jumps in the packet counter (0-255) as "backwards". A LoRa module drops most of the drone's output and sends what it kept in runs, so two packets that arrive together can be 129-255 apart in the counter, which looks like a backward step. | The counter is compared only between packets that the drone's own clock (`time_boot_ms`) says were sent < 0.5 s apart. New sign for a real duplicate: two different uptime clocks under one ID. |
 | ID CONFLICT on drone 2 ("type 74") | One damaged packet that still passed the checksum | A heartbeat with an undefined type is ignored and logged once ("Ignored a garbled heartbeat"). A real second FC must send its own heartbeat 3 times within 60 s. |
 
-Test: `tools/swarm_lora_link_check.py` (18/18). After updating: remove the link and add it again (this clears
+**Next day (2026-12-03):** drones 1 and 3 flagged again, this time by *"the same packet numbers arrive with
+different contents (3 times)"*, and all three drones went LINK LOST together every 12-14 s.
+
+| Seen | Cause | Fix |
+| --- | --- | --- |
+| ID CONFLICT on drones 1 and 3 ("different contents, 3 times") | Three clashes were enough, and on a slow link they added up over minutes. A drone that restarts sends the same packet numbers at the same uptimes again, and a radio can pass on a damaged copy of a packet with a fresh checksum. | A clash counts only if both copies arrive < 2 s apart, and it takes clashes on >= 25 % of packets (at least 5) within 30 s. Two drones on one ID clash on most packets. Copies of a packet are compared by their values, so a copy re-framed as MAVLink 1 is a repeat. |
+| All drones LINK LOST together every 12-14 s | Most likely the uplink: the GCS asked again ~30 times a minute for telemetry the slow link could not carry, and a LoRa module is half-duplex: while it sends, it hears nothing. | On a link slower than 20 msg/s, re-requests go one at a time, at most one every 5 s. |
+
+Every swarm link is now recorded from the moment it opens, to `swarm_<date>_<time>_link<n>_<port>.tlog` in
+the flight-log folder (`~/gcs_flight_logs`). Send that file with any new report.
+
+Test: `tools/swarm_lora_link_check.py` (28/28). After updating: remove the link and add it again (this clears
 the old flags). If a drone is still flagged, read the reason in the log. "two uptime clocks: ... running
 X s and one running Y s" means there really are two flight controllers on that ID.
 

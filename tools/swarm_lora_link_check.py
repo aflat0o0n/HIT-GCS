@@ -31,7 +31,13 @@ simulated clock, so ten minutes of radio take a few seconds.
   5. two flight controllers on ID 1 switched on together (counters and clocks
      in step): clean and LoRa links -> flagged; 0.7 s apart -> flagged;
   6. a second flight controller with a different MAV_TYPE on the same ID,
-     heartbeat after heartbeat -> flagged.
+     heartbeat after heartbeat -> flagged;
+  7. (bench, 2026-12-03: "same packet numbers arrive with different contents")
+     drones restarting every ~15 s, damaged repeats with valid checksums,
+     repeats re-framed as MAVLink 1, link stalls with bursts: none flagged;
+     two FCs switched on together on such a link: still flagged;
+  8. on a slow LoRa link the GCS sends few stream requests (half-duplex radio:
+     while the ground module transmits, it hears nothing).
 
     python tools/swarm_lora_link_check.py
 """
@@ -84,16 +90,23 @@ class _Sink:
 
 
 class _AnyMav:
-    """The GCS side of a fake link: every send is accepted and dropped."""
+    """The GCS side of a fake link: every send is counted and dropped."""
+    def __init__(self, clock):
+        self.clock = clock
+        self.sent = []                      # (time, method name)
+
     def __getattr__(self, name):
-        return lambda *a, **k: None
+        def send(*a, **k):
+            self.sent.append((self.clock.now, name))
+        return send
 
 
 class FakeLink:
-    def __init__(self, lid=1):
+    def __init__(self, clock, lid=1):
         self.id = lid
         self.connection = "COM6"
-        self._mav = _AnyMav()
+        self.rate = 0.0
+        self._mav = _AnyMav(clock)
 
     def send(self, fn):
         fn(self._mav)
@@ -260,6 +273,99 @@ class LoRa:
         return out
 
 
+class Damaging:
+    """Wraps a radio. Now and then a frame also arrives a second time a
+    little later with a few payload bytes changed and a fresh, valid
+    checksum: what a bridge that rebuilds MAVLink frames does with a packet
+    damaged on the air (seen as 'type 74' heartbeats on the bench). The
+    drone's uptime bytes are left as they were."""
+
+    def __init__(self, inner, p=0.05, seed=12):
+        self.inner, self.p, self.rng = inner, p, random.Random(seed)
+
+    def damage(self, data):
+        b = bytearray(data)
+        if len(b) < 14 or b[0] != 0xFD:
+            return None
+        n = b[1]
+        if n <= 5:
+            return None
+        i = 10 + self.rng.randint(4, n - 1)              # not the first 4 (uptime) bytes
+        b[i] ^= 1 << self.rng.randint(0, 7)
+        msgid = b[7] | b[8] << 8 | b[9] << 16
+        crc = mavutil.x25crc(bytes(b[1:10 + n]))
+        crc.accumulate(bytes([MAV.mavlink_map[msgid].crc_extra]))
+        b[10 + n:12 + n] = crc.crc.to_bytes(2, "little")
+        return bytes(b)
+
+    def process(self, frames):
+        out = self.inner.process(frames)
+        extra = []
+        for t, d in out:
+            if self.rng.random() < self.p:
+                bad = self.damage(d)
+                if bad is not None:
+                    extra.append((t + self.rng.uniform(0.05, 2.0), bad))
+        return sorted(out + extra, key=lambda x: x[0])
+
+
+class Reframing:
+    """Wraps a radio. Some frames also arrive again as MAVLink 1 with the
+    same packet number and contents: a repeat, framed differently."""
+
+    def __init__(self, inner, p=0.1, seed=13):
+        self.inner, self.p, self.rng = inner, p, random.Random(seed)
+        self.rx = MAV.MAVLink(None)
+
+    def process(self, frames):
+        out = self.inner.process(frames)
+        extra = []
+        for t, d in out:
+            if self.rng.random() >= self.p:
+                continue
+            msgs = self.rx.parse_buffer(d) or []
+            if not msgs:
+                continue
+            m = msgs[0]
+            sink = _Sink()
+            mav = MAV.MAVLink(sink, srcSystem=m.get_srcSystem(), srcComponent=m.get_srcComponent())
+            mav.seq = m.get_seq()
+            mav.send(m, force_mavlink1=True)
+            extra.append((t + 0.3, sink.data))
+        return sorted(out + extra, key=lambda x: x[0])
+
+
+class Reordering:
+    """Wraps a radio. Now and then two neighbouring frames swap places."""
+
+    def __init__(self, inner, p=0.03, seed=14):
+        self.inner, self.p, self.rng = inner, p, random.Random(seed)
+
+    def process(self, frames):
+        out = self.inner.process(frames)
+        for k in range(len(out) - 1):
+            if self.rng.random() < self.p:
+                (t1, d1), (t2, d2) = out[k], out[k + 1]
+                out[k], out[k + 1] = (t1, d2), (t2, d1)
+        return out
+
+
+class Stalling:
+    """Wraps a radio. Every `every` s the ground module holds everything for
+    `hold` s, then lets it all out at once (all drones LINK LOST together,
+    as on the bench on 2026-12-03)."""
+
+    def __init__(self, inner, every=13.0, hold=6.0):
+        self.inner, self.every, self.hold = inner, every, hold
+
+    def process(self, frames):
+        out = []
+        for t, d in self.inner.process(frames):
+            ph = t % self.every
+            out.append((t - ph + self.hold if ph < self.hold else t, d))
+        return sorted(out, key=lambda x: x[0])
+
+
 # ------------------------------------------------------------------ runner
 def run(fcs, radio, seconds, extra=(), events=()):
     """Feed `seconds` of the flight controllers' output through the radio
@@ -270,7 +376,7 @@ def run(fcs, radio, seconds, extra=(), events=()):
     swarm_engine.time = clock
     try:
         eng = swarm_engine.SwarmEngine()
-        link = FakeLink()
+        link = FakeLink(clock)
         eng.links[link.id] = link
         rx = MAV.MAVLink(None)
         rx.robust_parsing = True
@@ -295,11 +401,15 @@ def run(fcs, radio, seconds, extra=(), events=()):
             heapq.heappush(heap, (t0 + ts, n, data))
             n += 1
         delivered = 0
+        mark = (t0, 0)
         while heap:
             at, _, data = heapq.heappop(heap)
             if at > t0 + seconds:
                 break
             clock.now = max(clock.now, at)
+            if clock.now - mark[0] >= 2.0:          # like SwarmLink.rate
+                link.rate = (delivered - mark[1]) / (clock.now - mark[0])
+                mark = (clock.now, delivered)
             for msg in rx.parse_buffer(data) or []:
                 delivered += 1
                 eng._on_message(link, msg)
@@ -378,6 +488,45 @@ def main():
     fcs.append(FC(2, 1_000_000.0 - 300, seed=11, mav_type=MAV.MAV_TYPE_HEXAROTOR))
     eng, flagged, why, _ = run(fcs, Clean(), 30)
     check("a second FC (hexarotor) on ID 2: flagged", 2 in flagged, (why or ["-"])[0][:160])
+
+    # 7. (2026-12-03 bench) drones restarting, damaged / re-framed repeats,
+    #    stalls: none of these is a second flight controller
+    def restart_loop(fc, first, every, off):
+        def cycle(t):
+            fc.off_from = (t, t + off)
+            fc.restart(t + off)
+        return [(first + k * every, cycle) for k in range(int(600 / every))]
+    for name, radio in (("clean", Clean()), ("LoRa", LoRa(seed=9))):
+        fcs = three()
+        evs = restart_loop(fcs[0], 20, 14, 3) + restart_loop(fcs[2], 25, 17, 4)
+        _, flagged, why, _ = run(fcs, radio, 300, events=evs)
+        check(f"{name}: drones 1 and 3 restarting every ~15 s: no ID CONFLICT", not flagged,
+              (why or ["-"])[0][:200])
+    for name, radio in (("clean", Clean()), ("LoRa", LoRa(seed=10))):
+        _, flagged, why, _ = run(three(), Damaging(radio), 300)
+        check(f"{name}: damaged repeats with valid checksums: no ID CONFLICT", not flagged,
+              (why or ["-"])[0][:200])
+    _, flagged, why, _ = run(three(), Reframing(Clean()), 120)
+    check("repeats re-framed as MAVLink 1: no ID CONFLICT", not flagged, (why or ["-"])[0][:200])
+    for name, radio in (("clean", Clean()), ("LoRa", LoRa(seed=11))):
+        _, flagged, why, _ = run(three(), Stalling(Damaging(radio)), 300)
+        check(f"{name}: link stalls 6 s in every 13 s, then bursts: no ID CONFLICT", not flagged,
+              (why or ["-"])[0][:200])
+    _, flagged, why, _ = run(three(), Reordering(Damaging(Clean())), 300)
+    check("clean: 3 % of neighbouring frames swapped: no ID CONFLICT", not flagged,
+          (why or ["-"])[0][:200])
+    eng, flagged, why, _ = run(pair(0.0), Damaging(Clean()), 30)
+    t_twin = float(why[0].split()[1]) if why else 99
+    check("... and two FCs switched on together are still flagged on that link, within 5 s",
+          flagged == {1} and t_twin <= 5, (why or ["-"])[0][:200])
+
+    # 8. what the GCS sends on a slow half-duplex radio
+    eng, _, _, rate = run(three(), LoRa(seed=2), 300)
+    link = eng.links[1]
+    reqs = [t for t, name in link._mav.sent if name == "command_long_send" and t > 1_000_000.0 + 60]
+    per_min = len(reqs) / 4.0
+    check("LoRa: stream requests after the first minute are few (<= 12 a minute for 3 drones)",
+          per_min <= 12, f"{per_min:.0f} a minute")
 
     ok = sum(RESULTS)
     print(f"\n{ok}/{len(RESULTS)} passed")

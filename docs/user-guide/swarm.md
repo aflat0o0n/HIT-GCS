@@ -115,6 +115,9 @@ packets sent within half a second of each other, so a slow, lossy radio such as 
 and delivers the rest in bursts) does not trigger them. Exact repeats from a duplicating radio and single
 garbled heartbeats are ignored. Over LoRa a real duplicate can take a minute or two to be caught.
 
+Every link is recorded from the moment it opens: `swarm_<date>_<time>_link<n>_<port>.tlog` in the flight-log
+folder (`~/gcs_flight_logs`). Mission Planner and MAVExplorer open it. Send it with any report of a link problem.
+
 ### Renumber the drones with Set ID
 
 The Swarm window can renumber a drone over the radio, one drone at a time:

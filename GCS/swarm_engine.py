@@ -32,11 +32,14 @@ New to the swarm:
 import collections
 import math
 import queue
+import re
+import struct
 import threading
 import time
 
 from pymavlink import mavutil
 
+import mavlink_bridge
 from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
                             describe_heartbeat, expand_takeoff_legs,
                             is_autopilot_heartbeat, vehicle_family)
@@ -322,11 +325,26 @@ class SwarmLink:
         self.last_rx = 0.0
         self._rate_mark = (time.time(), 0)
         self.rate = 0.0
+        self.tlog = None             # where everything received is recorded
+        self._tlog_fh = None
 
     def open(self):
         self.master = mavutil.mavlink_connection(
             self.connection, baud=self.baud, source_system=GCS_SOURCE_SYSTEM)
         _harden_udp(self.master)
+        # Record every message received, time-stamped (a .tlog that Mission
+        # Planner and MAVExplorer open), from the moment the link opens. A
+        # radio problem seen on the bench can then be checked packet by
+        # packet afterwards, instead of guessed at from the event log.
+        try:
+            d = mavlink_bridge.LOG_DIR
+            d.mkdir(parents=True, exist_ok=True)
+            name = re.sub(r"[^A-Za-z0-9]+", "-", self.connection).strip("-")[:40]
+            path = d / f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_link{self.id}_{name}.tlog"
+            self._tlog_fh = open(path, "wb")
+            self.tlog = path
+        except Exception:
+            self.tlog = self._tlog_fh = None
         # A serial radio that stops reading (USB buffer full, bridge busy)
         # would block a write forever, and with it the GCS heartbeat and
         # every command on this link. Time out instead; the send fails and
@@ -347,6 +365,21 @@ class SwarmLink:
             self.master.close()
         except Exception:
             pass
+        fh, self._tlog_fh = self._tlog_fh, None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def _record(self, msg):
+        fh = self._tlog_fh
+        if fh is None:
+            return
+        try:
+            fh.write(struct.pack(">Q", int(time.time() * 1e6) & ~3) + msg.get_msgbuf())
+        except (ValueError, OSError):    # closed under us, or the disk is full
+            self._tlog_fh = None
 
     def send(self, fn):
         with self.lock:
@@ -382,6 +415,7 @@ class SwarmLink:
                 break
             if msg is None or msg.get_type() == "BAD_DATA":
                 continue
+            self._record(msg)
             self.rx_count += 1
             self.last_rx = time.time()
             t0, n0 = self._rate_mark
@@ -437,6 +471,7 @@ class SwarmEngine:
         # Heartbeats that disagree with a drone's own (component, type), and
         # IDs a garbled heartbeat was reported for: see _on_heartbeat.
         self._odd_hb = {}
+        self._link_req_t = {}                # link id -> last paced stream request
         self._malformed_warned = set()
 
     # ---------------------------------------------------------------- links
@@ -461,6 +496,9 @@ class SwarmEngine:
                 self.links.pop(lid, None)
             raise
         self._event(None, "info", f"Link {lid} opened: {connection}")
+        if lk.tlog is not None:
+            self._event(None, "info", f"Link {lid}: recording everything it receives to "
+                                      f"{lk.tlog} (send this file with a fault report)")
         return lid
 
     def remove_link(self, link_id):
@@ -633,22 +671,33 @@ class SwarmEngine:
     #     below the highest seen, then comes back up, again and again (one
     #     sender's clock only goes forward; a restart drops it once, and it
     #     stays down);
-    #   * the counter steps back by 16..127 between two packets sent less
-    #     than SEQ_SAME_MS apart by the clock (two drones switched on
-    #     together share a clock, but not a counter);
+    #   * the counter repeats or steps back between two packets sent less
+    #     than SEQ_SAME_MS apart by the clock, in >= SEQ_BACK_RATIO of them
+    #     (two drones switched on together share a clock, but not a counter);
     #   * the same packet number and message with different contents, sent
-    #     less than SEQ_SAME_MS apart (switched on together, counting in
-    #     lockstep);
+    #     less than SEQ_SAME_MS apart and received less than CLASH_RX_S apart,
+    #     in at least CLASH_RATIO of the time-stamped packets over
+    #     CLASH_WINDOW_S (switched on together, counting in lockstep, twins
+    #     clash on most packets). Seen on the LoRa bench (2026-12-03): three
+    #     such clashes in a minute flagged drones 1 and 3. A drone that
+    #     restarts sends the same numbers at the same uptimes again (hence
+    #     the receive-time limit), and a radio that rebuilds frames can pass
+    #     on a damaged copy with a fresh checksum (one clash now and then,
+    #     never most packets);
     #   * more than 1.5 heartbeats a second over HB_WINDOW_S (ArduPilot
     #     sends one a second per link; a queue releasing held-back heartbeats
     #     cannot keep that up for 30 s).
-    # An exact byte-for-byte repeat is a duplicating radio, not a second
+    # A repeat (same number, message and field values, however it is framed:
+    # MAVLink 1 or 2, trailing zeros) is a duplicating radio, not a second
     # aircraft, and is ignored.
     SEQ_SAME_MS = 500           # sent this close together by the drone's clock
     SEQ_WINDOW = 40             # clock-checked counter steps per verdict
     SEQ_BACK_RATIO = 0.10       # two interleaved senders give far more
     SEQ_BACK_MIN = 3
-    SEQ_CLASH_MIN = 3           # same number, different content, per window
+    CLASH_MIN = 5               # same number, different content ...
+    CLASH_RATIO = 0.25          # ... in this share of time-stamped packets ...
+    CLASH_WINDOW_S = 30.0       # ... over this time
+    CLASH_RX_S = 2.0            # the two copies arrived this close together
     CLOCK_SPLIT_MS = 1000       # one clock this far below the other
     CLOCK_RETURNS = 6           # back up to the higher clock this often ...
     CLOCK_WINDOW_S = 60.0       # ... within this time
@@ -661,27 +710,34 @@ class SwarmEngine:
         st = self._seqstat.get(key)
         if st is None:
             st = self._seqstat[key] = {
-                "n": 0, "back": 0, "clash": 0, "seen": collections.OrderedDict(),
+                "n": 0, "back": 0, "seen": collections.OrderedDict(),
                 "prev": None, "hb": collections.deque(),
                 "hi": None, "low_since": None, "low_ms": None,
-                "returns": collections.deque()}
+                "returns": collections.deque(),
+                "stamped": collections.deque(), "clashes": collections.deque()}
         now = time.time()
         seq = msg.get_seq()
         tag = (seq, msg.get_msgId())
-        try:
-            payload = bytes(msg.get_payload() or b"")
-        except Exception:
-            payload = b""
+        content = self._content(msg)
         boot = getattr(msg, "time_boot_ms", None)
         if boot is not None and not isinstance(boot, int):
             boot = None
         old = st["seen"].get(tag)
-        if old is not None and old[0] == payload:
-            return                          # an exact repeat: the radio, not a second aircraft
-        if (old is not None and boot is not None and old[1] is not None
-                and abs(boot - old[1]) < self.SEQ_SAME_MS):
-            st["clash"] += 1
-        st["seen"][tag] = (payload, boot)
+        if old is not None and old[0] == content:
+            return                          # a repeat: the radio, not a second aircraft
+        # Another copy of a packet already seen - same number, same message,
+        # sent at the same uptime - but not the same contents: a twin's, or
+        # a damaged repeat. Counted as a clash below; it says nothing about
+        # the counter or the clock (a late copy is not a second clock).
+        copy = (boot is not None and old is not None and old[1] is not None
+                and abs(boot - old[1]) < self.SEQ_SAME_MS)
+        if boot is not None:
+            st["stamped"].append(now)
+            if copy and now - old[2] < self.CLASH_RX_S:
+                st["clashes"].append((now, f"{msg.get_type()} #{seq} sent at uptime "
+                                           f"{old[1] / 1000:.3f} s and {boot / 1000:.3f} s"))
+        if not copy:
+            st["seen"][tag] = (content, boot, now)
         st["seen"].move_to_end(tag)
         while len(st["seen"]) > self.REPEAT_KEEP:
             st["seen"].popitem(last=False)
@@ -694,26 +750,34 @@ class SwarmEngine:
             if len(hb) > self.HB_MAX:
                 why = (f"{len(hb)} heartbeats in {self.HB_WINDOW_S:.0f} s, one aircraft "
                        f"sends {self.HB_WINDOW_S:.0f}")
-        if boot is not None:
+        if boot is not None and not copy:
             prev = st["prev"]
-            if prev is not None and abs(boot - prev[1]) < self.SEQ_SAME_MS:
+            if (prev is not None and abs(boot - prev[1]) < self.SEQ_SAME_MS
+                    and now - prev[2] < self.CLASH_RX_S):
+                # Forward by 1..128 is one sender (with losses); the same
+                # number again (a different message) or any step back is not.
                 d = (seq - prev[0]) % 256
-                if d != 0:
-                    st["n"] += 1
-                    if 129 <= d <= 240:     # backwards by 16..127
-                        st["back"] += 1
-            st["prev"] = (seq, boot)
+                st["n"] += 1
+                if d == 0 or d >= 129:
+                    st["back"] += 1
+            st["prev"] = (seq, boot, now)
             if why is None:
                 why = self._check_clock(st, boot, now)
-        if why is None and st["clash"] >= self.SEQ_CLASH_MIN:
-            why = f"the same packet numbers arrive with different contents ({st['clash']} times)"
+        for q in (st["stamped"], st["clashes"]):
+            while q and now - (q[0] if q is st["stamped"] else q[0][0]) > self.CLASH_WINDOW_S:
+                q.popleft()
+        nc, ns = len(st["clashes"]), len(st["stamped"])
+        if why is None and nc >= self.CLASH_MIN and nc >= self.CLASH_RATIO * ns:
+            why = (f"the same packet numbers arrive with different contents: {nc} of {ns} "
+                   f"time-stamped packets in {self.CLASH_WINDOW_S:.0f} s, e.g. "
+                   f"{st['clashes'][-1][1]}")
         if why is None and st["n"] >= self.SEQ_WINDOW:
             ratio = st["back"] / st["n"]
             if ratio >= self.SEQ_BACK_RATIO and st["back"] >= self.SEQ_BACK_MIN:
                 why = (f"their packet counters interleave ({ratio:.0%} of packets sent "
-                       f"within {self.SEQ_SAME_MS} ms of each other jump backwards)")
+                       f"within {self.SEQ_SAME_MS} ms of each other repeat or jump backwards)")
         if st["n"] >= self.SEQ_WINDOW:
-            st["n"] = st["back"] = st["clash"] = 0
+            st["n"] = st["back"] = 0
         if why is None:
             return
         with self._vlock:
@@ -728,6 +792,17 @@ class SwarmEngine:
                     f"only ONE of them, remove this link and add it again, tick that drone and "
                     f"press Set ID (SWARM READINESS). Or set MAV_SYSID (SYSID_THISMAV before "
                     f"ArduPilot 4.7) on each drone by itself and reboot it.")
+
+    @staticmethod
+    def _content(msg):
+        """A message's field values, independent of how it was framed."""
+        try:
+            return repr([getattr(msg, f) for f in msg.get_fieldnames()])
+        except Exception:
+            try:
+                return bytes(msg.get_payload() or b"")
+            except Exception:
+                return b""
 
     def _check_clock(self, st, boot, now):
         """Two uptime clocks under one ID: see _check_seq. Returns why, or None."""
@@ -1050,6 +1125,15 @@ class SwarmEngine:
     STREAM_RETRY_S = 5.0
     STREAM_SLOW_S = 30.0
     STREAM_FAST_TRIES = 6
+    # A slow radio is usually half-duplex (LoRa): while the ground module
+    # sends, it hears nothing, and each request also costs a COMMAND_ACK on
+    # the way down. Seen on the LoRa bench (2026-12-03, ~3 msg/s for three
+    # drones): messages "missing" only because the link is slow were asked
+    # for again ~30 times a minute, and every drone went LINK LOST together
+    # every 12-14 s. On a link slower than SLOW_LINK_RATE, re-requests go one
+    # at a time, at most one every SLOW_LINK_GAP_S.
+    SLOW_LINK_RATE = 20.0       # messages a second, all drones on the link
+    SLOW_LINK_GAP_S = 5.0
 
     def _request_streams(self, v):
         for msg_id, us in STREAM_INTERVALS_US.items():
@@ -1074,6 +1158,11 @@ class SwarmEngine:
     def _check_streams(self, v, now):
         seen = self._stream_seen.get(v["sysid"], {})
         asked = self._stream_asked.get(v["sysid"], {})
+        lk = self.links.get(v["link_id"])
+        rate = getattr(lk, "rate", 0.0) or 0.0
+        slow = lk is not None and 0 < rate < self.SLOW_LINK_RATE
+        if slow and now - self._link_req_t.get(lk.id, 0.0) < self.SLOW_LINK_GAP_S:
+            return
         for msg_id, us in STREAM_INTERVALS_US.items():
             last = seen.get(msg_id, v["first_seen"])
             if now - last <= max(self.STREAM_STALE_S, 3 * us / 1e6):
@@ -1084,6 +1173,9 @@ class SwarmEngine:
             wait = self.STREAM_RETRY_S if n <= self.STREAM_FAST_TRIES else self.STREAM_SLOW_S
             if now - t > wait:
                 self._request_stream(v, msg_id, us)
+                if slow:
+                    self._link_req_t[lk.id] = now
+                    return
 
     # ------------------------------------------------------------- commands
     def _target(self, sysid):

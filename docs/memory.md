@@ -183,7 +183,7 @@ Test results at the time of writing:
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
-- `tools/swarm_lora_link_check.py`: 18/18 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, corrupt heartbeats ignored, real duplicates still caught: clean link 1-23 s, LoRa 46-73 s).
+- `tools/swarm_lora_link_check.py`: 28/28 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, also with restarts every ~15 s, damaged / re-framed repeats, swapped frames, link stalls; corrupt heartbeats ignored; real duplicates still caught: clean link 1-23 s, LoRa 46-73 s; <= 12 stream requests a minute on LoRa).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
 - `tools/swarm_height_battery_check.py`: 39/39 (flight log files saved and closed; simple cards; battery fail-safe plan + Apply fail-safe sets it, RTL then LAND in SITL; pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
 - `tools/swarm_stream_check.py`: 5 runs, 3 SITL drones on one link at 3 % loss: every drone gets EKF, fix, home, position and battery within 90 s. Before `SwarmEngine._check_streams` (per-message watch + re-request) 4 of 6 runs left a drone without GPS or EKF status for good (its one SET_MESSAGE_INTERVAL lost), so Arm was refused.
@@ -331,6 +331,21 @@ Test results at the time of writing:
     `_check_uptime` skips 'RESTARTED' while two clocks are seen. Check: `tools/swarm_lora_link_check.py`
     (18/18, no SITL: simulated FCs + LoRa model on a fake clock; the old code fails 7). The SITL
     tests (`swarm_dup_id_check`, `swarm_setid_check`, ...) were NOT re-run (no SITL in that container).
+  - same LoRa bench, next day (2026-12-03): drones 1 and 3 flagged by "the same packet numbers arrive
+    with different contents (3 times)", and all three drones LINK LOST together every 12-14 s. The
+    clash counter only reset after 40 clock-checked steps, so on a slow link 3 clashes piled up over
+    minutes; and since the repeat memory is no longer cleared on gaps, a drone that RESTARTS sends
+    the same numbers at the same uptimes again (= clash). Now a clash needs both copies received
+    < 2 s apart, and >= 5 clashes making >= 25 % of the time-stamped packets in 30 s (twins clash on
+    most packets; a damaged repeat with a rebuilt checksum now and then does not). Repeats are compared
+    by field values (re-framed MAVLink 1/2 copies are repeats). A copy (same number + message + uptime)
+    is kept out of the counter and clock checks. The counter sign now counts ANY non-forward step
+    (repeat or back 1..127) between packets < 0.5 s apart by the clock and < 2 s apart on arrival
+    (twins switched on together have near-equal counters). Stream re-requests on a link slower than
+    20 msg/s go one at a time, at most one per 5 s per link (was ~30/min into a half-duplex radio).
+    Every swarm link is recorded to `LOG_DIR/swarm_<stamp>_link<n>_<conn>.tlog` from opening (written
+    by `SwarmLink._rx_loop`; pymavlink's own logfile is skipped on UDP). Check:
+    `tools/swarm_lora_link_check.py` 28/28 (old code fails 7 of the new cases).
   - same bench, later: one FC rebooting every ~33 s, unnoticed (same ID, card carried on).
     Now `_check_uptime` watches time_boot_ms (restart = stays > 3 s lower for 3 msgs / 1.5 s,
     so two clocks on one ID don't count), logs RESTARTED, alarms on 2 in 5 min, flags WDG /
