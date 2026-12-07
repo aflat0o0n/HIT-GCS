@@ -183,7 +183,8 @@ Test results at the time of writing:
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
-- `tools/swarm_udp_link_check.py`: 10/10 (Swarm link bar: UDP listen with Listen IP, UDP send to IP; defaults shown + "default" button; bad addresses refused; a simulated mesh node relaying 2 drones via send-to-IP and 1 via listen-on-127.0.0.1; 1280 px window stays 1280 with two links).
+- `tools/swarm_mcast_link_check.py`: 16/16 (no SITL, no GUI: multicast DDL link; messages split over 2 packets from 2 radios interleaved all arrive (a shared parser keeps 1 of 80); stale half message dropped; unlisted ground radio ignored; command only to its drone's radio; end to end on loopback multicast: 2 air radios + echoing ground radio, both drones on one link, no conflict, Arm drone 2 ACCEPTED, only radio 2 got it).
+- `tools/swarm_udp_link_check.py`: 14/14 (now also the multicast page) (Swarm link bar: UDP listen with Listen IP, UDP send to IP; defaults shown + "default" button; bad addresses refused; a simulated mesh node relaying 2 drones via send-to-IP and 1 via listen-on-127.0.0.1; 1280 px window stays 1280 with two links).
 - `tools/swarm_lora_link_check.py`: 28/28 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, also with restarts every ~15 s, damaged / re-framed repeats, swapped frames, link stalls; corrupt heartbeats ignored; real duplicates still caught: clean link 1-23 s, LoRa 46-73 s; <= 12 stream requests a minute on LoRa).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
 - `tools/swarm_height_battery_check.py`: 39/39 (flight log files saved and closed; simple cards; battery fail-safe plan + Apply fail-safe sets it, RTL then LAND in SITL; pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
@@ -372,6 +373,17 @@ Test results at the time of writing:
     The link chips now sit in a sideways-scrolling area with short names ("to IP:port",
     "listen :port"): with the longer fields, two chips made the window 1392 px wide, more than the
     operator's 1280. Combo indexes changed: 0 UDP listen, 1 UDP send, 2 TCP, 3 Serial.
+  - Swarm multicast link (2026-12-07, user request, from the team's `mavlink_mcast_relay_multi.py`):
+    air DDL radios multicast MAVLink to 224.0.0.1:1024 on the laptop Ethernet (192.168.1.6); the
+    uplink is unicast to each air radio's IP (192.168.1.12 / .13) on the same port. `GCS/mcast_link.py`
+    `MulticastLink` is a pymavlink-like connection (`mav`, `recv_match`, `close`, `port`,
+    `portdead`) used by `SwarmLink.open` for `mcast:G:P?iface=I&radios=a,b`. One MAVLink parser PER
+    RADIO IP (radios split messages over two UDP packets; one shared parser garbles interleaved
+    drones - in the test 1 of 80 survive), reset after 1 s quiet. sysid -> radio learned from
+    traffic; a message with target_system goes only to that radio (mav.send is wrapped to note the
+    target), anything else to every radio. With a radio list, other sources (ground radio echo) are
+    ignored and noted once. Combo indexes now: 0 UDP listen, 1 UDP send, 2 multicast, 3 TCP, 4 Serial.
+    Not yet tried on the real DDLs (Windows: join on the PC IP; `SIO_UDP_CONNRESET` via _harden_udp).
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

@@ -40,6 +40,7 @@ import time
 from pymavlink import mavutil
 
 import mavlink_bridge
+from mcast_link import MulticastLink
 from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
                             describe_heartbeat, expand_takeoff_legs,
                             is_autopilot_heartbeat, vehicle_family)
@@ -329,8 +330,15 @@ class SwarmLink:
         self._tlog_fh = None
 
     def open(self):
-        self.master = mavutil.mavlink_connection(
-            self.connection, baud=self.baud, source_system=GCS_SOURCE_SYSTEM)
+        if self.connection.startswith("mcast:"):
+            # Multicast radios (DDL): joins the group, one parser per radio,
+            # commands only to the drone's own radio. See mcast_link.py.
+            self.master = MulticastLink(
+                self.connection, source_system=GCS_SOURCE_SYSTEM,
+                note=lambda text: self.engine._event(None, "info", f"Link {self.id}: {text}"))
+        else:
+            self.master = mavutil.mavlink_connection(
+                self.connection, baud=self.baud, source_system=GCS_SOURCE_SYSTEM)
         _harden_udp(self.master)
         # Record every message received, time-stamped (a .tlog that Mission
         # Planner and MAVExplorer open), from the moment the link opens. A
@@ -339,7 +347,7 @@ class SwarmLink:
         try:
             d = mavlink_bridge.LOG_DIR
             d.mkdir(parents=True, exist_ok=True)
-            name = re.sub(r"[^A-Za-z0-9]+", "-", self.connection).strip("-")[:40]
+            name = re.sub(r"[^A-Za-z0-9]+", "-", self.connection.split("?")[0]).strip("-")[:40]
             path = d / f"swarm_{time.strftime('%Y%m%d_%H%M%S')}_link{self.id}_{name}.tlog"
             self._tlog_fh = open(path, "wb")
             self.tlog = path

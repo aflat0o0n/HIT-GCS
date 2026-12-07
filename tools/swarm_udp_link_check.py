@@ -36,7 +36,6 @@ from PyQt6.QtCore import QEventLoop, QTimer                     # noqa: E402
 from PyQt6.QtWidgets import QApplication                        # noqa: E402
 
 import gcs_frontend_pyqt6 as g                                  # noqa: E402
-import swarm_window                                             # noqa: E402
 from swarm_window import udp_connection                         # noqa: E402
 
 MAV = mavutil.mavlink
@@ -152,12 +151,12 @@ def main():
         real_log(text, kind)
     sw._log = spy
     items = [sw.link_type.itemText(i) for i in range(sw.link_type.count())]
-    check("link types: UDP listen, UDP send to IP, TCP, Serial",
-          len(items) == 4 and items[0].startswith("UDP listen") and items[1].startswith("UDP send to IP"),
-          items)
+    check("link types: UDP listen, UDP send to IP, UDP multicast, TCP, Serial",
+          len(items) == 5 and items[0].startswith("UDP listen") and items[1].startswith("UDP send to IP")
+          and items[2].startswith("UDP multicast"), items)
     sw.link_type.setCurrentIndex(0)
     pump(0.2)
-    p0, p1 = sw._udp_pages
+    p0, p1, p2 = sw._udp_pages
     check("UDP listen shows Listen IP 0.0.0.0, port 14550, and its default",
           (sw.udp_listen_ip.text(), sw.udp_port.text()) == ("0.0.0.0", "14550")
           and p0.default_btn.text() == "default 0.0.0.0 : 14550",
@@ -181,7 +180,32 @@ def main():
           err and "Link not added" in err[-1] and len(sw.thread.engine.links) == n_links,
           err[-1:] if err else "no log line")
 
+    sw.link_type.setCurrentIndex(2)
+    pump(0.2)
+    check("UDP multicast shows group 224.0.0.1:1024, PC IP 192.168.1.6, air radios .12 and .13",
+          (sw.mc_group.text(), sw.mc_iface.text(), sw.mc_radios.text())
+          == ("224.0.0.1:1024", "192.168.1.6", "192.168.1.12, 192.168.1.13"),
+          (sw.mc_group.text(), sw.mc_iface.text(), sw.mc_radios.text()))
+    sw.mc_group.setText("192.168.1.5:1024")
+    sw.mc_radios.setText("")
+    n_links = len(sw.thread.engine.links)
+    sw.add_link_from_fields()
+    pump(0.3)
+    err = [t for k, t in logged if k == "error"]
+    check("a group that is not multicast is refused in the log",
+          err and "not a multicast group" in err[-1] and len(sw.thread.engine.links) == n_links,
+          err[-1:])
+    p2.default_btn.click()
+    check("multicast 'default' button puts all three back",
+          (sw.mc_group.text(), sw.mc_radios.text()) == ("224.0.0.1:1024", "192.168.1.12, 192.168.1.13"))
+    pump(0.3)
+    sw.grab().save(os.path.join(OUT, "swarm_mcast_page.png"))
+    mc_ok = all(ed.visibleRegion().boundingRect().width() == ed.width()
+                for ed in (sw.mc_group, sw.mc_iface, sw.mc_radios)) and sw.width() <= 1280
+    check("at 1280 x 680 the multicast fields are fully visible", mc_ok, sw.width())
+
     # 4. screenshot of the bar (UDP send page shown)
+    sw.link_type.setCurrentIndex(1)
     sw.udp_dest_ip.setText("192.168.2.1")
     pump(0.3)
     sw.grab().save(os.path.join(OUT, "swarm_udp_send_page.png"))

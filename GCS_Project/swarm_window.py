@@ -40,6 +40,8 @@ from datetime import datetime
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from mavlink_bridge import LOG_DIR
+from mcast_link import (MCAST_DEFAULT_GROUP, MCAST_DEFAULT_IFACE, MCAST_DEFAULT_PORT,
+                        MCAST_DEFAULT_RADIOS, mcast_connection)
 
 # UDP addresses the link bar starts with, and shows as "default".
 #   listen:  this PC waits for the mesh / bridge / forward to send to it.
@@ -56,6 +58,8 @@ def short_link_name(conn):
     'udpin:0.0.0.0:14550' -> 'listen :14550' (every adapter)."""
     if conn.startswith("udpout:"):
         return "to " + conn[len("udpout:"):]
+    if conn.startswith("mcast:"):
+        return "multicast " + conn[len("mcast:"):].split("?")[0]
     if conn.startswith("udpin:"):
         addr = conn[len("udpin:"):]
         return "listen " + (addr[len("0.0.0.0"):] if addr.startswith("0.0.0.0:") else addr)
@@ -758,18 +762,22 @@ class SwarmWindow(QMainWindow):
         self.link_type = SafeCombo()
         self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)",
                                  "UDP send to IP (mesh / bridge)",
+                                 "UDP multicast (DDL radios)",
                                  "TCP client", "Serial (COM + Baud)"])
         self.link_type.setItemData(0, "This PC waits on the port; the mesh, bridge or Mission "
                                       "Planner forward sends to this PC's IP", Qt.ItemDataRole.ToolTipRole)
         self.link_type.setItemData(1, "This PC sends to the mesh node's or bridge's IP and port, "
                                       "and the node answers back", Qt.ItemDataRole.ToolTipRole)
+        self.link_type.setItemData(2, "Each air radio multicasts its drone's MAVLink to a group; "
+                                      "this PC joins the group and answers each radio by its own IP",
+                                   Qt.ItemDataRole.ToolTipRole)
         self.link_type.setStyleSheet(self.main_app._combo_style())
         self.link_type.setFixedWidth(230)
         lay.addWidget(self.link_type)
         self.link_fields = QStackedWidget()
         e = self.main_app._edit_style()
 
-        def page(*pairs, default=None, tip=""):
+        def page(*pairs, default=None, tip="", default_text=None):
             w = QWidget()
             # Transparent, or the window's dark background paints an empty
             # box behind the shorter pages.
@@ -793,10 +801,11 @@ class SwarmWindow(QMainWindow):
                 edits.append(ed)
             if default is not None:
                 # The default, always in view, and one click to put it back.
-                d = QPushButton(f"default {default[0]} : {default[1]}")
+                d = QPushButton(default_text or f"default {default[0]} : {default[1]}")
                 d.setFlat(True)
                 d.setCursor(Qt.CursorShape.PointingHandCursor)
-                d.setToolTip("Click to put the default address back")
+                d.setToolTip("Click to put the default back: "
+                             + "  ·  ".join(f"{p[0]} {v}" for p, v in zip(pairs, default)))
                 d.setStyleSheet(f"QPushButton {{ color:{g.TEXT_MUTED}; font-size:11px; border:none;"
                                 f" background:transparent; padding:0 2px; }}"
                                 f"QPushButton:hover {{ color:{g.TEXT}; text-decoration:underline; }}")
@@ -819,10 +828,20 @@ class SwarmWindow(QMainWindow):
             default=UDP_SEND_DEFAULT,
             tip="The IP address and UDP port of the mesh node or bridge this PC talks to. "
                 "Every drone it relays appears by its own system ID.")
-        p2, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
-        p3, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
-        self._udp_pages = (p0, p1)
-        for p in (p0, p1, p2, p3):
+        mc_default = (f"{MCAST_DEFAULT_GROUP}:{MCAST_DEFAULT_PORT}", MCAST_DEFAULT_IFACE,
+                      ", ".join(MCAST_DEFAULT_RADIOS))
+        p2, (self.mc_group, self.mc_iface, self.mc_radios) = page(
+            ("Group", mc_default[0], 110), ("PC IP", mc_default[1], 95),
+            ("Air radios", mc_default[2], 165),
+            default=mc_default, default_text="default",
+            tip="Group: the multicast address:port the air radios send to.  PC IP: this "
+                "PC's address on the radio network (0.0.0.0 = the default adapter).  Air "
+                "radios: the AIR radios' own IPs, comma separated (not the ground radio); "
+                "leave empty to take every radio that sends.")
+        p3, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
+        p4, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
+        self._udp_pages = (p0, p1, p2)
+        for p in (p0, p1, p2, p3, p4):
             self.link_fields.addWidget(p)
         self.link_type.currentIndexChanged.connect(self.link_fields.setCurrentIndex)
         # QStackedWidget is a QFrame: without this it picks up the bar's
@@ -1025,11 +1044,15 @@ class SwarmWindow(QMainWindow):
                 conn = udp_connection("send", self.udp_dest_ip.text(), self.udp_dest_port.text())
                 baud = 57600
             elif i == 2:
+                conn = mcast_connection(self.mc_group.text(), self.mc_iface.text(),
+                                        self.mc_radios.text())
+                baud = 57600
+            elif i == 3:
                 conn, baud = f"tcp:{self.tcp_host.text().strip()}:{int(self.tcp_port.text())}", 57600
             else:
                 conn, baud = self.ser_port.text().strip(), int(self.ser_baud.text())
         except ValueError as e:
-            why = str(e) if i in (0, 1) else "the port and baud must be numbers"
+            why = str(e) if i in (0, 1, 2) else "the port and baud must be numbers"
             self._log(f"Link not added: {why}", "error")
             return
         self.add_link(conn, baud)
