@@ -19,10 +19,23 @@ fleet stays supervised.
    (`SYSID_THISMAV` before ArduPilot 4.7). Two drones on the same ID are
    flagged **ID CONFLICT**, and every command to that ID is refused.
 2. **Connect the links** (top bar). Choose one of:
-   - **UDP listen** on one port, e.g. 14550, for drones sending over Wi-Fi
-     (companion computer or ESP32 bridge), a mesh radio or a MAVLink forward.
-     One link can carry any number of drones.
+   - **UDP listen**: this PC waits for the drones' data. Use it when the mesh,
+     bridge, companion computer or a MAVLink forward sends to this PC's IP.
+     **Listen IP** is `0.0.0.0` by default (every network adapter); type this
+     PC's own address on the mesh network to listen on that adapter only.
+     **Port** is 14550 by default.
+   - **UDP send to IP (mesh / bridge)**: this PC sends to one mesh node or
+     bridge, and the node answers back. Type the node's **IP** and **Port**. The
+     default is `192.168.2.1 : 14550`, the address of a DroneBridge ESP32's own
+     Wi-Fi network.
    - **TCP client** or **Serial**: one per radio or connection.
+
+   Each UDP page shows its default next to the fields, e.g. *default 0.0.0.0 :
+   14550*; click it to put the default back. An address that cannot work (for
+   example sending to 0.0.0.0) is refused with the reason in the log. One link
+   can carry any number of drones. The open links show as chips on the right
+   (`to 192.168.2.1:14550`, `listen :14550`), which scroll sideways when there
+   are more than fit.
 
    Each drone appears in the fleet list when its flight controller's
    heartbeat arrives. Companion computers and gimbals are noted in the log and
