@@ -138,6 +138,7 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm missions on the Plan screen (17/17) | https://claude.ai/artifact/Gf9LLccu2y2kyFdob94faC | `reports/swarm-mission-planning-report.html` |
 | Swarm on ESP32 radios, 3-drone simulation (23/23) | https://claude.ai/artifact/665USUj4RryfGA13MbWWqP | `reports/swarm-esp32-simulation-report.html` |
 | Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
+| Swarm over DDLmesh, 3-drone SITL mission on the multicast link (22/22) | https://claude.ai/artifact/Xo8kMGrvcf1fEx6NeAyKiU | none; re-run `tools/swarm_ddlmesh_flight.py` |
 
 ---
 
