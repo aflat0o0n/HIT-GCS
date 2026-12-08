@@ -427,6 +427,11 @@ Test results at the time of writing:
     Mission Planner UDPCI / relay holding 1024 makes the link refuse to open with that reason (shared
     ports silently split unicast between programs). `swarm_mcast_link_check.py` 20/20 adds the
     unicast-to-PC case and the port-in-use case.
+    Second bench try (same day): the renamed link opened fine (so port 1024 was free) and still
+    received nothing. With Air radios EMPTY the link sends nothing (no radio known), and radios that
+    only answer a client (Mission Planner UDPCI) never start. Fix on the bench: Air radios = the IP
+    typed into Mission Planner's UDPCI. The 10 s silence hint now says exactly that when the list is
+    empty and nothing was heard. Still to learn from the user: that IP (ground or air unit?).
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

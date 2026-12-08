@@ -425,6 +425,13 @@ class SwarmLink:
                 return (f"Link {self.id}: data arrives on {m.group}:{m.port_no}, but none from the air "
                         f"radios listed ({', '.join(m.radios)}). Check their IPs, or leave Air radios "
                         "empty to take every radio.")
+            if not m.radios and not m.learned:
+                return (f"Link {self.id}: nothing received on port {m.port_no} in {s} s, and this link "
+                        f"has not sent anything yet: Air radios is empty and no radio has been heard. "
+                        f"Radios that wait to be contacted first (Mission Planner's UDPCI connects this "
+                        f"way) need their IP in Air radios: enter the IP you type into Mission Planner's "
+                        f"UDPCI, keep port {m.port_no}, close Mission Planner and add the link again. "
+                        f"Also allow python.exe in the Windows firewall (Private AND Public).")
             return (f"Link {self.id}: nothing at all received on {m.group}:{m.port_no} in {s} s. "
                     f"Check: (1) Windows firewall - allow python.exe (Private AND Public networks); "
                     f"(2) the radios really multicast to this group - if Mission Planner connects with "

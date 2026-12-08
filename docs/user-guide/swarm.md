@@ -40,7 +40,9 @@ fleet stays supervised.
      - **Air radios**: empty by default = every radio that sends; the log names each one
        ("radio 192.168.1.x is sending MAVLink", "system ID 2 comes from radio …"). To ignore
        anything else (e.g. the ground unit echoing), list the AIR units' own IPs, comma
-       separated.
+       separated. **Radios that wait to be contacted first must be listed**: if Mission
+       Planner connects to them with UDPCI, put the IP you type there into Air radios; the GCS
+       then sends its heartbeat to them and they answer.
 
      The GCS keeps the data of each radio apart (a radio may split one message over two
      packets), and sends a command for a drone only to that drone's radio, at its IP, port

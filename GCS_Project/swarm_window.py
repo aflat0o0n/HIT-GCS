@@ -839,7 +839,8 @@ class SwarmWindow(QMainWindow):
                 "PC's address on the radio network (0.0.0.0 = the default adapter).  Air "
                 "radios: the AIR radios' own IPs, comma separated (not the ground radio); "
                 "empty = every radio that sends (the log names each one). Radios that send "
-                "straight to this PC's IP on the port are received too.")
+                "straight to this PC's IP on the port are received too. Radios that wait to be "
+                "contacted first (Mission Planner UDPCI) must be listed: the GCS sends to them.")
         self.mc_radios.setPlaceholderText("all radios")
         p3, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
         p4, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
