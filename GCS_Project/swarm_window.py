@@ -762,14 +762,15 @@ class SwarmWindow(QMainWindow):
         self.link_type = SafeCombo()
         self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)",
                                  "UDP send to IP (mesh / bridge)",
-                                 "UDP multicast (DDL radios)",
+                                 "DDL radios (multicast or to this PC)",
                                  "TCP client", "Serial (COM + Baud)"])
         self.link_type.setItemData(0, "This PC waits on the port; the mesh, bridge or Mission "
                                       "Planner forward sends to this PC's IP", Qt.ItemDataRole.ToolTipRole)
         self.link_type.setItemData(1, "This PC sends to the mesh node's or bridge's IP and port, "
                                       "and the node answers back", Qt.ItemDataRole.ToolTipRole)
-        self.link_type.setItemData(2, "Each air radio multicasts its drone's MAVLink to a group; "
-                                      "this PC joins the group and answers each radio by its own IP",
+        self.link_type.setItemData(2, "Each air radio sends its drone's MAVLink to this PC's IP or to a "
+                                      "multicast group, port 1024; this link takes both, keeps each "
+                                      "radio's data apart and answers each radio by its own IP",
                                    Qt.ItemDataRole.ToolTipRole)
         self.link_type.setStyleSheet(self.main_app._combo_style())
         self.link_type.setFixedWidth(230)
@@ -832,12 +833,14 @@ class SwarmWindow(QMainWindow):
                       ", ".join(MCAST_DEFAULT_RADIOS))
         p2, (self.mc_group, self.mc_iface, self.mc_radios) = page(
             ("Group", mc_default[0], 110), ("PC IP", mc_default[1], 95),
-            ("Air radios", mc_default[2], 165),
+            ("Air radios", mc_default[2], 150),
             default=mc_default, default_text="default",
             tip="Group: the multicast address:port the air radios send to.  PC IP: this "
                 "PC's address on the radio network (0.0.0.0 = the default adapter).  Air "
                 "radios: the AIR radios' own IPs, comma separated (not the ground radio); "
-                "leave empty to take every radio that sends.")
+                "empty = every radio that sends (the log names each one). Radios that send "
+                "straight to this PC's IP on the port are received too.")
+        self.mc_radios.setPlaceholderText("all radios")
         p3, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
         p4, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
         self._udp_pages = (p0, p1, p2)

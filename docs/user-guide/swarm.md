@@ -28,21 +28,25 @@ fleet stays supervised.
      bridge, and the node answers back. Type the node's **IP** and **Port**. The
      default is `192.168.2.1 : 14550`, the address of a DroneBridge ESP32's own
      Wi-Fi network.
-   - **UDP multicast (DDL radios)**: for radios where each AIR radio multicasts
-     its drone's MAVLink to a group and expects the answer by unicast at its own
-     IP (the set-up the relay script `mavlink_mcast_relay_multi.py` was made for;
-     the relay is no longer needed). Fields:
-     - **Group**: the multicast address and port, default `224.0.0.1:1024`;
+   - **DDL radios (multicast or to this PC)**: for the DDLmesh radios. Each AIR unit sends
+     its drone's MAVLink either straight to this PC's IP or to a multicast group, on port
+     1024 (on the team's bench the air units' destination is the PC's static Ethernet
+     address, 192.168.1.6). This link takes both; the relay script `mavlink_mcast_relay_multi.py`
+     is no longer needed. Fields:
+     - **Group**: the multicast address and port, default `224.0.0.1:1024`. The port is
+       what matters when the radios send straight to the PC;
      - **PC IP**: this PC's address on the radio network, default `192.168.1.6`
        (`0.0.0.0` uses the default adapter);
-     - **Air radios**: the AIR radios' own IPs, comma separated, default
-       `192.168.1.12, 192.168.1.13`. Not the ground radio. Data from any other
-       address is ignored. Leave it empty to take every radio that sends.
+     - **Air radios**: empty by default = every radio that sends; the log names each one
+       ("radio 192.168.1.x is sending MAVLink", "system ID 2 comes from radio …"). To ignore
+       anything else (e.g. the ground unit echoing), list the AIR units' own IPs, comma
+       separated.
 
-     The GCS keeps the data of each radio apart (a radio may split one message
-     over two packets), and sends a command for a drone only to that drone's
-     radio; the GCS heartbeat goes to every radio. The log says which radio each
-     system ID comes from. Every drone still needs its own `MAV_SYSID`.
+     The GCS keeps the data of each radio apart (a radio may split one message over two
+     packets), and sends a command for a drone only to that drone's radio, at its IP, port
+     1024; the GCS heartbeat goes to every radio. **Close Mission Planner and the relay
+     first**: on Windows the link takes port 1024 for itself, and refuses to open, saying
+     so, if another program holds it. Every drone still needs its own `MAV_SYSID`.
    - **TCP client** or **Serial**: one per radio or connection.
 
    Each UDP page shows its default next to the fields, e.g. *default 0.0.0.0 :

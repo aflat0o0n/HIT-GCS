@@ -151,9 +151,9 @@ def main():
         real_log(text, kind)
     sw._log = spy
     items = [sw.link_type.itemText(i) for i in range(sw.link_type.count())]
-    check("link types: UDP listen, UDP send to IP, UDP multicast, TCP, Serial",
+    check("link types: UDP listen, UDP send to IP, DDL radios, TCP, Serial",
           len(items) == 5 and items[0].startswith("UDP listen") and items[1].startswith("UDP send to IP")
-          and items[2].startswith("UDP multicast"), items)
+          and items[2].startswith("DDL radios"), items)
     sw.link_type.setCurrentIndex(0)
     pump(0.2)
     p0, p1, p2 = sw._udp_pages
@@ -182,12 +182,12 @@ def main():
 
     sw.link_type.setCurrentIndex(2)
     pump(0.2)
-    check("UDP multicast shows group 224.0.0.1:1024, PC IP 192.168.1.6, air radios .12 and .13",
-          (sw.mc_group.text(), sw.mc_iface.text(), sw.mc_radios.text())
-          == ("224.0.0.1:1024", "192.168.1.6", "192.168.1.12, 192.168.1.13"),
+    check("DDL radios shows group 224.0.0.1:1024, PC IP 192.168.1.6, air radios empty ('all radios')",
+          (sw.mc_group.text(), sw.mc_iface.text(), sw.mc_radios.text(), sw.mc_radios.placeholderText())
+          == ("224.0.0.1:1024", "192.168.1.6", "", "all radios"),
           (sw.mc_group.text(), sw.mc_iface.text(), sw.mc_radios.text()))
     sw.mc_group.setText("192.168.1.5:1024")
-    sw.mc_radios.setText("")
+    sw.mc_radios.setText("10.0.0.9")
     n_links = len(sw.thread.engine.links)
     sw.add_link_from_fields()
     pump(0.3)
@@ -196,8 +196,8 @@ def main():
           err and "not a multicast group" in err[-1] and len(sw.thread.engine.links) == n_links,
           err[-1:])
     p2.default_btn.click()
-    check("multicast 'default' button puts all three back",
-          (sw.mc_group.text(), sw.mc_radios.text()) == ("224.0.0.1:1024", "192.168.1.12, 192.168.1.13"))
+    check("DDL radios 'default' button puts all three back",
+          (sw.mc_group.text(), sw.mc_radios.text()) == ("224.0.0.1:1024", ""))
     pump(0.3)
     sw.grab().save(os.path.join(OUT, "swarm_mcast_page.png"))
     mc_ok = all(ed.visibleRegion().boundingRect().width() == ed.width()

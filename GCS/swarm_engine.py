@@ -429,7 +429,9 @@ class SwarmLink:
                     f"Check: (1) Windows firewall - allow python.exe (Private AND Public networks); "
                     f"(2) the radios really multicast to this group - if Mission Planner connects with "
                     f"UDPCI, use 'UDP send to IP' with that IP and port instead; (3) PC IP {m.iface} is "
-                    f"this PC's address on the radio network.")
+                    f"this PC's address on the radio network; (4) the radios send to this PC "
+                    f"({m.iface}) on port {m.port_no} - that is received here too - and not to another "
+                    f"address or port.")
         if c.startswith("udpout:"):
             return (f"Link {self.id}: no answer from {c[len('udpout:'):]} in {s} s, although this GCS "
                     f"sends to it every second. Check the IP and port (the same as in Mission Planner's "

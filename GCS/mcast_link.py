@@ -7,6 +7,15 @@ controller's MAVLink to a group, e.g. 224.0.0.1:1024, on the laptop's
 Ethernet. The uplink goes back to each air radio by unicast, to its own IP
 and the same port.
 
+The team's bench (corrected 2026-12-08): the air units' destination is set
+to the PC's own static Ethernet address, 192.168.1.6, port 1024 - they send
+UNICAST straight to the PC (which is why Mission Planner's UDPCI on 1024
+works), not to the group. Both arrive on this link: its socket is bound to
+port 1024 on every adapter, so packets sent to the PC's IP come in as well
+as packets sent to the group. The radios may still split a MAVLink message
+over two UDP packets either way, so the per-radio parsers below matter for
+both.
+
 What this link does, in the GCS itself:
   * joins the multicast group on the chosen PC adapter (Mission Planner and
     plain UDP links cannot);
@@ -42,7 +51,9 @@ MAV = mavutil.mavlink
 MCAST_DEFAULT_GROUP = "224.0.0.1"
 MCAST_DEFAULT_PORT = 1024
 MCAST_DEFAULT_IFACE = "192.168.1.6"
-MCAST_DEFAULT_RADIOS = ("192.168.1.12", "192.168.1.13")
+# Empty: every radio that sends counts, and the log names each one's IP. (The
+# relay script's 192.168.1.12 / .13 were not the bench's addresses.)
+MCAST_DEFAULT_RADIOS = ()
 
 # A message split over two packets arrives within milliseconds; after a gap
 # this long, a half message left in a radio's parser is stale.
@@ -112,17 +123,35 @@ class MulticastLink:
         self.portdead = False
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", self.port_no))
+            # Windows lets two programs share a UDP port and then hands each
+            # unicast packet to only ONE of them: with Mission Planner (UDPCI)
+            # or the relay script still on port 1024 this link opened, joined
+            # and received nothing. Take the port exclusively there, so that
+            # case fails at once and says why.
+            excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl is not None:
+                sock.setsockopt(socket.SOL_SOCKET, excl, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("", self.port_no))
+            except OSError as e:
+                sock.close()
+                raise OSError(f"UDP port {self.port_no} is already in use on this PC ({e}). Close "
+                              f"Mission Planner (or disconnect its UDPCI link) and the relay script, "
+                              f"then add the link again.") from None
             try:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
                                 struct.pack("4s4s", socket.inet_aton(self.group),
                                             socket.inet_aton(self.iface)))
+                self._join_error = None
             except OSError as e:
-                sock.close()
-                raise OSError(f"could not join multicast group {self.group} on {self.iface} "
-                              f"({e}). Is {self.iface} this PC's address on the radio network? "
-                              "0.0.0.0 uses the default adapter.") from None
+                # Not fatal: radios sending straight to this PC still arrive.
+                self._join_error = (f"could not join multicast group {self.group} on {self.iface} "
+                                    f"({e}); radios sending straight to this PC's IP are still "
+                                    "received. Is PC IP this PC's address on the radio network?")
+        else:
+            self._join_error = None
         self.port = sock                         # SwarmLink / _harden_udp look here
         self.mav = MAV.MAVLink(self, srcSystem=source_system)
         self.mav.robust_parsing = True
@@ -139,6 +168,8 @@ class MulticastLink:
         self.sys_radio = {}                      # system id -> radio ip
         self._ignored = set()
         self.bytes_in = self.bytes_out = 0
+        if self._join_error:
+            self.note(self._join_error)
 
     # --------------------------------------------------------------- send
     def peers(self):

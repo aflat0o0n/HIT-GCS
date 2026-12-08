@@ -8,7 +8,7 @@ The radios (as on the team's bench):
     IP, and passes whatever is unicast to its IP:1024 on to the FC.
   * GROUND unit: a DDLmesh ground station / mobile node, Ethernet to the
     laptop (192.168.1.6 on the bench).
-The GCS uses the Swarm window's "UDP multicast (DDL radios)" link - no relay
+The GCS uses the Swarm window's "DDL radios (multicast or to this PC)" link - no relay
 script.
 
 Emulation (no radio hardware here; the figures are assumptions, not
@@ -283,7 +283,7 @@ def main():
     sw.mc_iface.setText(PC_IP)
     sw.mc_radios.setText(", ".join(AIR_IP[s] for s in DRONES))
     pump(0.5)
-    shot(sw, "link_bar", f"Link bar: UDP multicast (DDL radios), group {GROUP}:{PORT}, PC IP, and the three "
+    shot(sw, "link_bar", f"Link bar: DDL radios (multicast or to this PC), group {GROUP}:{PORT}, PC IP, and the three "
          "AB air units' IPs (in the emulation 127.0.0.12-14; on the bench 192.168.1.12, .13 ...).", 1)
     sw.add_link_from_fields()
     ok = wait_for(lambda: sorted(v["sysid"] for v in sw.snap["vehicles"]) == [1, 2, 3], 40)

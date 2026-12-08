@@ -19,7 +19,12 @@ No SITL, no GUI:
   6. end to end on real sockets (multicast on the loopback adapter): two
      simulated air radios + an echoing ground radio, SwarmEngine joins the
      group, both drones appear on ONE link, no ID conflict, telemetry
-     arrives, and Arm for drone 2 is ACCEPTED - received only by radio 2.
+     arrives, and Arm for drone 2 is ACCEPTED - received only by radio 2;
+  7. the bench as configured (2026-12-08): the air units send UNICAST to
+     the PC's own IP, radio list empty: both drones appear, each radio is
+     named in the log, Arm goes only to its own radio;
+  8. the port already held by another program: the link refuses to open
+     and says to close Mission Planner / the relay.
 
     python tools/swarm_mcast_link_check.py
 """
@@ -102,9 +107,10 @@ class AirRadio(threading.Thread):
     The FC answers COMMAND_LONG with COMMAND_ACK ACCEPTED."""
     daemon = True
 
-    def __init__(self, ip, sysid, group, port, iface):
+    def __init__(self, ip, sysid, group, port, iface, dest=None):
         super().__init__()
         self.ip, self.sysid, self.group, self.port = ip, sysid, group, port
+        self.dest = dest or group           # the group, or the PC's own IP (unicast)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((ip, port))
@@ -122,7 +128,7 @@ class AirRadio(threading.Thread):
         b = bytes(self.sink.data)
         cut = max(1, len(b) // 2)
         for part in (b[:cut], b[cut:]):
-            self.sock.sendto(part, (self.group, self.port))
+            self.sock.sendto(part, (self.dest, self.port))
 
     def run(self):
         t_hb = t_pos = 0.0
@@ -311,6 +317,53 @@ def main():
         r.running = False
     check("the link is recorded to a .tlog", tlog is not None and tlog.stat().st_size > 0,
           tlog.name if tlog else None)
+
+    # 7. the bench as it really is: air units send straight to the PC's IP
+    #    (unicast), the radio list left empty
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s2.bind(("127.0.0.1", 0))
+    port2 = s2.getsockname()[1]
+    s2.close()
+    radios2 = [AirRadio("127.0.0.22", 4, group, port2, iface, dest=iface),
+               AirRadio("127.0.0.23", 5, group, port2, iface, dest=iface)]
+    for r in radios2:
+        r.start()
+    eng2 = swarm_engine.SwarmEngine()
+    lid2 = eng2.add_link(mcast_connection(f"{group}:{port2}", iface, ""))
+    end = time.time() + 15
+    while time.time() < end and not ({4, 5} <= set(eng2.vehicles)
+                                     and all(eng2.vehicles[k].get("lat") for k in (4, 5))):
+        time.sleep(0.2)
+    check("air units sending straight to the PC (unicast), no radio list: both drones appear",
+          sorted(eng2.vehicles) == [4, 5] and all(eng2.vehicles[k]["link_id"] == lid2 for k in (4, 5)),
+          sorted(eng2.vehicles))
+    notes2 = [e["text"] for e in eng2.events if "multicast link" in e["text"]]
+    check("... the log names each radio it found",
+          any("radio 127.0.0.22 is sending" in n for n in notes2)
+          and any("system ID 5 comes from radio 127.0.0.23" in n for n in notes2), notes2)
+    for r in radios2:
+        r.got.clear()
+    res2 = eng2.arm(5, True)
+    time.sleep(0.5)
+    check("... Arm drone 5 ACCEPTED, sent only to its own radio",
+          res2.get("result") == "ACCEPTED" and "COMMAND_LONG" not in radios2[0].got
+          and "COMMAND_LONG" in radios2[1].got, res2)
+    eng2.shutdown()
+    for r in radios2:
+        r.running = False
+
+    # 8. the port already taken by another program (Mission Planner, the relay)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    blocker.bind(("", 0))                    # like Mission Planner holding the port
+    port3 = blocker.getsockname()[1]
+    try:
+        MulticastLink(mcast_connection(f"{group}:{port3}", iface, ""))
+        msg = "opened"
+    except OSError as e:
+        msg = str(e)
+    blocker.close()
+    check("port already in use: the link refuses to open and says to close Mission Planner / relay",
+          "already in use" in msg and "Mission Planner" in msg, msg[:120])
 
     ok = sum(RESULTS)
     print(f"\n{ok}/{len(RESULTS)} passed")
