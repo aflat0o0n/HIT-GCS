@@ -411,8 +411,47 @@ class SwarmLink:
                 pass
             time.sleep(1.0)
 
+    # A link that opens but never receives anything (seen on the DDLmesh
+    # bench, 2026-12-08: multicast link open, 0 msg/s, while Mission Planner
+    # connected with UDPCI) gets one warning saying what to check for its
+    # kind of link, instead of an empty fleet and no explanation.
+    SILENT_WARN_S = 10.0
+
+    def _silence_hint(self):
+        c, s = self.connection, int(self.SILENT_WARN_S)
+        if c.startswith("mcast:"):
+            m = self.master
+            if getattr(m, "bytes_in", 0) or getattr(m, "_ignored", None):
+                return (f"Link {self.id}: data arrives on {m.group}:{m.port_no}, but none from the air "
+                        f"radios listed ({', '.join(m.radios)}). Check their IPs, or leave Air radios "
+                        "empty to take every radio.")
+            return (f"Link {self.id}: nothing at all received on {m.group}:{m.port_no} in {s} s. "
+                    f"Check: (1) Windows firewall - allow python.exe (Private AND Public networks); "
+                    f"(2) the radios really multicast to this group - if Mission Planner connects with "
+                    f"UDPCI, use 'UDP send to IP' with that IP and port instead; (3) PC IP {m.iface} is "
+                    f"this PC's address on the radio network.")
+        if c.startswith("udpout:"):
+            return (f"Link {self.id}: no answer from {c[len('udpout:'):]} in {s} s, although this GCS "
+                    f"sends to it every second. Check the IP and port (the same as in Mission Planner's "
+                    f"UDPCI), disconnect Mission Planner, and allow python.exe in the Windows firewall.")
+        if c.startswith("udpin:") or c.startswith("udp:"):
+            port = c.rsplit(":", 1)[-1]
+            return (f"Link {self.id}: nothing received on UDP port {port} in {s} s. Is the radio or "
+                    f"bridge sending to this PC's IP, port {port}? Allow python.exe in the Windows "
+                    f"firewall. If the radio waits to be contacted first (Mission Planner UDPCI), use "
+                    f"'UDP send to IP'.")
+        if c.startswith("tcp:"):
+            return f"Link {self.id}: connected to {c[4:]}, but nothing received in {s} s."
+        return (f"Link {self.id}: nothing received on {c} at {self.baud} baud in {s} s. Check the baud "
+                f"rate (the radio's and the flight controller's SERIALn_BAUD), TX/RX wiring (TX to "
+                f"RX), and that the radio is powered and joined (DDLmesh: LINK light green).")
+
     def _rx_loop(self):
+        opened, warned = time.time(), False
         while self.running:
+            if not warned and self.rx_count == 0 and time.time() - opened > self.SILENT_WARN_S:
+                warned = True
+                self.engine._event(None, "warning", self._silence_hint())
             try:
                 msg = self.master.recv_match(blocking=True, timeout=1)
             except ConnectionResetError:

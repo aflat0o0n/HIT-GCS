@@ -159,6 +159,8 @@ class MulticastLink:
     def on_datagram(self, data, ip, now=None):
         """One UDP packet from `ip`: parse it with that radio's own parser."""
         now = time.time() if now is None else now
+        if ip == self.iface:
+            return                              # this PC's own packet, looped back
         if self.radios and ip not in self.radios:
             if ip not in self._ignored:
                 self._ignored.add(ip)

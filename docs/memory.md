@@ -412,6 +412,12 @@ Test results at the time of writing:
     target), anything else to every radio. With a radio list, other sources (ground radio echo) are
     ignored and noted once. Combo indexes now: 0 UDP listen, 1 UDP send, 2 multicast, 3 TCP, 4 Serial.
     Not yet tried on the real DDLs (Windows: join on the PC IP; `SIO_UDP_CONNRESET` via _harden_udp).
+    First bench try (2026-12-08): multicast link opened, joined, 0 msg/s, no drone - while Mission
+    Planner connected with UDPCI (UDP client) to the radio on port 1024. So the radios answer a
+    unicast client (= our "UDP send to IP"), and/or the Windows firewall blocks python.exe for
+    inbound multicast. Every swarm link now logs ONE warning after `SwarmLink.SILENT_WARN_S` (10 s)
+    with nothing received, with what to check for its link type (`_silence_hint`). MulticastLink
+    ignores packets from its own PC IP (loopback echo).
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).
