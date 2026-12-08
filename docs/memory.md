@@ -140,6 +140,32 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
 | Swarm over DDLmesh, 3-drone SITL mission on the multicast link (22/22) | https://claude.ai/artifact/Xo8kMGrvcf1fEx6NeAyKiU | none; re-run `tools/swarm_ddlmesh_flight.py` |
 
+**Radio hardware: DDLmesh (Shenzhen Sinosun), from the user's spec sheets (2026-12-08).** A MANET
+mesh: no centre, every node talks to every other directly or relayed (dynamic routing, multi-hop);
+the drones' units relay for each other, not only for the ground. Airborne models start with **AB**
+(`AB<max BW MHz>-2x<W per channel>-<band MHz>-<WiFi AP 0/1>-<video>-<4G/5G>-<SBUS 0/1>`, e.g.
+`AB20-2x2-1400-1-HDMI-4G/5G-0`). Both families: SDR (AD9363/9361 + 7Z020), 2T2R MIMO,
+1.25-20 MHz wideband (1-70 Mbit/s) or 250 k-1 MHz narrowband (50-1000 kbit/s), adaptive; **about
+6 ms one-way per hop** (20 MHz); **fewer than 8 nodes per network** (so ground + at most 6 drones);
+3+ hops lose up to 70 % of the bandwidth; boot < 28 s, join / re-route < 1 s; AES-128/256; web GUI
++ API + SNMP showing topology, RSSI/SNR, traffic and node-to-node distance. Ethernet and **serial
+are transparent (MAVLink supported)**: 2 serial ports, **RS232 by default, TTL to order/configure**,
+1.2-230.4 kbit/s; 5 V OUT pin is for an external GNSS only. LEDs: LINK red = not in network, red
+blinking = booting, green = joined; RSSI green > blue > yellow > purple > red > off (link lost).
+
+| Model | Range air-ground | Supply | Draw | Size / weight |
+| --- | --- | --- | --- | --- |
+| mini 0.5 W x2 | 10-30 km | 9-39 V | 0.3-0.5 A @12 V | 6x4.8x1.1 cm, 46-60 g |
+| mini 1 W x2 | 20-50 km | 9-39 V | 1-2 A @12 V | 9.6x5.8x1.9 cm, 120 g |
+| 10 W x2 | 50-300 km | 18-32 V | 3-6 A @18 V | 13.4x12.8x3.8 cm 598 g / 1.08 kg |
+| 20 W x2 | 250-500 km | 18-32 V | 6-10 A @20 V | as 10 W |
+
+Consequences for this GCS and the drones: FC TELEM is 3.3 V TTL - never wire an RS232-level port to
+it (set the unit's serial to TTL or use a converter). The 10/20 W units need 18-32 V from the flight
+pack (6S; not 4S) and take 50-200 W, which shortens flight time; the minis run from 4S/6S directly.
+None of them can be powered from the FC. Allow ~30 s after power-on before drones appear. The
+`swarm_ddlmesh_flight.py` emulation used 25 +- 15 ms - slower than one real hop.
+
 ---
 
 ## 1. What the `dev+copter` branch added
