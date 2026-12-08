@@ -343,7 +343,7 @@ class DroneCard(QFrame):
                                    "(ESP32 / telemetry radio) is still heard. Check the FC-radio "
                                    "wiring, the baud rate on both sides, and power to the FC.")
         else:
-            self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {v['link_name']}")
+            self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {short_link_name(v['link_name'])}")
             self.hbtext.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
             self.hbtext.setToolTip("")
         self.mode.setText(v["mode"] or "--")
