@@ -138,6 +138,33 @@ fail-safe settings page, and airframe checks on the Plan screen (§5).
 | Swarm missions on the Plan screen (17/17) | https://claude.ai/artifact/Gf9LLccu2y2kyFdob94faC | `reports/swarm-mission-planning-report.html` |
 | Swarm on ESP32 radios, 3-drone simulation (23/23) | https://claude.ai/artifact/665USUj4RryfGA13MbWWqP | `reports/swarm-esp32-simulation-report.html` |
 | Swarm radio link notes (not in the repo; ranges, prices, staged plan) | https://claude.ai/artifact/LnKpiBFz14eJ2XvHgScDnJ | none, by request |
+| Swarm over DDLmesh, 3-drone SITL mission on the multicast link (22/22) | https://claude.ai/artifact/Xo8kMGrvcf1fEx6NeAyKiU | none; re-run `tools/swarm_ddlmesh_flight.py` |
+
+**Radio hardware: DDLmesh (Shenzhen Sinosun), from the user's spec sheets (2026-12-08).** A MANET
+mesh: no centre, every node talks to every other directly or relayed (dynamic routing, multi-hop);
+the drones' units relay for each other, not only for the ground. Airborne models start with **AB**
+(`AB<max BW MHz>-2x<W per channel>-<band MHz>-<WiFi AP 0/1>-<video>-<4G/5G>-<SBUS 0/1>`, e.g.
+`AB20-2x2-1400-1-HDMI-4G/5G-0`). Both families: SDR (AD9363/9361 + 7Z020), 2T2R MIMO,
+1.25-20 MHz wideband (1-70 Mbit/s) or 250 k-1 MHz narrowband (50-1000 kbit/s), adaptive; **about
+6 ms one-way per hop** (20 MHz); **fewer than 8 nodes per network** (so ground + at most 6 drones);
+3+ hops lose up to 70 % of the bandwidth; boot < 28 s, join / re-route < 1 s; AES-128/256; web GUI
++ API + SNMP showing topology, RSSI/SNR, traffic and node-to-node distance. Ethernet and **serial
+are transparent (MAVLink supported)**: 2 serial ports, **RS232 by default, TTL to order/configure**,
+1.2-230.4 kbit/s; 5 V OUT pin is for an external GNSS only. LEDs: LINK red = not in network, red
+blinking = booting, green = joined; RSSI green > blue > yellow > purple > red > off (link lost).
+
+| Model | Range air-ground | Supply | Draw | Size / weight |
+| --- | --- | --- | --- | --- |
+| mini 0.5 W x2 | 10-30 km | 9-39 V | 0.3-0.5 A @12 V | 6x4.8x1.1 cm, 46-60 g |
+| mini 1 W x2 | 20-50 km | 9-39 V | 1-2 A @12 V | 9.6x5.8x1.9 cm, 120 g |
+| 10 W x2 | 50-300 km | 18-32 V | 3-6 A @18 V | 13.4x12.8x3.8 cm 598 g / 1.08 kg |
+| 20 W x2 | 250-500 km | 18-32 V | 6-10 A @20 V | as 10 W |
+
+Consequences for this GCS and the drones: FC TELEM is 3.3 V TTL - never wire an RS232-level port to
+it (set the unit's serial to TTL or use a converter). The 10/20 W units need 18-32 V from the flight
+pack (6S; not 4S) and take 50-200 W, which shortens flight time; the minis run from 4S/6S directly.
+None of them can be powered from the FC. Allow ~30 s after power-on before drones appear. The
+`swarm_ddlmesh_flight.py` emulation used 25 +- 15 ms - slower than one real hop.
 
 ---
 
@@ -183,6 +210,9 @@ Test results at the time of writing:
   Tested on Linux: Swarm window connects, arms, takes off, lands; Ctrl+C stops all. Not yet run on Windows.
 - `tools/swarm_ack_check.py`: 8/8 (lost commands / lost replies / refusals, one SITL drone, no GUI).
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
+- `tools/swarm_ddlmesh_flight.py`: 22/22 (3 ArduCopter SITL drones, full mission over an EMULATED DDLmesh network: AB air unit per drone multicasting to 224.0.0.1:1024 from its own IP, serial stream cut into datagrams wherever it falls (~107 split messages per drone), 25 +- 15 ms mesh latency, 1 % loss each way, ground node echoing 5 % + status packets; GCS on the Swarm window's multicast link. One link, air unit per drone named, ground node ignored, readiness OK, upload 2.6 s + read-back identical, Arm/Auto/all waypoints/RTL ALL, landed 0.0 m from home; no ID conflict, separation alarm or LINK LOST; 0 addressed messages at another drone's unit; .tlog saved. Radio figures are assumptions, not DDLmesh specs).
+- `tools/swarm_mcast_link_check.py`: 20/20 (no SITL, no GUI: DDL radios link, multicast AND radios sending straight to the PC; messages split over 2 packets from 2 radios interleaved all arrive (a shared parser keeps 1 of 80); stale half message dropped; unlisted ground radio ignored; command only to its drone's radio; end to end on loopback multicast: 2 air radios + echoing ground radio, both drones on one link, no conflict, Arm drone 2 ACCEPTED, only radio 2 got it).
+- `tools/swarm_udp_link_check.py`: 14/14 (now also the multicast page) (Swarm link bar: UDP listen with Listen IP, UDP send to IP; defaults shown + "default" button; bad addresses refused; a simulated mesh node relaying 2 drones via send-to-IP and 1 via listen-on-127.0.0.1; 1280 px window stays 1280 with two links).
 - `tools/swarm_lora_link_check.py`: 28/28 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, also with restarts every ~15 s, damaged / re-framed repeats, swapped frames, link stalls; corrupt heartbeats ignored; real duplicates still caught: clean link 1-23 s, LoRa 46-73 s; <= 12 stream requests a minute on LoRa).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
 - `tools/swarm_height_battery_check.py`: 39/39 (flight log files saved and closed; simple cards; battery fail-safe plan + Apply fail-safe sets it, RTL then LAND in SITL; pure helpers + 3 SITL drones ~6 m apart with home heights 520/515/510: no false separation alarm at 10/15/20 m, real one still fires "(above take-off)"; SIM_BATT_VOLTAGE drop gives low then CRITICAL per-cell alarm; readiness battery fail-safe notes).
@@ -364,6 +394,44 @@ Test results at the time of writing:
     alarm say 'FC silent, its radio is still heard'; a device on the GCS's ID 254 is warned
     about; serial writes time out (1 s) and pymavlink's swallowed write error is raised.
     Check: `tools/swarm_radio_diag_check.py` (8/8).
+  - Swarm link bar (2026-12-07, user request): UDP listen takes a Listen IP (default 0.0.0.0) as well
+    as the port, and a new "UDP send to IP (mesh / bridge)" sends to one node (udpout, default
+    192.168.2.1:14550 = DroneBridge ESP32 AP). Each UDP page shows "default IP : port" (a flat
+    button that restores it). `swarm_window.udp_connection()` validates and builds the link string.
+    The link chips now sit in a sideways-scrolling area with short names ("to IP:port",
+    "listen :port"): with the longer fields, two chips made the window 1392 px wide, more than the
+    operator's 1280. Combo indexes changed: 0 UDP listen, 1 UDP send, 2 TCP, 3 Serial.
+  - Swarm multicast link (2026-12-07, user request, from the team's `mavlink_mcast_relay_multi.py`):
+    air DDL radios multicast MAVLink to 224.0.0.1:1024 on the laptop Ethernet (192.168.1.6); the
+    uplink is unicast to each air radio's IP (192.168.1.12 / .13) on the same port. `GCS/mcast_link.py`
+    `MulticastLink` is a pymavlink-like connection (`mav`, `recv_match`, `close`, `port`,
+    `portdead`) used by `SwarmLink.open` for `mcast:G:P?iface=I&radios=a,b`. One MAVLink parser PER
+    RADIO IP (radios split messages over two UDP packets; one shared parser garbles interleaved
+    drones - in the test 1 of 80 survive), reset after 1 s quiet. sysid -> radio learned from
+    traffic; a message with target_system goes only to that radio (mav.send is wrapped to note the
+    target), anything else to every radio. With a radio list, other sources (ground radio echo) are
+    ignored and noted once. Combo indexes now: 0 UDP listen, 1 UDP send, 2 multicast, 3 TCP, 4 Serial.
+    Not yet tried on the real DDLs (Windows: join on the PC IP; `SIO_UDP_CONNRESET` via _harden_udp).
+    First bench try (2026-12-08): multicast link opened, joined, 0 msg/s, no drone - while Mission
+    Planner connected with UDPCI (UDP client) to the radio on port 1024. So the radios answer a
+    unicast client (= our "UDP send to IP"), and/or the Windows firewall blocks python.exe for
+    inbound multicast. Every swarm link now logs ONE warning after `SwarmLink.SILENT_WARN_S` (10 s)
+    with nothing received, with what to check for its link type (`_silence_hint`). MulticastLink
+    ignores packets from its own PC IP (loopback echo).
+    CORRECTION from the user (2026-12-08): the relay script's description is wrong for the bench -
+    the air units' destination is the PC's static Ethernet IP 192.168.1.6 (port 1024), i.e. they
+    send UNICAST to the PC; .12/.13 were not their addresses. MulticastLink's socket is bound to
+    port 1024 on all adapters, so it receives that too. Changed: link renamed "DDL radios (multicast
+    or to this PC)"; Air radios default EMPTY (every sender counts, each named in the log); group
+    join failure is a note, not an error; on Windows the port is bound with SO_EXCLUSIVEADDRUSE so a
+    Mission Planner UDPCI / relay holding 1024 makes the link refuse to open with that reason (shared
+    ports silently split unicast between programs). `swarm_mcast_link_check.py` 20/20 adds the
+    unicast-to-PC case and the port-in-use case.
+    Second bench try (same day): the renamed link opened fine (so port 1024 was free) and still
+    received nothing. With Air radios EMPTY the link sends nothing (no radio known), and radios that
+    only answer a client (Mission Planner UDPCI) never start. Fix on the bench: Air radios = the IP
+    typed into Mission Planner's UDPCI. The 10 s silence hint now says exactly that when the list is
+    empty and nothing was heard. Still to learn from the user: that IP (ground or air unit?).
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

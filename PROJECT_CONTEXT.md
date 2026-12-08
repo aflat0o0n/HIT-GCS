@@ -821,7 +821,8 @@ the same UDP port in both.
 Two layers:
 
 - **`GCS/swarm_engine.py` — `SwarmEngine`, no Qt.** Several `SwarmLink`s (UDP listen,
-  TCP, serial), each with a receive thread and a 1 Hz GCS heartbeat (sysid 254).
+  TCP, serial, multicast radios via `GCS/mcast_link.py`), each with a receive thread and a
+  1 Hz GCS heartbeat (sysid 254).
   Messages are sorted into one vehicle record per **SYSID**, autopilot heartbeats only;
   the same SYSID seen on two links/types sets `conflict` and blocks commands. Two FCs on
   the same SYSID on ONE link are caught by `_check_seq` (heartbeat rate, same packet number

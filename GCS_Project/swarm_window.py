@@ -20,7 +20,9 @@ The window keeps running when hidden, so the fleet stays supervised.
 import concurrent.futures
 import os
 import html
+import ipaddress
 import json
+import re
 import queue
 import sys
 import time
@@ -38,6 +40,61 @@ from datetime import datetime
 
 import backend_link  # noqa: F401  (puts GCS/ on sys.path)
 from mavlink_bridge import LOG_DIR
+from mcast_link import (MCAST_DEFAULT_GROUP, MCAST_DEFAULT_IFACE, MCAST_DEFAULT_PORT,
+                        MCAST_DEFAULT_RADIOS, mcast_connection)
+
+# UDP addresses the link bar starts with, and shows as "default".
+#   listen:  this PC waits for the mesh / bridge / forward to send to it.
+#            0.0.0.0 = on every network adapter of this PC.
+#   send to: this PC sends to one mesh node or bridge, which answers back.
+#            192.168.2.1 is the address of a DroneBridge ESP32's own Wi-Fi.
+UDP_LISTEN_DEFAULT = ("0.0.0.0", 14550)
+UDP_SEND_DEFAULT = ("192.168.2.1", 14550)
+_HOSTNAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def short_link_name(conn):
+    """'udpout:192.168.2.1:14550' -> 'to 192.168.2.1:14550',
+    'udpin:0.0.0.0:14550' -> 'listen :14550' (every adapter)."""
+    if conn.startswith("udpout:"):
+        return "to " + conn[len("udpout:"):]
+    if conn.startswith("mcast:"):
+        return "multicast " + conn[len("mcast:"):].split("?")[0]
+    if conn.startswith("udpin:"):
+        addr = conn[len("udpin:"):]
+        return "listen " + (addr[len("0.0.0.0"):] if addr.startswith("0.0.0.0:") else addr)
+    return conn
+
+
+def udp_connection(mode, host, port):
+    """The link string for a UDP link: 'udpin:IP:PORT' to listen on this PC,
+    'udpout:IP:PORT' to send to a mesh node or bridge. Raises ValueError
+    with a reason the operator can act on."""
+    host = (host or "").strip()
+    if not host:
+        raise ValueError("enter an IP address")
+    try:
+        p = int(str(port).strip())
+    except ValueError:
+        raise ValueError("the port must be a number") from None
+    if not 1 <= p <= 65535:
+        raise ValueError("the port must be between 1 and 65535")
+    if mode == "listen":
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError(f"'{host}' is not an IPv4 address. Listen on 0.0.0.0 (every "
+                             "network adapter) or on one of this PC's own addresses") from None
+        return f"udpin:{host}:{p}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME.match(host):
+            raise ValueError(f"'{host}' is not an IP address or host name") from None
+        ip = None
+    if ip is not None and (ip.is_unspecified or ip.version != 4):
+        raise ValueError(f"cannot send to {host}: enter the IPv4 address of the mesh node or bridge")
+    return f"udpout:{host}:{p}"
 from drone_art import art_uri
 from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
@@ -286,7 +343,7 @@ class DroneCard(QFrame):
                                    "(ESP32 / telemetry radio) is still heard. Check the FC-radio "
                                    "wiring, the baud rate on both sides, and power to the FC.")
         else:
-            self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {v['link_name']}")
+            self.hbtext.setText(f"heartbeat {v['hb_age']:.1f} s ago · {short_link_name(v['link_name'])}")
             self.hbtext.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px; border:none;")
             self.hbtext.setToolTip("")
         self.mode.setText(v["mode"] or "--")
@@ -703,14 +760,25 @@ class SwarmWindow(QMainWindow):
         t.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
         lay.addWidget(t)
         self.link_type = SafeCombo()
-        self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)", "TCP client", "Serial (COM + Baud)"])
+        self.link_type.addItems(["UDP listen (Wi-Fi / mesh / forward)",
+                                 "UDP send to IP (mesh / bridge)",
+                                 "DDL radios (multicast or to this PC)",
+                                 "TCP client", "Serial (COM + Baud)"])
+        self.link_type.setItemData(0, "This PC waits on the port; the mesh, bridge or Mission "
+                                      "Planner forward sends to this PC's IP", Qt.ItemDataRole.ToolTipRole)
+        self.link_type.setItemData(1, "This PC sends to the mesh node's or bridge's IP and port, "
+                                      "and the node answers back", Qt.ItemDataRole.ToolTipRole)
+        self.link_type.setItemData(2, "Each air radio sends its drone's MAVLink to this PC's IP or to a "
+                                      "multicast group, port 1024; this link takes both, keeps each "
+                                      "radio's data apart and answers each radio by its own IP",
+                                   Qt.ItemDataRole.ToolTipRole)
         self.link_type.setStyleSheet(self.main_app._combo_style())
         self.link_type.setFixedWidth(230)
         lay.addWidget(self.link_type)
         self.link_fields = QStackedWidget()
         e = self.main_app._edit_style()
 
-        def page(*pairs):
+        def page(*pairs, default=None, tip="", default_text=None):
             w = QWidget()
             # Transparent, or the window's dark background paints an empty
             # box behind the shorter pages.
@@ -720,21 +788,64 @@ class SwarmWindow(QMainWindow):
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(6)
             edits = []
-            for label, default, width in pairs:
+            for label, value, width in pairs:
                 lab = QLabel(label)
                 lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-                ed = QLineEdit(default)
+                ed = QLineEdit(value)
                 ed.setFixedWidth(width)
                 ed.setStyleSheet(e)
+                ed.setPlaceholderText(value)
+                if tip:
+                    ed.setToolTip(tip)
                 h.addWidget(lab)
                 h.addWidget(ed)
                 edits.append(ed)
+            if default is not None:
+                # The default, always in view, and one click to put it back.
+                d = QPushButton(default_text or f"default {default[0]} : {default[1]}")
+                d.setFlat(True)
+                d.setCursor(Qt.CursorShape.PointingHandCursor)
+                d.setToolTip("Click to put the default back: "
+                             + "  ·  ".join(f"{p[0]} {v}" for p, v in zip(pairs, default)))
+                d.setStyleSheet(f"QPushButton {{ color:{g.TEXT_MUTED}; font-size:11px; border:none;"
+                                f" background:transparent; padding:0 2px; }}"
+                                f"QPushButton:hover {{ color:{g.TEXT}; text-decoration:underline; }}")
+
+                def restore(_=False, eds=tuple(edits), vals=default):
+                    for ed, val in zip(eds, vals):
+                        ed.setText(str(val))
+                d.clicked.connect(restore)
+                h.addWidget(d)
+                w.default_btn = d
             h.addStretch()
             return w, edits
-        p0, (self.udp_port,) = page(("Port", "14550", 70))
-        p1, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
-        p2, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
-        for p in (p0, p1, p2):
+        p0, (self.udp_listen_ip, self.udp_port) = page(
+            ("Listen IP", UDP_LISTEN_DEFAULT[0], 110), ("Port", str(UDP_LISTEN_DEFAULT[1]), 60),
+            default=UDP_LISTEN_DEFAULT,
+            tip="0.0.0.0 listens on every network adapter. To listen on one adapter only "
+                "(e.g. the mesh's), enter this PC's own IP on that network.")
+        p1, (self.udp_dest_ip, self.udp_dest_port) = page(
+            ("IP", UDP_SEND_DEFAULT[0], 120), ("Port", str(UDP_SEND_DEFAULT[1]), 60),
+            default=UDP_SEND_DEFAULT,
+            tip="The IP address and UDP port of the mesh node or bridge this PC talks to. "
+                "Every drone it relays appears by its own system ID.")
+        mc_default = (f"{MCAST_DEFAULT_GROUP}:{MCAST_DEFAULT_PORT}", MCAST_DEFAULT_IFACE,
+                      ", ".join(MCAST_DEFAULT_RADIOS))
+        p2, (self.mc_group, self.mc_iface, self.mc_radios) = page(
+            ("Group", mc_default[0], 110), ("PC IP", mc_default[1], 95),
+            ("Air radios", mc_default[2], 150),
+            default=mc_default, default_text="default",
+            tip="Group: the multicast address:port the air radios send to.  PC IP: this "
+                "PC's address on the radio network (0.0.0.0 = the default adapter).  Air "
+                "radios: the AIR radios' own IPs, comma separated (not the ground radio); "
+                "empty = every radio that sends (the log names each one). Radios that send "
+                "straight to this PC's IP on the port are received too. Radios that wait to be "
+                "contacted first (Mission Planner UDPCI) must be listed: the GCS sends to them.")
+        self.mc_radios.setPlaceholderText("all radios")
+        p3, (self.tcp_host, self.tcp_port) = page(("Host", "127.0.0.1", 120), ("Port", "5762", 70))
+        p4, (self.ser_port, self.ser_baud) = page(("COM", "COM3", 90), ("Baud", "57600", 80))
+        self._udp_pages = (p0, p1, p2)
+        for p in (p0, p1, p2, p3, p4):
             self.link_fields.addWidget(p)
         self.link_type.currentIndexChanged.connect(self.link_fields.setCurrentIndex)
         # QStackedWidget is a QFrame: without this it picks up the bar's
@@ -743,10 +854,31 @@ class SwarmWindow(QMainWindow):
         self.link_fields.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.link_fields)
         lay.addWidget(self._btn("Add link", self.add_link_from_fields))
-        self.chips = QHBoxLayout()
+        # The link chips scroll sideways rather than widen the window: with
+        # the UDP address fields and two links open the bar was wider than
+        # the operator's 1280 px window.
+        holder = QWidget()
+        holder.setObjectName("chipholder")
+        holder.setStyleSheet("QWidget#chipholder { background:transparent; }")
+        self.chips = QHBoxLayout(holder)
+        self.chips.setContentsMargins(0, 0, 0, 0)
         self.chips.setSpacing(6)
-        lay.addLayout(self.chips)
-        lay.addStretch()
+        self.chips.addStretch()
+        self.chip_scroll = QScrollArea()
+        self.chip_scroll.setWidget(holder)
+        self.chip_scroll.setWidgetResizable(True)
+        self.chip_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.chip_scroll.setStyleSheet(
+            "QScrollArea { background:transparent; border:none; }"
+            f" QScrollBar:horizontal {{ height:4px; background:transparent; }}"
+            f" QScrollBar::handle:horizontal {{ background:{g.TEXT_MUTED}; border-radius:2px; }}"
+            " QScrollBar::add-line, QScrollBar::sub-line { width:0; }")
+        self.chip_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.chip_scroll.setMinimumWidth(60)
+        self.chip_scroll.setFixedHeight(30)
+        lay.addWidget(self.chip_scroll, stretch=1)
         self.fleet_count = QLabel("0 drones")
         self.fleet_count.setStyleSheet(f"color:{g.TEXT}; font-size:12px; font-weight:bold;")
         lay.addWidget(self.fleet_count)
@@ -910,13 +1042,22 @@ class SwarmWindow(QMainWindow):
         i = self.link_type.currentIndex()
         try:
             if i == 0:
-                conn, baud = f"udpin:0.0.0.0:{int(self.udp_port.text())}", 57600
+                conn = udp_connection("listen", self.udp_listen_ip.text(), self.udp_port.text())
+                baud = 57600
             elif i == 1:
+                conn = udp_connection("send", self.udp_dest_ip.text(), self.udp_dest_port.text())
+                baud = 57600
+            elif i == 2:
+                conn = mcast_connection(self.mc_group.text(), self.mc_iface.text(),
+                                        self.mc_radios.text())
+                baud = 57600
+            elif i == 3:
                 conn, baud = f"tcp:{self.tcp_host.text().strip()}:{int(self.tcp_port.text())}", 57600
             else:
                 conn, baud = self.ser_port.text().strip(), int(self.ser_baud.text())
-        except ValueError:
-            self._log("Link not added: the port and baud must be numbers", "error")
+        except ValueError as e:
+            why = str(e) if i in (0, 1, 2) else "the port and baud must be numbers"
+            self._log(f"Link not added: {why}", "error")
             return
         self.add_link(conn, baud)
 
@@ -954,12 +1095,13 @@ class SwarmWindow(QMainWindow):
                 x.clicked.connect(lambda _=False, lid=l["id"]: self._remove_link(lid))
                 h.addWidget(x)
                 self._link_chips[l["id"]] = chip
-                self.chips.addWidget(chip)
+                self.chips.insertWidget(self.chips.count() - 1, chip)   # before the stretch
             alive = l["rx_age"] is not None and l["rx_age"] < 3 and not l["error"]
             col = "#4FBF72" if alive else ("#E2463F" if l["error"] else g.TEXT_MUTED)
             chip.setStyleSheet(f"QFrame {{ border:1px solid {col}; border-radius:10px; background:transparent; }}"
                                f" QLabel {{ color:{col}; font-size:11px; border:none; }}")
-            chip.lab.setText(f"L{l['id']} {l['connection']} · {l['vehicles']} drone"
+            chip.setToolTip(f"Link {l['id']}: {l['connection']}")
+            chip.lab.setText(f"L{l['id']} {short_link_name(l['connection'])} · {l['vehicles']} drone"
                              f"{'' if l['vehicles'] == 1 else 's'} · {l['rate']:.0f} msg/s"
                              + (f" · {l['error']}" if l["error"] else ""))
 

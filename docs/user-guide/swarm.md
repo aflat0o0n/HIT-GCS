@@ -19,10 +19,44 @@ fleet stays supervised.
    (`SYSID_THISMAV` before ArduPilot 4.7). Two drones on the same ID are
    flagged **ID CONFLICT**, and every command to that ID is refused.
 2. **Connect the links** (top bar). Choose one of:
-   - **UDP listen** on one port, e.g. 14550, for drones sending over Wi-Fi
-     (companion computer or ESP32 bridge), a mesh radio or a MAVLink forward.
-     One link can carry any number of drones.
+   - **UDP listen**: this PC waits for the drones' data. Use it when the mesh,
+     bridge, companion computer or a MAVLink forward sends to this PC's IP.
+     **Listen IP** is `0.0.0.0` by default (every network adapter); type this
+     PC's own address on the mesh network to listen on that adapter only.
+     **Port** is 14550 by default.
+   - **UDP send to IP (mesh / bridge)**: this PC sends to one mesh node or
+     bridge, and the node answers back. Type the node's **IP** and **Port**. The
+     default is `192.168.2.1 : 14550`, the address of a DroneBridge ESP32's own
+     Wi-Fi network.
+   - **DDL radios (multicast or to this PC)**: for the DDLmesh radios. Each AIR unit sends
+     its drone's MAVLink either straight to this PC's IP or to a multicast group, on port
+     1024 (on the team's bench the air units' destination is the PC's static Ethernet
+     address, 192.168.1.6). This link takes both; the relay script `mavlink_mcast_relay_multi.py`
+     is no longer needed. Fields:
+     - **Group**: the multicast address and port, default `224.0.0.1:1024`. The port is
+       what matters when the radios send straight to the PC;
+     - **PC IP**: this PC's address on the radio network, default `192.168.1.6`
+       (`0.0.0.0` uses the default adapter);
+     - **Air radios**: empty by default = every radio that sends; the log names each one
+       ("radio 192.168.1.x is sending MAVLink", "system ID 2 comes from radio …"). To ignore
+       anything else (e.g. the ground unit echoing), list the AIR units' own IPs, comma
+       separated. **Radios that wait to be contacted first must be listed**: if Mission
+       Planner connects to them with UDPCI, put the IP you type there into Air radios; the GCS
+       then sends its heartbeat to them and they answer.
+
+     The GCS keeps the data of each radio apart (a radio may split one message over two
+     packets), and sends a command for a drone only to that drone's radio, at its IP, port
+     1024; the GCS heartbeat goes to every radio. **Close Mission Planner and the relay
+     first**: on Windows the link takes port 1024 for itself, and refuses to open, saying
+     so, if another program holds it. Every drone still needs its own `MAV_SYSID`.
    - **TCP client** or **Serial**: one per radio or connection.
+
+   Each UDP page shows its default next to the fields, e.g. *default 0.0.0.0 :
+   14550*; click it to put the default back. An address that cannot work (for
+   example sending to 0.0.0.0) is refused with the reason in the log. One link
+   can carry any number of drones. The open links show as chips on the right
+   (`to 192.168.2.1:14550`, `listen :14550`), which scroll sideways when there
+   are more than fit.
 
    Each drone appears in the fleet list when its flight controller's
    heartbeat arrives. Companion computers and gimbals are noted in the log and
