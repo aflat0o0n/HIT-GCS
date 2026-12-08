@@ -424,6 +424,7 @@ message.** If a value is unknown it shows `--`, never a plausible-looking number
 | `GstProcessReader` | reads raw BGR frames from a `gst-launch-1.0` subprocess (fallback when cv2 lacks GStreamer); exposes `read()` like `cv2.VideoCapture` |
 | `CameraProbeThread` | tries every candidate source, best first, 2.5 s each; emits the first that produces frames |
 | `CameraThread` | the live capture worker; also handles snapshots and recording |
+| `AnalogFrameFixer` | for an `"analog"` spec (CVBS encoder): deinterlaces and corrects 720×576 / 720×480 to the camera's 4:3 or 16:9 shape |
 | `CameraView` | the floating video widget: video label, status label, and a 30 px control strip (`STRIP_H = 30`) with ⚙ settings, Connect, 📷 photo, REC |
 
 **Source spec dict** — the shape passed around everywhere:
@@ -431,11 +432,14 @@ message.** If a value is unknown it shows `--`, never a plausible-looking number
 ```python
 {"kind": "usb",     "value": 0,                 "label": "USB camera 0"}
 {"kind": "network", "value": "rtsp://...",      "label": "network stream"}
+{"kind": "network", "value": "rtsp://...",      "label": "CVBS encoder",
+ "analog": {"deinterlace": True, "aspect": 4/3}}   # analog camera via CVBS encoder
 {"kind": "gst",     "value": "<pipeline>",      "label": "...", "width": 1280, "height": 720}
 ```
 
 Auto-detect order (`camera_candidates()`): configured GStreamer pipeline → default
-H.264 then H.265 UDP pipelines on the configured port → configured network URL → USB
+H.264 then H.265 UDP pipelines on the configured port → configured network URL → CVBS
+encoder (once its IP is set) → USB
 indices 0,1,2. Auto-detect starts 1200 ms after the window appears; the operator is never
 asked first.
 
@@ -949,7 +953,7 @@ theme colour. Gold darkens in Day mode for contrast on white.
 Bridge.snapshot()            → flat state dict          §4
 MavlinkThread.telemetry      → changed-keys-only dict   §5
 waypoint                     → {"lat","lon","alt","command","frame","param1".."param4"}  §6.9
-camera source spec           → {"kind","value","label"[,"width","height"]}  §6.4
+camera source spec           → {"kind","value","label"[,"width","height"][,"analog"]}  §6.4
 map events (JS→Py)           → JSON with monotonic seq  §6.2
 command results (Bridge)     → {"accepted": bool, "result": str}
 ```

@@ -28,8 +28,42 @@ same way:
 | **USB Camera** | A webcam / capture card by device index. |
 | **Network (RTSP/HTTP)** | An IP camera or stream URL. |
 | **GStreamer pipeline (UDP)** | A UDP video feed, with a configurable **UDP port** and **codec** (H264 / H265). |
+| **Analog camera via CVBS encoder (RTSP)** | An analog camera (e.g. a **TVF 1500**) whose CVBS output goes into a CVBS-to-IP video encoder. See [below](#analog-camera-through-a-cvbs-encoder). |
 
 The default GStreamer pipeline is built by `default_gst_pipeline(port=5600, codec=…)`.
+
+### Analog camera through a CVBS encoder
+
+An analog camera such as the TVF 1500 only has a CVBS (composite) output. A
+CVBS-to-IP encoder digitises it and serves it as an RTSP stream, usually H.264.
+Pick **Analog camera via CVBS encoder (RTSP)** and fill in:
+
+| Field | What to enter |
+| --- | --- |
+| **Encoder IP** / **Port** | The encoder's address and its RTSP port (default **554**). You can also paste the full `rtsp://` URL into the IP field, and it is used exactly as typed. |
+| **Path** | The stream path from the encoder's manual or web page (e.g. `/stream1`, `/0`, `/live`). Encoders do not agree on this. |
+| **User** / **Password** | The encoder's login, if it asks for one. Special characters are escaped for you. |
+| **Picture** | **4:3** for a normal analog camera, **16:9** for a wide one, or **As sent by encoder**. |
+| **Deinterlace** | On by default. |
+
+The line under the fields shows the exact URL that will be opened, with the
+password hidden. The stream opens over TCP like any other RTSP source
+(`_force_rtsp_tcp`).
+
+Analog video leaves two artefacts that the GCS removes (`AnalogFrameFixer`, applied in
+`CameraThread` before display, photos and recordings):
+
+- **Interlacing.** Each frame holds two fields captured 20 ms apart (PAL), so
+  anything that moves shows comb teeth. The deinterlacer blends the fields. It
+  costs a little vertical sharpness, so turn it off if your encoder already
+  deinterlaces.
+- **Non-square pixels.** PAL arrives as 720×576 and NTSC as 720×480, both for a
+  4:3 picture. Shown pixel for pixel, the image would be stretched sideways. The
+  width is corrected: 720×576 → 768×576, 720×480 → 640×480, and an encoder that
+  stretches 4:3 video to 1920×1080 → 1440×1080.
+
+Once its IP is filled in, the encoder is also tried during auto-detect, after any
+network URL.
 
 ### Auto-detect
 

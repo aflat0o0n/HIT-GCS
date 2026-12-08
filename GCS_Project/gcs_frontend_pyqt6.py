@@ -2291,6 +2291,72 @@ def _force_rtsp_tcp(source):
         "rtsp_transport;tcp|max_delay;500000|buffer_size;2097152")
 
 
+# ---- analog camera through a CVBS-to-IP video encoder ---------------------
+# An analog camera (e.g. a TVF 1500) has only a CVBS output. A small video
+# encoder digitises it and serves it as RTSP, usually H.264. The stream
+# then plays like any IP camera, with two leftovers from analog video:
+#   - the picture is interlaced. Unless the encoder deinterlaces, every
+#     moving edge shows "combing" (alternate lines from two moments);
+#   - its pixels are not square. PAL is 720x576 (NTSC 720x480) for a 4:3
+#     picture, so shown pixel-for-pixel everything is stretched sideways.
+CVBS_ENCODER_RTSP_PORT = 554
+CVBS_ASPECTS = (("4:3 (analog camera)", 4 / 3),
+                ("16:9 (wide analog camera)", 16 / 9),
+                ("As sent by encoder", None))
+
+
+def cvbs_encoder_url(host, port=CVBS_ENCODER_RTSP_PORT, path="",
+                     user="", password=""):
+    """RTSP URL of a CVBS encoder, or None without a host. A full URL
+    typed into the host field is used as it is, since encoders disagree
+    about paths and the operator may have the exact URL from the manual."""
+    from urllib.parse import quote
+    host = (host or "").strip()
+    if not host:
+        return None
+    if "://" in host:
+        return host
+    auth = ""
+    if user:
+        auth = f"{quote(user, safe='')}:{quote(password or '', safe='')}@"
+    path = (path or "").strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+    return f"rtsp://{auth}{host}:{int(port)}{path}"
+
+
+class AnalogFrameFixer:
+    """Undo what analog video does to a frame: combing and stretched pixels.
+
+    Deinterlacing is a vertical [1 2 1]/4 blend (FFmpeg's "linear blend"):
+    the two fields are averaged, which removes combing for one filter pass
+    per frame. It costs a little vertical sharpness, which is why it can be
+    switched off for an encoder that already deinterlaces.
+
+    The aspect fix resizes the width so the frame shows the camera's real
+    shape: 720x576 becomes 768x576, 720x480 becomes 640x480, and an
+    encoder that stretched 4:3 video to 1920x1080 becomes 1440x1080. It is
+    applied before snapshots and recording, so they look the same."""
+
+    def __init__(self, deinterlace=True, aspect=4 / 3):
+        import numpy as np
+        self.deinterlace = bool(deinterlace)
+        self.aspect = aspect
+        self.kernel = np.array([[0.25], [0.5], [0.25]], dtype=np.float32)
+
+    def __call__(self, frame):
+        import cv2
+        if self.deinterlace:
+            frame = cv2.filter2D(frame, -1, self.kernel)
+        if self.aspect:
+            h, w = frame.shape[:2]
+            target_w = int(round(h * self.aspect / 2)) * 2
+            if abs(target_w - w) > 2:
+                frame = cv2.resize(frame, (target_w, h),
+                                   interpolation=cv2.INTER_LINEAR)
+        return frame
+
+
 class CameraProbeThread(QThread):
     """Finds a working video source at startup so the operator does not
     have to configure anything for the common cases.
@@ -2533,6 +2599,8 @@ class CameraThread(QThread):
         # has really stopped.
         MAX_READ_FAILURES = 30          # ~1 s of genuine silence
         read_failures = 0
+        analog = self.spec.get("analog")
+        fix_frame = AnalogFrameFixer(**analog) if analog else None
         while self.running:
             ret, frame = cap.read()
             if not ret or frame is None:
@@ -2543,6 +2611,8 @@ class CameraThread(QThread):
                 time.sleep(0.02)
                 continue
             read_failures = 0
+            if fix_frame is not None:
+                frame = fix_frame(frame)
             h, w = frame.shape[:2]
 
             if self.snapshot_requested:
@@ -2940,6 +3010,7 @@ class CameraSourceForm(QWidget):
             "USB Camera",
             "Network (RTSP/HTTP)",
             "GStreamer pipeline (UDP)",
+            "Analog camera via CVBS encoder (RTSP)",
         ])
         self.type_combo.setStyleSheet(combo_style())
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
@@ -3027,6 +3098,80 @@ class CameraSourceForm(QWidget):
         gst_lay.addWidget(self.gst_status_label)
         self.stack.addWidget(gst_page)
 
+        # page 4 - analog camera (e.g. TVF 1500) through a CVBS encoder
+        cvbs_page = QWidget()
+        cvbs_lay = QVBoxLayout(cvbs_page)
+        cvbs_lay.setContentsMargins(0, 0, 0, 0)
+        cvbs_lay.setSpacing(4)
+        cvbs_hint = QLabel(
+            "Analog camera (e.g. TVF 1500) whose CVBS output goes into a "
+            "video encoder. The encoder's IP, RTSP path and login are on "
+            "its label or web page.")
+        cvbs_hint.setWordWrap(True)
+        cvbs_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px;")
+        cvbs_lay.addWidget(cvbs_hint)
+
+        host_row = QHBoxLayout()
+        host_row.addWidget(QLabel("Encoder IP"))
+        self.cvbs_host_edit = QLineEdit()
+        self.cvbs_host_edit.setPlaceholderText("192.168.1.168")
+        self.cvbs_host_edit.setStyleSheet(edit_style())
+        host_row.addWidget(self.cvbs_host_edit, 1)
+        host_row.addWidget(QLabel("Port"))
+        self.cvbs_port_edit = QLineEdit(str(CVBS_ENCODER_RTSP_PORT))
+        self.cvbs_port_edit.setFixedWidth(48)
+        self.cvbs_port_edit.setStyleSheet(edit_style())
+        host_row.addWidget(self.cvbs_port_edit)
+        cvbs_lay.addLayout(host_row)
+
+        path_row = QHBoxLayout()
+        path_row.addWidget(QLabel("Path"))
+        self.cvbs_path_edit = QLineEdit()
+        self.cvbs_path_edit.setPlaceholderText("/stream1 (see encoder)")
+        self.cvbs_path_edit.setStyleSheet(edit_style())
+        path_row.addWidget(self.cvbs_path_edit, 1)
+        cvbs_lay.addLayout(path_row)
+
+        login_row = QHBoxLayout()
+        login_row.addWidget(QLabel("User"))
+        self.cvbs_user_edit = QLineEdit()
+        self.cvbs_user_edit.setPlaceholderText("none")
+        self.cvbs_user_edit.setStyleSheet(edit_style())
+        login_row.addWidget(self.cvbs_user_edit, 1)
+        login_row.addWidget(QLabel("Password"))
+        self.cvbs_pass_edit = QLineEdit()
+        self.cvbs_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.cvbs_pass_edit.setStyleSheet(edit_style())
+        login_row.addWidget(self.cvbs_pass_edit, 1)
+        cvbs_lay.addLayout(login_row)
+
+        shape_row = QHBoxLayout()
+        shape_row.addWidget(QLabel("Picture"))
+        self.cvbs_aspect_combo = QComboBox()
+        self.cvbs_aspect_combo.addItems([name for name, _ in CVBS_ASPECTS])
+        self.cvbs_aspect_combo.setStyleSheet(combo_style())
+        shape_row.addWidget(self.cvbs_aspect_combo, 1)
+        cvbs_lay.addLayout(shape_row)
+
+        self.cvbs_deinterlace_check = QCheckBox(
+            "Deinterlace (removes combing on motion)")
+        self.cvbs_deinterlace_check.setChecked(True)
+        self.cvbs_deinterlace_check.setStyleSheet(
+            f"color: {TEXT}; font-size: 11px;")
+        cvbs_lay.addWidget(self.cvbs_deinterlace_check)
+
+        self.cvbs_url_label = QLabel("")
+        self.cvbs_url_label.setWordWrap(True)
+        self.cvbs_url_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 10px;")
+        cvbs_lay.addWidget(self.cvbs_url_label)
+        for edit in (self.cvbs_host_edit, self.cvbs_port_edit,
+                     self.cvbs_path_edit, self.cvbs_user_edit,
+                     self.cvbs_pass_edit):
+            edit.textChanged.connect(self._refresh_cvbs_url)
+        self._refresh_cvbs_url()
+        self.stack.addWidget(cvbs_page)
+
         lay.addWidget(self.stack)
         self.refresh_gst_capability()
 
@@ -3059,6 +3204,38 @@ class CameraSourceForm(QWidget):
         port = self.port_edit.text().strip() or "5600"
         return int(port) if port.isdigit() else 5600
 
+    def _cvbs_url(self, mask_password=False):
+        port = self.cvbs_port_edit.text().strip()
+        password = self.cvbs_pass_edit.text()
+        masked = mask_password and bool(password)
+        url = cvbs_encoder_url(
+            self.cvbs_host_edit.text(),
+            int(port) if port.isdigit() else CVBS_ENCODER_RTSP_PORT,
+            self.cvbs_path_edit.text(), self.cvbs_user_edit.text().strip(),
+            "PASSWORD" if masked else password)
+        # swapped in after quoting, which would turn "*" into "%2A"
+        if url and masked:
+            url = url.replace(":PASSWORD@", ":****@", 1)
+        return url
+
+    def _refresh_cvbs_url(self):
+        """Show the URL that will be opened, so a wrong path is visible
+        before Connect rather than as a black panel after it."""
+        url = self._cvbs_url(mask_password=True)
+        self.cvbs_url_label.setText(f"Opens: {url}" if url else
+                                    "Enter the encoder's IP address.")
+
+    def cvbs_spec(self):
+        """The CVBS encoder as a source spec, or None without an IP."""
+        url = self._cvbs_url()
+        if not url:
+            return None
+        aspect = CVBS_ASPECTS[self.cvbs_aspect_combo.currentIndex()][1]
+        return {"kind": "network", "label": "CVBS encoder", "value": url,
+                "analog": {
+                    "deinterlace": self.cvbs_deinterlace_check.isChecked(),
+                    "aspect": aspect}}
+
     def spec(self):
         """The source the operator has configured, as a spec dict.
         None means 'auto-detect' (or an incomplete network entry)."""
@@ -3082,6 +3259,8 @@ class CameraSourceForm(QWidget):
             width, height = self._gst_frame_size()
             return {"kind": "gst", "label": f"GStreamer UDP {port}",
                     "value": pipeline, "width": width, "height": height}
+        if idx == 4:
+            return self.cvbs_spec()
         return None            # index 0 = auto-detect
 
     def candidates(self, exclude=None, usb_indexes=(0, 1, 2)):
@@ -3112,6 +3291,10 @@ class CameraSourceForm(QWidget):
         if url:
             candidates.append({"kind": "network", "value": url,
                                "label": "network stream"})
+        # 2a. an analog camera's CVBS encoder, once its IP has been entered
+        cvbs = self.cvbs_spec()
+        if cvbs:
+            candidates.append(cvbs)
         # 2b. the MT11 pod, offered first but only when it actually
         # answers, so a live aircraft downlink is never displaced by a pod
         # that is not plugged in - and vice versa. exclude= below still
@@ -3136,6 +3319,8 @@ class CameraSourceForm(QWidget):
         if kind == "usb":
             self.type_combo.setCurrentIndex(1)
             self.index_edit.setText(str(spec["value"]))
+        elif kind == "network" and spec.get("analog"):
+            self.type_combo.setCurrentIndex(4)
         elif kind == "network":
             self.type_combo.setCurrentIndex(2)
         elif kind == "gst":
@@ -9653,6 +9838,10 @@ class GroundControlStation(QMainWindow):
                     self.camera_view.set_status(
                         "Enter a network stream URL first")
                     return
+                if self.camera_type_combo.currentIndex() == 4:
+                    self.camera_view.set_status(
+                        "Enter the CVBS encoder's IP address first")
+                    return
                 self.start_camera_autodetect()   # Auto-detect selected
                 return
             self.start_camera(spec)
@@ -9901,6 +10090,9 @@ class GroundControlStation(QMainWindow):
             if spec is None:
                 if self.hud_camera_form.type_combo.currentIndex() == 2:
                     self.horizon_view.set_status("Enter a stream URL first")
+                    return
+                if self.hud_camera_form.type_combo.currentIndex() == 4:
+                    self.horizon_view.set_status("Enter the encoder IP first")
                     return
                 self.start_hud_camera_autodetect()
                 return
@@ -11266,4 +11458,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()
