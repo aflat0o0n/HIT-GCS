@@ -26,3 +26,4 @@ swarm_height_battery_check/
 copter_spin_check/
 swarm_mission_report/
 swarm_stream_check/
+GCS_Project/swarm_cameras.json

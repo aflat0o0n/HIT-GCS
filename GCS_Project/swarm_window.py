@@ -879,10 +879,23 @@ class SwarmWindow(QMainWindow):
         self.chip_scroll.setMinimumWidth(60)
         self.chip_scroll.setFixedHeight(30)
         lay.addWidget(self.chip_scroll, stretch=1)
+        self.cams_btn = self._btn("Cams", self.open_cameras,
+                                  tip="Camera screen: every camera's live video at once")
+        lay.addWidget(self.cams_btn)
         self.fleet_count = QLabel("0 drones")
         self.fleet_count.setStyleSheet(f"color:{g.TEXT}; font-size:12px; font-weight:bold;")
         lay.addWidget(self.fleet_count)
         return bar
+
+    def open_cameras(self):
+        """The Swarm camera screen (swarm_cams.py): built on first use,
+        re-shown after that. Its streams run only while it is open."""
+        win = getattr(self, "_cams_window", None)
+        if win is None:
+            from swarm_cams import SwarmCamWindow       # imported on demand
+            win = SwarmCamWindow(self)
+            self._cams_window = win
+        self.g.present_window(win)
 
     def _build_fleet_panel(self):
         g = self.g
@@ -1684,6 +1697,9 @@ class SwarmWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._force_close:
+            cams = getattr(self, "_cams_window", None)
+            if cams is not None:
+                cams.shutdown()
             self._flight_log_close()
             self.thread.stop()
             event.accept()
