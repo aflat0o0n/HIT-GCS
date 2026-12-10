@@ -212,7 +212,7 @@ Test results at the time of writing:
 - `tools/swarm_dup_id_check.py`: 7/7 (two SITL drones both on ID 1 on one link: flagged in 0.6 s, Arm refused, neither arms; one drone at 10 % loss never flagged).
 - `tools/swarm_ddlmesh_flight.py`: 22/22 (3 ArduCopter SITL drones, full mission over an EMULATED DDLmesh network: AB air unit per drone multicasting to 224.0.0.1:1024 from its own IP, serial stream cut into datagrams wherever it falls (~107 split messages per drone), 25 +- 15 ms mesh latency, 1 % loss each way, ground node echoing 5 % + status packets; GCS on the Swarm window's multicast link. One link, air unit per drone named, ground node ignored, readiness OK, upload 2.6 s + read-back identical, Arm/Auto/all waypoints/RTL ALL, landed 0.0 m from home; no ID conflict, separation alarm or LINK LOST; 0 addressed messages at another drone's unit; .tlog saved. Radio figures are assumptions, not DDLmesh specs).
 - `tools/swarm_mcast_link_check.py`: 20/20 (no SITL, no GUI: DDL radios link, multicast AND radios sending straight to the PC; messages split over 2 packets from 2 radios interleaved all arrive (a shared parser keeps 1 of 80); stale half message dropped; unlisted ground radio ignored; command only to its drone's radio; end to end on loopback multicast: 2 air radios + echoing ground radio, both drones on one link, no conflict, Arm drone 2 ACCEPTED, only radio 2 got it).
-- `tools/swarm_cams_check.py`: 21/21 (camera screen: Cams button, 5 cameras, live ones in the grid / others at the side, feeds coming and going re-arrange it, 6 layouts + 3 spacings, set-up saved, photo/record, switch off, close stops streams, a real file through CameraThread).
+- `tools/swarm_cams_check.py`: 26/26 (camera screen: Cams button, only pictures in the window, 5 cameras, live ones shown / others under Waiting, pin = big + others in the bottom-right corner, hover controls and auto-hiding settings bar, feeds coming and going re-arrange it, 6 layouts + 3 spacings, set-up saved, photo/record, switch off, close stops streams, a real file through CameraThread).
 - `tools/swarm_udp_link_check.py`: 14/14 (now also the multicast page) (Swarm link bar: UDP listen with Listen IP, UDP send to IP; defaults shown + "default" button; bad addresses refused; a simulated mesh node relaying 2 drones via send-to-IP and 1 via listen-on-127.0.0.1; 1280 px window stays 1280 with two links).
 - `tools/swarm_lora_link_check.py`: 28/28 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, also with restarts every ~15 s, damaged / re-framed repeats, swapped frames, link stalls; corrupt heartbeats ignored; real duplicates still caught: clean link 1-23 s, LoRa 46-73 s; <= 12 stream requests a minute on LoRa).
 - `tools/swarm_setid_check.py`: 15/15 (two SITL drones on ID 1 with saved params, reconnecting bridge: Set ID refused during conflict; renumber 1 -> 2 alone; both on again = two cards, Arm drone 1 arms only B; power-cycle drone 2 twice = RESTARTED warning then alarm; WDG text = fault).
@@ -446,6 +446,15 @@ Test results at the time of writing:
     FFmpeg are kept referenced (`_RETIRED`). Settings in GCS_Project/swarm_cameras.json
     (gitignored; SWARM_CAMS_CONFIG overrides). Check: `tools/swarm_cams_check.py` 21/21 (simulated
     feeds + a real file through CameraThread). Not yet tried with real MT11s.
+    Reworked the same day at the user's request ("like Microsoft Teams"): no side column and no
+    fixed toolbar - the window is only the pictures (CamGrid is the central widget). Cameras without
+    video are not shown; they are under "Waiting (n)" (a QMenu: retry / switch on-off). Pin (button
+    or double-click) = focus layout: pinned picture fills the window, the others 160-320 px wide,
+    stacked up from the bottom-right corner OVER it (raised). Hover: each tile's Pin/Photo/Rec/Off
+    (enter/leave); the settings bar (count, layout, spacing, Photo all, Record all, Waiting, Set up)
+    floats at the top, shown on any mouse move in the window (app-wide event filter while shown),
+    hidden after BAR_HIDE_S (2.5 s) unless under the mouse or a popup is open. Name tag bottom-left.
+    `swarm_cams_check.py` 26/26.
   - take-off spots must be further apart than the 10 m horizontal
     separation limit: at 10 m, drones climbing and landing side by side
     trip the separation alarm (seen in the ESP32 simulation's first run).

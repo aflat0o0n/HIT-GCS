@@ -94,23 +94,29 @@ firmware mode numbers.
 
 ## Camera screen (Cams)
 
-**Cams** at the top right of the Swarm window opens the camera screen, a window of its own.
+**Cams** at the top right of the Swarm window opens the camera screen, a window of its own. It
+works like a video call: **only the camera pictures fill the window**.
 
 - **Cameras, not drones or radios:** five by default, more with **Set up cameras…** (up to 12).
   Each has a name, an **address** and, optionally, the **drone** it rides on (its colour, height
-  and battery then show on the picture). Address: the camera's IP (a UniPod MT11 is played from
-  `rtsp://IP:8554/video1`), a full URL (`rtsp://`, `http://`, a video file), or a USB camera
-  number. The defaults are `192.168.1.21` … `.25`, the suggested numbering for MT11 pods on the
-  DDLmesh network (pod of drone N at `192.168.1.2N`); change them to the pods' real addresses.
-- **Who is where:** every switched-on camera is tried all the time. A camera sending video is
-  shown in the grid; one that is not (connecting, no feed, switched off) is listed on the right
-  with what it last said, and is tried again every few seconds. When a feed starts or stops the
-  grid re-arranges by itself.
-- **Layout:** Auto grid (the biggest pictures the window allows), 1 large + others, 1 / 2 / 3
-  columns, one row. **Spacing:** Tight, Normal, Wide. Double-click a picture, or press its ⤢
-  button, to make it the large one.
-- **Photo / Rec** on each picture, **Photo all / Record all** for every live camera. Files go to
-  `GCS_Project/camera_captures/swarm/`, named after the camera and the time.
+  and battery then show on the picture's name tag). Address: the camera's IP (a UniPod MT11 is
+  played from `rtsp://IP:8554/video1`), a full URL (`rtsp://`, `http://`, a video file), or a USB
+  camera number. The defaults are `192.168.1.21` … `.25` (pod of drone N at `192.168.1.2N`);
+  change them to the pods' real addresses.
+- **Only cameras with video get a picture.** Every switched-on camera is tried all the time; the
+  moment its video arrives it gets a picture and the others make room. A camera whose video stops
+  for 3 s disappears and is tried again every 5 s. Cameras without video are under **Waiting** in
+  the settings bar, with what they last said, **Retry now** and **Switch off / on**.
+- **Pin** a picture (its Pin button, or double-click it): it fills the window and the other
+  pictures shrink into the **bottom-right corner**, over it. **Unpin** (or double-click again):
+  back to the gallery.
+- **Settings appear on hover.** On a picture: **Pin, Photo, Rec, Off**. Anywhere in the window,
+  moving the mouse shows the **settings bar** at the top (it hides again after a few seconds):
+  cameras live, **Layout** (Auto grid, 1 large with the others in the corner, 1 / 2 / 3 columns,
+  one row), **Spacing** (Tight, Normal, Wide), **Photo all**, **Record all**, **Waiting**,
+  **Set up cameras…**.
+- Photos and recordings go to `GCS_Project/camera_captures/swarm/`, named after the camera and
+  the time.
 - **Closing the window stops every stream** (the radio bandwidth is given back, recordings are
   saved); opening it starts them again. Cameras, layout and spacing are remembered
   (`GCS_Project/swarm_cameras.json`).

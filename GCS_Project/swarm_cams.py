@@ -10,15 +10,20 @@ own, like the Swarm window itself.
     height / battery on the tile).
     Address: an IP (the UniPod MT11's stream rtsp://IP:8554/video1 is
     assumed), a full URL (rtsp://, http://, a file), or a USB camera number.
-  * Every switched-on camera is tried all the time. A camera sending video
-    is shown in the grid; one that is not (connecting, no feed, switched
-    off) is listed at the side, with what it last said. When a feed starts
-    or stops, the grid re-arranges by itself.
-  * Layout: Auto grid (the biggest pictures the window allows), 1 large +
-    others, 1 / 2 / 3 columns, one row; spacing Tight / Normal / Wide.
-    Double-click a picture (or press its expand button) to make it the large one.
-  * Each picture: Photo, Record; and Photo all / Record all for every
-    camera at once. Files go to camera_captures/swarm/ next to this file.
+  * Like a video call (user request, 2026-12-10): only the pictures fill
+    the window. Every switched-on camera is tried all the time; a camera
+    sending video gets a picture, the others are not shown (they are under
+    "Waiting" in the settings bar, with what they last said, Retry, Switch
+    on / off). When a feed starts or stops the pictures re-arrange.
+  * Pin a picture (its Pin button, or double-click): it fills the window and
+    the others shrink into the bottom-right corner, over it. Unpin: back to
+    the gallery.
+  * Settings appear on hover: each picture's Pin / Photo / Rec / Off when the
+    mouse is on it; the screen's bar (layout, spacing, Photo all, Record
+    all, Waiting, Set up cameras) at the top while the mouse moves.
+  * Layout: Auto grid (the biggest pictures the window allows), 1 large with
+    the others in the corner, 1 / 2 / 3 columns, one row; spacing Tight /
+    Normal / Wide. Files go to camera_captures/swarm/ next to this file.
   * Closing the window stops every stream (the radio bandwidth is given
     back, recordings are saved); opening it starts them again.
   * Settings (cameras, layout, spacing) are kept in swarm_cameras.json next
@@ -34,11 +39,11 @@ import math
 import os
 import time
 
-from PyQt6.QtCore import QObject, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMainWindow, QPushButton, QScrollArea, QTableWidget, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMenu, QPushButton, QTableWidget, QVBoxLayout,
     QWidget)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,10 +57,10 @@ MT11_RTSP = "rtsp://{ip}:8554/video1"
 # at 192.168.1.2N. Change in Set up cameras... to whatever the pods use.
 DEFAULT_IPS = [f"192.168.1.{20 + i}" for i in range(1, MIN_CAMERAS + 1)]
 
-LAYOUTS = [("auto", "Auto grid"), ("focus", "1 large + others"), ("cols1", "1 column"),
+LAYOUTS = [("auto", "Auto grid"), ("focus", "1 large, others in corner"), ("cols1", "1 column"),
            ("cols2", "2 columns"), ("cols3", "3 columns"), ("row", "One row")]
 GAPS = [("tight", "Tight", 2), ("normal", "Normal", 6), ("wide", "Wide", 14)]
-HEADER_H = 28              # a tile's title bar
+HEADER_H = 0               # the pictures have no title bar (name and controls lie over them)
 VIDEO_ASPECT = 16 / 9
 
 RETRY_S = 5.0              # a camera that failed or dropped is tried again after this
@@ -118,7 +123,8 @@ def save_config(cfg, path=None):
 
 def layout_rects(n, W, H, mode="auto", gap=6):
     """Where n pictures go in a W x H area: a list of (x, y, w, h), in order.
-    In 'focus' the first one is the large one."""
+    In 'focus' the first one is the large one; the others lie over it, in
+    the bottom-right corner."""
     if n <= 0 or W <= 0 or H <= 0:
         return []
     if n == 1:
@@ -151,16 +157,18 @@ def layout_rects(n, W, H, mode="auto", gap=6):
     if mode in ("cols1", "cols2", "cols3"):
         return grid(min(n, int(mode[-1])))
     if mode == "focus":
-        k = n - 1
-        if W >= 1.2 * H:                                    # others in a column at the right
-            side_cols = 1 if k <= 4 else 2
-            side_w = round(W * (0.26 if side_cols == 1 else 0.36))
-            big = (0, 0, W - side_w - gap, H)
-            return [big] + grid(side_cols, W - side_w, 0, side_w, H, k)
-        strip_rows = 1 if k <= 4 else 2                     # narrow window: a strip below
-        strip_h = round(H * (0.26 if strip_rows == 1 else 0.36))
-        big = (0, 0, W, H - strip_h - gap)
-        return [big] + grid(math.ceil(k / strip_rows), 0, H - strip_h, W, strip_h, k)
+        # As in a video call: the pinned picture fills the area and the
+        # others are small pictures stacked up from the bottom-right corner,
+        # over it (a second column to their left if they do not fit).
+        tw = max(160, min(320, round(W * 0.2)))
+        th = round(tw / VIDEO_ASPECT)
+        m = max(gap, 10)
+        per_col = max(1, int((H - m) // (th + gap)))
+        out = [(0, 0, W, H)]
+        for i in range(n - 1):
+            c, r = divmod(i, per_col)
+            out.append((W - m - tw - c * (tw + gap), H - m - th - r * (th + gap), tw, th))
+        return out
     best = max(range(1, n + 1), key=score)                  # auto
     return grid(best)
 
@@ -311,13 +319,16 @@ def _retire(th):
 
 
 # ------------------------------------------------------------------- tiles
+OVERLAY_BG = "rgba(16,14,13,190)"
+
+
 class VideoView(QWidget):
-    double_clicked = pyqtSignal()
+    """Paints the newest frame, letterboxed, on black."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.image = None
-        self.setMinimumSize(60, 34)
+        self.setMouseTracking(True)
 
     def set_image(self, img):
         self.image = img
@@ -334,131 +345,88 @@ class VideoView(QWidget):
             p.drawImage(QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h), self.image)
         p.end()
 
-    def mouseDoubleClickEvent(self, _event):
-        self.double_clicked.emit()
-
 
 class CamTile(QFrame):
-    """A live camera in the grid: title bar + picture."""
+    """One live camera: the picture fills the tile. Its name sits at the
+    bottom left (as in a video call); its controls appear on hover."""
 
     def __init__(self, slot, win):
         super().__init__(win.grid)
         g = win.g
         self.slot, self.win = slot, win
         self.setObjectName("camtile")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(1, 1, 1, 1)
-        lay.setSpacing(0)
-        bar = QFrame()
-        bar.setFixedHeight(HEADER_H)
-        bar.setObjectName("cambar")
-        h = QHBoxLayout(bar)
-        h.setContentsMargins(8, 0, 4, 0)
-        h.setSpacing(6)
-        self.dot = QLabel()
-        self.dot.setFixedSize(10, 10)
-        self.title = QLabel()
-        self.title.setStyleSheet(f"color:{g.TEXT}; font-weight:bold; font-size:12px;")
-        self.info = QLabel()
-        self.info.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-        h.addWidget(self.dot)
-        h.addWidget(self.title)
-        h.addWidget(self.info, stretch=1)
+        self.setMouseTracking(True)
+        self.view = VideoView(self)
+        self.tag = QLabel(self)                      # name, drone, REC - always shown
+        self.tag.setStyleSheet(f"background:{OVERLAY_BG}; color:{g.TEXT}; font-size:12px;"
+                               f" border-radius:4px; padding:2px 7px;")
+        self.controls = QFrame(self)                 # shown on hover
+        self.controls.setStyleSheet(f"QFrame {{ background:{OVERLAY_BG}; border-radius:5px; }}")
+        h = QHBoxLayout(self.controls)
+        h.setContentsMargins(4, 3, 4, 3)
+        h.setSpacing(4)
+        self.pin_btn = win.small_button("Pin", lambda: win.toggle_pin(slot),
+                                        "Make this the big picture (the others go to the corner)")
         self.photo_btn = win.small_button("Photo", lambda: win.photo(slot), "Save a photo from this camera")
         self.rec_btn = win.small_button("Rec", lambda: win.toggle_record(slot), "Record this camera")
-        self.big_btn = win.small_button("⤢", lambda: win.make_large(slot), "Make this the large picture")
-        for b in (self.photo_btn, self.rec_btn, self.big_btn):
+        self.off_btn = win.small_button("Off", lambda: win.set_enabled(slot, False),
+                                        "Switch this camera off (switch it on again from Waiting)")
+        for b in (self.pin_btn, self.photo_btn, self.rec_btn, self.off_btn):
             h.addWidget(b)
-        self.view = VideoView()
-        self.view.double_clicked.connect(lambda: win.make_large(slot))
-        lay.addWidget(bar)
-        lay.addWidget(self.view, stretch=1)
+        self.controls.hide()
         self.refresh()
+
+    def enterEvent(self, event):
+        self.controls.show()
+        self.controls.raise_()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.controls.hide()
+        super().leaveEvent(event)
+
+    def mouseDoubleClickEvent(self, _event):
+        self.win.toggle_pin(self.slot)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.view.setGeometry(2, 2, self.width() - 4, self.height() - 4)   # the border shows
+        self.tag.adjustSize()
+        self.tag.move(8, self.height() - self.tag.height() - 8)
+        self.controls.adjustSize()
+        self.controls.move(self.width() - self.controls.width() - 6, 6)
+        small = self.width() < 280
+        for b in (self.photo_btn, self.rec_btn, self.off_btn):
+            b.setVisible(not small)
 
     def refresh(self):
         g, s = self.win.g, self.slot
         color = self.win.drone_color(s.cfg.get("drone")) or g.HIT_GOLD
-        self.dot.setStyleSheet(f"background:{color}; border-radius:5px;")
-        edge = g.HIT_RED if s.recording else (color if self.win.is_large(s) else g.PANEL_EDGE)
-        self.setStyleSheet(f"QFrame#camtile {{ background:#000; border:1px solid {edge}; border-radius:4px; }}"
-                           f"QFrame#cambar {{ background:{g.PANEL}; border:none; }}"
-                           f"QFrame#cambar QLabel {{ background:transparent; border:none; }}")
-        self.title.setText(s.cfg.get("name", ""))
-        parts = []
+        focus = self.win.current_mode() == "focus"
+        pinned = focus and self.win.pinned is s
+        corner = focus and not pinned and self.win.is_corner(s)
+        edge = (g.HIT_RED if s.recording else color if pinned
+                else "rgba(255,255,255,150)" if corner else "#000")
+        self.setStyleSheet(f"QFrame#camtile {{ background:#000; border:2px solid {edge}; border-radius:6px; }}")
+        parts = [f"<span style='color:{color}'>●</span> <b>{s.cfg.get('name', '')}</b>"]
         drone = self.win.drone_text(s.cfg.get("drone"))
         if drone:
             parts.append(drone)
-        if s.fps:
-            parts.append(f"{s.fps:.0f} fps")
         if s.recording:
-            parts.append("● REC")
-        self.info.setText("  ·  ".join(parts))
+            parts.append(f"<span style='color:{g.HIT_RED}'>● REC</span>")
+        self.tag.setText("  ·  ".join(parts))
+        self.tag.adjustSize()
+        self.tag.move(8, self.height() - self.tag.height() - 8)
+        self.pin_btn.setText("Unpin" if pinned else "Pin")
         self.rec_btn.setText("Stop" if s.recording else "Rec")
         self.view.set_image(s.image)
-
-
-class SideItem(QFrame):
-    """A camera with no picture: listed at the side."""
-
-    def __init__(self, slot, win):
-        super().__init__()
-        g = win.g
-        self.slot, self.win = slot, win
-        self.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE};"
-                           f" border-radius:5px; }} QLabel {{ border:none; background:transparent; }}")
-        v = QVBoxLayout(self)
-        v.setContentsMargins(8, 6, 8, 6)
-        v.setSpacing(2)
-        top = QHBoxLayout()
-        self.dot = QLabel()
-        self.dot.setFixedSize(10, 10)
-        self.title = QLabel()
-        self.title.setStyleSheet(f"color:{g.TEXT}; font-weight:bold; font-size:12px;")
-        self.state = QLabel()
-        top.addWidget(self.dot)
-        top.addWidget(self.title, stretch=1)
-        top.addWidget(self.state)
-        v.addLayout(top)
-        self.addr = QLabel()
-        self.addr.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-        self.addr.setWordWrap(True)
-        self.msg = QLabel()
-        self.msg.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-        self.msg.setWordWrap(True)
-        v.addWidget(self.addr)
-        v.addWidget(self.msg)
-        row = QHBoxLayout()
-        self.retry_btn = win.small_button("Retry now", slot.retry_now, "Try this camera again now")
-        self.onoff = win.small_button("Switch off", lambda: win.set_enabled(slot, not slot.cfg.get("enabled")),
-                                      "Stop trying this camera / try it again")
-        row.addWidget(self.retry_btn)
-        row.addWidget(self.onoff)
-        row.addStretch()
-        v.addLayout(row)
-        self.refresh()
-
-    def refresh(self):
-        g, s = self.win.g, self.slot
-        color = self.win.drone_color(s.cfg.get("drone")) or g.HIT_GOLD
-        self.dot.setStyleSheet(f"background:{color}; border-radius:5px;")
-        self.title.setText(s.cfg.get("name", ""))
-        col = {"connecting": g.HIT_GOLD, "no feed": "#E2463F"}.get(s.state, g.TEXT_MUTED)
-        self.state.setText(s.state.upper())
-        self.state.setStyleSheet(f"color:{col}; font-size:10px; font-weight:bold;")
-        spec = resolve_address(s.cfg.get("address"))
-        drone = self.win.drone_text(s.cfg.get("drone"))
-        self.addr.setText((spec["value"] if spec else "no address") + (f"  ·  {drone}" if drone else ""))
-        self.msg.setText(s.message[:160])
-        self.msg.setVisible(bool(s.message))
-        on = bool(s.cfg.get("enabled"))
-        self.retry_btn.setVisible(on)
-        self.onoff.setText("Switch off" if on else "Switch on")
 
 
 class CamGrid(QWidget):
     def __init__(self, win):
         super().__init__()
         self.win = win
+        self.setMouseTracking(True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -566,6 +534,11 @@ class CamSetupDialog(QDialog):
 
 # ------------------------------------------------------------------ window
 class SwarmCamWindow(QMainWindow):
+    """Only the pictures fill the window. The screen's own settings sit in a
+    bar that appears at the top while the mouse moves, and hides again."""
+
+    BAR_HIDE_S = 2.5
+
     def __init__(self, swarm_window, thread_factory=None, config_path=None):
         super().__init__()
         self.sw = swarm_window
@@ -578,17 +551,20 @@ class SwarmCamWindow(QMainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         g.fit_to_screen(self, 1500, 900, ref=swarm_window)
         self.setStyleSheet(g.dark_window_css())
+        self.setMouseTracking(True)
         self._force_close = False
         self.cfg = load_config(self.config_path)
+        if self.cfg["layout"] == "focus":
+            self.cfg["layout"] = "auto"          # pinning is per session
         self.slots = []
         self.tiles = {}
-        self.side_items = {}
-        self.large = None              # the slot shown large in '1 large + others'
+        self.pinned = None
+        self._last_move = 0.0
         self._build()
         self._make_slots()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
-        self.timer.start(1000)
+        self.timer.start(250)
 
     # ---------------------------------------------------------------- build
     def small_button(self, text, handler, tip=""):
@@ -604,105 +580,69 @@ class SwarmCamWindow(QMainWindow):
 
     def _build(self):
         g = self.g
-        root = QWidget()
-        v = QVBoxLayout(root)
-        v.setContentsMargins(10, 8, 10, 10)
-        v.setSpacing(8)
-        bar = QFrame()
-        bar.setStyleSheet(f"QFrame {{ background:{g.PANEL}; border:1px solid {g.PANEL_EDGE}; border-radius:6px; }}"
-                          f" QLabel {{ border:none; }}")
-        h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 6, 10, 6)
+        self.grid = CamGrid(self)
+        self.grid.setStyleSheet("background:#000;")
+        self.setCentralWidget(self.grid)
+        self.empty = QLabel("", self.grid)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setWordWrap(True)
+        self.empty.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:14px; background:transparent;")
+        # the settings bar, over the pictures
+        self.bar = QFrame(self.grid)
+        self.bar.setObjectName("cambarbar")
+        self.bar.setStyleSheet(f"QFrame#cambarbar {{ background:{OVERLAY_BG}; border:1px solid {g.PANEL_EDGE};"
+                               f" border-radius:8px; }} QLabel {{ background:transparent; border:none; }}")
+        h = QHBoxLayout(self.bar)
+        h.setContentsMargins(10, 5, 10, 5)
         h.setSpacing(8)
-        t = QLabel("CAMERAS")
-        t.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
-        h.addWidget(t)
-        lab = QLabel("Layout")
-        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-        h.addWidget(lab)
+        self.count = QLabel("")
+        self.count.setStyleSheet(f"color:{g.TEXT}; font-size:12px; font-weight:bold;")
+        h.addWidget(self.count)
         self.layout_combo = QComboBox()
         for key, name in LAYOUTS:
             self.layout_combo.addItem(name, key)
         self.layout_combo.setStyleSheet(self.sw.main_app._combo_style())
-        self.layout_combo.setFixedWidth(160)
+        self.layout_combo.setFixedWidth(170)
+        self.layout_combo.setToolTip("How the pictures are arranged")
         self.layout_combo.setCurrentIndex(max(0, self.layout_combo.findData(self.cfg["layout"])))
         self.layout_combo.currentIndexChanged.connect(self._on_layout)
         h.addWidget(self.layout_combo)
-        lab = QLabel("Spacing")
-        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
-        h.addWidget(lab)
         self.gap_combo = QComboBox()
         for key, name, _px in GAPS:
-            self.gap_combo.addItem(name, key)
+            self.gap_combo.addItem(f"Spacing: {name}", key)
         self.gap_combo.setStyleSheet(self.sw.main_app._combo_style())
-        self.gap_combo.setFixedWidth(100)
+        self.gap_combo.setFixedWidth(140)
         self.gap_combo.setCurrentIndex(max(0, self.gap_combo.findData(self.cfg["gap"])))
         self.gap_combo.currentIndexChanged.connect(self._on_layout)
         h.addWidget(self.gap_combo)
-        h.addSpacing(10)
         self.photo_all_btn = self.small_button("Photo all", self.photo_all, "A photo from every live camera")
         self.rec_all_btn = self.small_button("Record all", self.toggle_record_all,
                                              "Start / stop recording every live camera")
+        self.waiting_btn = self.small_button("Waiting", self._show_waiting,
+                                             "Cameras without video: retry, switch on or off")
         self.setup_btn = self.small_button("Set up cameras…", self.open_setup,
                                            "Names, addresses and drones of the cameras")
-        for b in (self.photo_all_btn, self.rec_all_btn, self.setup_btn):
+        for b in (self.photo_all_btn, self.rec_all_btn, self.waiting_btn, self.setup_btn):
             h.addWidget(b)
-        h.addStretch()
-        self.count = QLabel("")
-        self.count.setStyleSheet(f"color:{g.TEXT}; font-size:12px; font-weight:bold;")
-        h.addWidget(self.count)
-        v.addWidget(bar)
-
-        body = QHBoxLayout()
-        body.setSpacing(8)
-        self.grid = CamGrid(self)
-        self.empty = QLabel("No camera is sending video yet.\n\nCameras that are being tried are listed "
-                            "on the right; each appears here as soon as its video arrives.\n"
-                            "Set up cameras… sets their addresses.", self.grid)
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setWordWrap(True)
-        self.empty.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:13px;")
-        body.addWidget(self.grid, stretch=1)
-        side = QFrame()
-        side.setFixedWidth(270)
-        sv = QVBoxLayout(side)
-        sv.setContentsMargins(0, 0, 0, 0)
-        sv.setSpacing(6)
-        self.side_title = QLabel("WAITING FOR VIDEO")
-        self.side_title.setStyleSheet(f"color:{g.HIT_RED}; font-size:10px; font-weight:bold; letter-spacing:1px;")
-        sv.addWidget(self.side_title)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(f"QScrollArea {{ background:{g.BG}; border:none; }}")
-        holder = QWidget()
-        self.side_lay = QVBoxLayout(holder)
-        self.side_lay.setContentsMargins(0, 0, 4, 0)
-        self.side_lay.setSpacing(6)
-        self.side_lay.addStretch()
-        scroll.setWidget(holder)
-        sv.addWidget(scroll, stretch=1)
-        self.side = side
-        body.addWidget(side)
-        v.addLayout(body, stretch=1)
-        self.setCentralWidget(root)
+        self.waiting_menu = QMenu(self)
+        self.bar.hide()
 
     # ---------------------------------------------------------------- slots
     def _make_slots(self):
         for s in self.slots:
             s.stop()
             s.deleteLater()
-        for w in list(self.tiles.values()) + list(self.side_items.values()):
+        for w in self.tiles.values():
             w.setParent(None)
             w.deleteLater()
-        self.tiles, self.side_items = {}, {}
+        self.tiles = {}
         self.slots = []
         for cam in self.cfg["cameras"]:
             s = CamSlot(cam, self.factory, self)
             s.changed.connect(lambda s=s: self._on_slot(s))
             self.slots.append(s)
-        if self.large not in self.slots:
-            self.large = None
+        if self.pinned not in self.slots:
+            self.pinned = None
         self._sync()
 
     def start_all(self):
@@ -715,91 +655,166 @@ class SwarmCamWindow(QMainWindow):
             s.stop()
 
     def _on_slot(self, slot):
-        live = slot.state == "live"
-        if live != (slot in self.tiles) or (not live) != (slot in self.side_items):
+        if (slot.state == "live") != (slot in self.tiles):
             self._sync()
-        elif live:
+        elif slot in self.tiles:
             self.tiles[slot].refresh()
         else:
-            self.side_items[slot].refresh()
+            self._update_bar()
 
     def live_slots(self):
         return [s for s in self.slots if s.state == "live"]
 
+    def waiting_slots(self):
+        return [s for s in self.slots if s.state != "live"]
+
     def _sync(self):
-        """Put each camera where it belongs: grid (live) or side list."""
+        """A picture for every camera sending video, nothing for the rest."""
         for s in self.slots:
-            if s.state == "live":
-                if s in self.side_items:
-                    w = self.side_items.pop(s)
-                    w.setParent(None)
-                    w.deleteLater()
-                if s not in self.tiles:
-                    tile = CamTile(s, self)
-                    tile.show()
-                    self.tiles[s] = tile
-            else:
-                if s in self.tiles:
-                    w = self.tiles.pop(s)
-                    w.setParent(None)
-                    w.deleteLater()
-                if s not in self.side_items:
-                    item = SideItem(s, self)
-                    self.side_lay.insertWidget(self.side_lay.count() - 1, item)
-                    self.side_items[s] = item
-        # side list in camera order
-        for i, s in enumerate(x for x in self.slots if x in self.side_items):
-            self.side_lay.removeWidget(self.side_items[s])
-            self.side_lay.insertWidget(i, self.side_items[s])
-        n_live, n_on = len(self.tiles), sum(1 for s in self.slots if s.cfg.get("enabled"))
-        self.count.setText(f"{n_live} of {len(self.slots)} cameras live" +
-                           ("" if n_on == len(self.slots) else f"  ·  {len(self.slots) - n_on} off"))
-        self.side_title.setText(f"WAITING FOR VIDEO ({len(self.side_items)})" if self.side_items
-                                else "WAITING FOR VIDEO (none)")
-        self.side.setVisible(bool(self.side_items))
-        self.rec_all_btn.setText("Stop all rec" if any(s.recording for s in self.slots) else "Record all")
+            if s.state == "live" and s not in self.tiles:
+                tile = CamTile(s, self)
+                tile.show()
+                self.tiles[s] = tile
+            elif s.state != "live" and s in self.tiles:
+                w = self.tiles.pop(s)
+                w.setParent(None)
+                w.deleteLater()
+        if self.pinned is not None and self.pinned not in self.tiles and self.current_mode() == "focus":
+            # the pinned camera lost its video: back to the gallery
+            self.pinned = None
+            self._set_mode(self.cfg.get("layout", "auto") if self.cfg.get("layout") != "focus" else "auto")
+        self._update_bar()
         self.arrange()
 
-    # --------------------------------------------------------------- layout
-    def current_layout(self):
-        return self.layout_combo.currentData(), dict((k, px) for k, _, px in GAPS)[self.gap_combo.currentData()]
+    def _update_bar(self):
+        n_live = len(self.tiles)
+        waiting = self.waiting_slots()
+        off = sum(1 for s in self.slots if not s.cfg.get("enabled"))
+        self.count.setText(f"{n_live} of {len(self.slots)} cameras live")
+        self.waiting_btn.setText(f"Waiting ({len(waiting)}) ▾" if waiting else "Waiting (0)")
+        self.waiting_btn.setToolTip("\n".join(f"{s.cfg['name']}: {s.state}"
+                                              + (f" - {s.message}" if s.message else "")
+                                              for s in waiting) or "Every camera is live")
+        self.rec_all_btn.setText("Stop all rec" if any(s.recording for s in self.slots) else "Record all")
+        tried = len(self.slots) - off
+        self.empty.setText("No camera is sending video yet.\n\n"
+                           f"{tried} camera{'' if tried == 1 else 's'} being tried"
+                           + (f", {off} switched off" if off else "")
+                           + ". Each appears here as soon as its video arrives.\n"
+                           "Move the mouse to see the settings.")
 
-    def is_large(self, slot):
-        mode, _ = self.current_layout()
+    def _show_waiting(self):
+        m = self.waiting_menu
+        m.clear()
+        waiting = self.waiting_slots()
+        if not waiting:
+            m.addAction("Every camera is live").setEnabled(False)
+        for s in waiting:
+            sub = m.addMenu(f"{s.cfg['name']}  ·  {s.state.upper()}")
+            spec = resolve_address(s.cfg.get("address"))
+            sub.addAction(spec["value"] if spec else "no address").setEnabled(False)
+            if s.message:
+                sub.addAction(s.message[:90]).setEnabled(False)
+            sub.addSeparator()
+            if s.cfg.get("enabled"):
+                sub.addAction("Retry now", s.retry_now)
+                sub.addAction("Switch off", lambda s=s: self.set_enabled(s, False))
+            else:
+                sub.addAction("Switch on", lambda s=s: self.set_enabled(s, True))
+        m.popup(self.waiting_btn.mapToGlobal(self.waiting_btn.rect().bottomLeft()))
+
+    # --------------------------------------------------------------- layout
+    def current_mode(self):
+        return self.layout_combo.currentData()
+
+    def current_layout(self):
+        return self.current_mode(), dict((k, px) for k, _, px in GAPS)[self.gap_combo.currentData()]
+
+    def _set_mode(self, mode):
+        self.layout_combo.blockSignals(True)
+        self.layout_combo.setCurrentIndex(self.layout_combo.findData(mode))
+        self.layout_combo.blockSignals(False)
+
+    def is_corner(self, slot):
         order = self._order()
-        return mode == "focus" and len(order) > 1 and order[0] is slot
+        return self.current_mode() == "focus" and slot in order[1:]
 
     def _order(self):
         live = [s for s in self.slots if s in self.tiles]
-        mode, _ = self.current_layout()
-        if mode == "focus" and self.large in live:
-            live.remove(self.large)
-            live.insert(0, self.large)
+        if self.current_mode() == "focus" and live:
+            big = self.pinned if self.pinned in live else live[0]
+            live.remove(big)
+            live.insert(0, big)
         return live
 
     def arrange(self):
         order = self._order()
         mode, gap = self.current_layout()
-        W, H = self.grid.width(), self.grid.height()
+        pad = gap if mode != "focus" else 0
+        W, H = self.grid.width() - 2 * pad, self.grid.height() - 2 * pad
         rects = layout_rects(len(order), W, H, mode, gap)
         for s, (x, y, w, h) in zip(order, rects):
             tile = self.tiles[s]
-            tile.setGeometry(x, y, w, h)
+            tile.setGeometry(x + pad, y + pad, w, h)
             tile.refresh()
-        self.empty.setGeometry(0, 0, W, H)
+        if mode == "focus":                          # the corner pictures over the big one
+            for s in order[1:]:
+                self.tiles[s].raise_()
+        self.empty.setGeometry(0, 0, self.grid.width(), self.grid.height())
         self.empty.setVisible(not order)
+        self._place_bar()
+
+    def _place_bar(self):
+        self.bar.adjustSize()
+        self.bar.move(max(0, (self.grid.width() - self.bar.width()) // 2), 8)
+        self.bar.raise_()
 
     def _on_layout(self):
-        self.cfg["layout"] = self.layout_combo.currentData()
+        mode = self.current_mode()
+        if mode != "focus":
+            self.cfg["layout"] = mode
+            self.pinned = None
         self.cfg["gap"] = self.gap_combo.currentData()
         save_config(self.cfg, self.config_path)
         self.arrange()
 
-    def make_large(self, slot):
-        self.large = slot
-        if self.layout_combo.currentData() != "focus":
-            self.layout_combo.setCurrentIndex(self.layout_combo.findData("focus"))
+    def toggle_pin(self, slot):
+        """Pin: this picture big, the others small in the bottom-right
+        corner. Unpin (or pin the pinned one again): back to the gallery."""
+        if self.pinned is slot and self.current_mode() == "focus":
+            self.pinned = None
+            self._set_mode(self.cfg.get("layout", "auto"))
+        else:
+            self.pinned = slot
+            self._set_mode("focus")
         self.arrange()
+
+    def make_large(self, slot):
+        if not (self.pinned is slot and self.current_mode() == "focus"):
+            self.toggle_pin(slot)
+
+    # ------------------------------------------------------------- the bar
+    def poke(self):
+        """The mouse moved: show the settings bar for a while."""
+        self._last_move = time.time()
+        if not self.bar.isVisible():
+            self.bar.show()
+            self._place_bar()
+
+    def _bar_tick(self, now):
+        if not self.bar.isVisible():
+            return
+        busy = (self.bar.underMouse() or QApplication.activePopupWidget() is not None
+                or self.waiting_menu.isVisible())
+        if busy:
+            self._last_move = now
+        elif now - self._last_move > self.BAR_HIDE_S:
+            self.bar.hide()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.MouseMove and isinstance(obj, QWidget) and obj.window() is self:
+            self.poke()
+        return False
 
     # --------------------------------------------------------------- capture
     def photo(self, slot):
@@ -807,7 +822,7 @@ class SwarmCamWindow(QMainWindow):
 
     def toggle_record(self, slot):
         slot.set_recording(not slot.recording)
-        self._sync()
+        self._update_bar()
 
     def photo_all(self):
         for s in self.live_slots():
@@ -817,7 +832,7 @@ class SwarmCamWindow(QMainWindow):
         on = not any(s.recording for s in self.slots)
         for s in self.live_slots():
             s.set_recording(on)
-        self._sync()
+        self._update_bar()
 
     def set_enabled(self, slot, on):
         slot.cfg["enabled"] = bool(on)
@@ -847,7 +862,6 @@ class SwarmCamWindow(QMainWindow):
     def drone_text(self, sysid):
         if not sysid:
             return ""
-        v = None
         try:
             v = self.sw._vehicle(int(sysid))
         except Exception:
@@ -864,21 +878,29 @@ class SwarmCamWindow(QMainWindow):
     # ----------------------------------------------------------------- time
     def _tick(self):
         now = time.time()
+        self._bar_tick(now)
+        if now - getattr(self, "_slow_t", 0) < 1.0:
+            return
+        self._slow_t = now
         for s in self.slots:
             s.tick(now)
         for tile in self.tiles.values():
             tile.refresh()
+        self._update_bar()
 
     # ------------------------------------------------------------ show/hide
     def showEvent(self, event):
         super().showEvent(event)
+        QApplication.instance().installEventFilter(self)
         self.start_all()
+        self.poke()
         QTimer.singleShot(0, self.arrange)
 
     def closeEvent(self, event):
         # Closing stops every stream: the radio bandwidth is given back and
         # recordings are saved. Opening the window starts them again.
         self.stop_all()
+        QApplication.instance().removeEventFilter(self)
         if self._force_close:
             self.timer.stop()
             event.accept()
@@ -889,4 +911,3 @@ class SwarmCamWindow(QMainWindow):
     def shutdown(self):
         self._force_close = True
         self.close()
-

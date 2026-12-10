@@ -6,20 +6,22 @@ test says so), plus one real video file decoded by the GCS's own
 CameraThread.
 
   1. 'Cams' at the top of the Swarm window opens the camera screen;
-  2. five cameras by default, all tried; none live: every one listed at the
-     side, the grid says so;
-  3. cameras 2 and 4 start sending: they move into the grid side by side,
-     the side list keeps the other three; camera 1 joins: three pictures,
+  2. only the pictures fill the window (no side column, no fixed toolbar);
+     five cameras by default, all tried; none live: no picture, all under
+     'Waiting';
+  3. cameras 2 and 4 start sending: two pictures; camera 1 joins: three,
      re-arranged;
-  4. camera 2 stops: its picture leaves the grid after a few seconds, it is
-     listed at the side again, retried by itself, and comes back;
-  5. every layout (Auto grid, 1 large + others, 1/2/3 columns, one row) and
-     every spacing: pictures inside the grid, never overlapping; the large
-     picture is the one asked for; wider spacing = wider gaps;
+  4. camera 2 stops: its picture goes after a few seconds, it is under
+     'Waiting', retried by itself, and comes back;
+  5. every gallery layout and spacing: pictures inside the window, never
+     overlapping; Pin: that picture fills the window, the others small in
+     the bottom-right corner over it; Unpin: gallery again; hover shows a
+     picture's controls; the settings bar appears when the mouse moves and
+     hides again; 'Waiting' lists the cameras without video;
   6. Set up cameras: a sixth camera added and a drone given; kept in the
      settings file and read back;
   7. Photo, Record, Photo all, Record all reach the camera threads;
-  8. Switch off: the camera is no longer tried;
+  8. 'Off' on a picture: the camera is no longer tried;
   9. closing the window stops every stream; opening it starts them again;
  10. a real video file through CameraThread appears in the grid;
  11. screenshots at 1280 x 720.
@@ -169,20 +171,24 @@ def main():
     check("2. five cameras by default, all being tried", len(cw.slots) == 5
           and all(s.state in ("connecting", "no feed") and s.cfg["enabled"] for s in cw.slots),
           [s.state for s in cw.slots])
-    check("2. none live: all five at the side, the grid says no video yet",
-          len(cw.side_items) == 5 and not cw.tiles and cw.empty.isVisible(), cw.count.text())
+    check("2. only the pictures fill the window: no side column, no fixed toolbar",
+          cw.centralWidget() is cw.grid and not hasattr(cw, "side_items")
+          and cw.bar.parent() is cw.grid, type(cw.centralWidget()).__name__)
+    check("2. none live: no picture, the screen says so, all five under 'Waiting'",
+          len(cw.waiting_slots()) == 5 and not cw.tiles and cw.empty.isVisible()
+          and "Waiting (5)" in cw.waiting_btn.text(), cw.waiting_btn.text())
     cw.grab().save(os.path.join(OUT, "01_waiting.png"))
     # 3 -----------------------------------------------------------------
     LIVE.update({urls[1], urls[3]})
     ok = wait_for(lambda: len(cw.tiles) == 2, 5)
     good, rs = rects_ok(cw)
-    check("3. cameras 2 and 4 send: two pictures in the grid, three at the side",
-          ok and len(cw.side_items) == 3 and good, (cw.count.text(), rs))
+    check("3. cameras 2 and 4 send: two pictures fill the window, three still waiting",
+          ok and len(cw.waiting_slots()) == 3 and good, (cw.count.text(), rs))
     def video_area(r):
         w, h = r[2], r[3] - swarm_cams.HEADER_H
         vw = min(w, h * swarm_cams.VIDEO_ASPECT)
         return vw * vw / swarm_cams.VIDEO_ASPECT
-    W, H = cw.grid.width(), cw.grid.height()
+    W, H = cw.grid.width() - 12, cw.grid.height() - 12          # the screen keeps a 6 px border
     alts = {m: video_area(swarm_cams.layout_rects(2, W, H, m, 6)[0]) for m in ("cols1", "row")}
     check("3. Auto picks the arrangement with the biggest pictures",
           len(rs) == 2 and video_area(rs[0]) >= max(alts.values()) - 1,
@@ -196,8 +202,8 @@ def main():
     # 4 -----------------------------------------------------------------
     LIVE.discard(urls[1])
     ok = wait_for(lambda: cw.slots[1] not in cw.tiles, 5)
-    check("4. camera 2 stops: its picture leaves the grid, listed at the side",
-          ok and cw.slots[1] in cw.side_items and len(cw.tiles) == 2, cw.slots[1].state)
+    check("4. camera 2 stops: its picture goes, the others re-arrange, it is under 'Waiting'",
+          ok and cw.slots[1] in cw.waiting_slots() and len(cw.tiles) == 2, cw.slots[1].state)
     n_before = sum(1 for t in THREADS if t.spec["value"] == urls[1])
     LIVE.add(urls[1])
     ok = wait_for(lambda: cw.slots[1] in cw.tiles, 8)
@@ -209,22 +215,37 @@ def main():
     wait_for(lambda: len(cw.tiles) == 4, 8)
     res = {}
     for i in range(cw.layout_combo.count()):
+        if cw.layout_combo.itemData(i) == "focus":
+            continue
         cw.layout_combo.setCurrentIndex(i)
         pump(0.2)
         res[cw.layout_combo.currentData()] = rects_ok(cw)
-    check("5. every layout: 4 pictures inside the grid, none overlapping",
+    check("5. every gallery layout: 4 pictures inside the window, none overlapping",
           all(r[0] and len(r[1]) == 4 for r in res.values()), {k: v[0] for k, v in res.items()})
     rows = {k: len({y for _, y, _, _ in v[1]}) for k, v in res.items()}
     cols = {k: len({x for x, _, _, _ in v[1]}) for k, v in res.items()}
     check("5. layouts differ as named: 1 column = 4 rows, 2 columns = 2x2, one row = 1 row",
           rows["cols1"] == 4 and cols["cols2"] == 2 and rows["cols2"] == 2 and rows["row"] == 1,
           (rows, cols))
-    cw.make_large(cw.slots[3])
+    cw.layout_combo.setCurrentIndex(cw.layout_combo.findData("auto"))
+    pump(0.2)
+    cw.tiles[cw.slots[3]].pin_btn.click()
     pump(0.3)
-    biggest = max(cw.tiles.items(), key=lambda kv: kv[1].width() * kv[1].height())[0]
-    check("5. '1 large + others': the camera asked for (Cam 4) is the large picture",
-          cw.layout_combo.currentData() == "focus" and biggest is cw.slots[3], biggest.cfg["name"])
-    cw.grab().save(os.path.join(OUT, "03_focus.png"))
+    W, H = cw.grid.width(), cw.grid.height()
+    big = cw.tiles[cw.slots[3]]
+    others = [t for sl, t in cw.tiles.items() if sl is not cw.slots[3]]
+    in_corner = all(t.x() > W / 2 and t.y() > H / 3 and t.x() + t.width() <= W
+                    and t.y() + t.height() <= H for t in others)
+    on_top = all(cw.grid.children().index(t) > cw.grid.children().index(big) for t in others)
+    check("5. Pin Cam 4: it fills the window, the others are small in the bottom-right corner, over it",
+          cw.current_mode() == "focus" and (big.width(), big.height()) == (W, H) and in_corner and on_top
+          and all(t.width() < W / 3 for t in others),
+          [(t.slot.cfg["name"], t.x(), t.y(), t.width(), t.height()) for t in [big] + others])
+    cw.grab().save(os.path.join(OUT, "03_pinned.png"))
+    cw.tiles[cw.slots[3]].pin_btn.click()
+    pump(0.3)
+    check("5. Unpin: back to the gallery", cw.current_mode() == "auto"
+          and rects_ok(cw)[0], cw.current_mode())
     cw.layout_combo.setCurrentIndex(cw.layout_combo.findData("cols2"))
     gaps = {}
     for key in ("tight", "wide"):
@@ -237,6 +258,37 @@ def main():
     cw.gap_combo.setCurrentIndex(cw.gap_combo.findData("normal"))
     pump(0.3)
     cw.grab().save(os.path.join(OUT, "04_auto_four.png"))
+    # hover: a picture's controls, the screen's settings bar
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QEnterEvent, QMouseEvent
+    t0 = cw.tiles[cw.slots[0]]
+    hidden_before = not t0.controls.isVisible()
+    QApplication.sendEvent(t0, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+    pump(0.1)
+    shown = t0.controls.isVisible()
+    cw.grab().save(os.path.join(OUT, "04b_hover.png"))
+    QApplication.sendEvent(t0, QEvent(QEvent.Type.Leave))
+    pump(0.1)
+    check("5. hover on a picture shows its controls (Pin, Photo, Rec, Off); leaving hides them",
+          hidden_before and shown and not t0.controls.isVisible())
+    cw.BAR_HIDE_S = 0.6
+    wait_for(lambda: not cw.bar.isVisible(), 3)
+    hidden = not cw.bar.isVisible()
+    QApplication.sendEvent(t0.view, QMouseEvent(QEvent.Type.MouseMove, QPointF(20, 20), QPointF(20, 20),
+                                                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+                                                Qt.KeyboardModifier.NoModifier))
+    pump(0.1)
+    shown = cw.bar.isVisible() and cw.bar.y() < 20
+    cw.grab().save(os.path.join(OUT, "04c_settings_bar.png"))
+    gone = wait_for(lambda: not cw.bar.isVisible(), 3)
+    check("5. the settings bar hides by itself, appears at the top when the mouse moves, hides again",
+          hidden and shown and gone)
+    cw._show_waiting()
+    pump(0.2)
+    n_menu = len([a for a in cw.waiting_menu.actions() if a.menu() is not None])
+    cw.waiting_menu.close()
+    check("5. 'Waiting' lists each camera without video, with Retry / Switch off",
+          n_menu == len(cw.waiting_slots()) == 1, cw.waiting_btn.text())
     # 6 -----------------------------------------------------------------
     cams = [dict(s.cfg) for s in cw.slots]
     cams[2]["drone"] = 3
@@ -272,12 +324,13 @@ def main():
     cw.toggle_record_all()
     # 8 -----------------------------------------------------------------
     s4 = cw.slots[4]
-    cw.set_enabled(s4, False)
+    wait_for(lambda: s4 in cw.tiles, 5)
+    cw.tiles[s4].off_btn.click()
     n = len(THREADS)
     pump(2.5)
-    check("8. Switch off: the camera is at the side as OFF and no longer tried",
-          s4.state == "off" and s4 in cw.side_items and not any(t.spec["value"] == urls[4] for t in THREADS[n:]),
-          s4.state)
+    check("8. 'Off' on a picture: it goes, the camera is OFF under 'Waiting' and no longer tried",
+          s4.state == "off" and s4 not in cw.tiles and s4 in cw.waiting_slots()
+          and not any(t.spec["value"] == urls[4] for t in THREADS[n:]), s4.state)
     cw.set_enabled(s4, True)
     # 9 -----------------------------------------------------------------
     pump(0.5)
