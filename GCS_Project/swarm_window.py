@@ -100,6 +100,7 @@ from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           BATT_CRT_CELL_V, BATT_LOW_CELL_V, CELL_CRITICAL_BELOW_V,
                           SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
+import swarm_formation as formation_geo
 
 # Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
 # worked out from the highest voltage seen. Fixed defaults, not settings: the
@@ -1011,6 +1012,8 @@ class SwarmWindow(QMainWindow):
                               tip="RTL_ALT_M, one per drone"))
         lay.addWidget(box)
 
+        lay.addWidget(self._build_formation_box())
+
         box, b = self._section("SWARM READINESS")
         self.ready_table = QTableWidget(0, 5)
         self.ready_table.setHorizontalHeaderLabels(["Drone", "GCS", "FS", "RTL", "Result"])
@@ -1180,6 +1183,7 @@ class SwarmWindow(QMainWindow):
             drones = " and ".join(f"drone {s}" for s in k[1])
             self._log(f"Cleared: {k[0]} alarm, {drones}", "success")
         self._alarm_keys = now_alarms
+        self._formation_tick(snap, alarms)
         if alarms:
             self.alarm_banner.setText("⚠  " + "   •   ".join(a["text"] for a in alarms[:4])
                                       + (f"   (+{len(alarms) - 4} more)" if len(alarms) > 4 else ""))
@@ -1312,6 +1316,153 @@ class SwarmWindow(QMainWindow):
                   + ", ".join(str(s) for s in send), "info")
 
     # =========================================================== parameters
+    # ============================================================ formation
+    def _build_formation_box(self):
+        """Formation flight: the ticked drones follow a leader in a shape,
+        each in ArduCopter's FOLLOW mode (swarm_formation.py). Take off
+        first; RTL ALL / LAND ALL work at any time."""
+        g = self.g
+        box, b = self._section("FORMATION")
+        r = QHBoxLayout()
+        r.setSpacing(4)
+        lab = QLabel("Shape")
+        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        r.addWidget(lab, stretch=1)
+        self.form_shape = SafeCombo()
+        for key, name in formation_geo.SHAPES:
+            self.form_shape.addItem(name, key)
+        self.form_shape.setStyleSheet(self.main_app._combo_style())
+        self.form_shape.setToolTip("Where the followers fly, behind / beside the leader; "
+                                   "the shape turns with the leader's heading")
+        r.addWidget(self.form_shape, stretch=2)
+        lab = QLabel("Leader")
+        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        r.addWidget(lab)
+        self.form_leader = SafeCombo()
+        self.form_leader.addItem("auto", 0)
+        self.form_leader.setStyleSheet(self.main_app._combo_style())
+        self.form_leader.setToolTip("The drone the others follow. auto = the lowest ticked drone. "
+                                    "Fly the leader as usual (Auto mission, Guided, RC).")
+        r.addWidget(self.form_leader, stretch=1)
+        b.addLayout(r)
+        self.form_spacing = self._spin(15, 5, 200, 1, " m")
+        self.form_step = self._spin(5, 0, 50, 1, " m")
+        self._pair(b, "Spacing", self.form_spacing, "height", self.form_step,
+                   "Spacing: distance between neighbours in the shape. Height: each follower "
+                   "this much higher than the one before, above the leader")
+        self.form_relay = QCheckBox("Relay leader position via the GCS")
+        self.form_relay.setChecked(True)
+        self.form_relay.setToolTip("Also send the leader's position to every follower from the GCS. "
+                                   "Off: only what the radios pass drone to drone (DDLmesh)")
+        self.form_relay.setStyleSheet(f"color:{g.TEXT}; font-size:11px;")
+        b.addWidget(self.form_relay)
+        r = QHBoxLayout()
+        self.form_start_btn = self._btn("Start formation", self.start_formation,
+                                        tip="The ticked drones (in the air) follow the leader in this shape")
+        self.form_stop_btn = self._btn("Stop formation", lambda: self.stop_formation("by the operator"),
+                                       kind="warn", tip="Followers BRAKE and hold where they are")
+        r.addWidget(self.form_start_btn)
+        r.addWidget(self.form_stop_btn)
+        b.addLayout(r)
+        self.form_status = QLabel("Not flying. Take off first, then Start formation.")
+        self.form_status.setWordWrap(True)
+        self.form_status.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        b.addWidget(self.form_status)
+        self._form_stopping = False
+        return box
+
+    def _formation_plan(self):
+        """(leader, followers, shape, spacing, step) from the panel, or a reason."""
+        vs = [v for v in self.snap["vehicles"]
+              if self.cards.get(v["sysid"]) and self.cards[v["sysid"]].check.isChecked()]
+        picked = [v["sysid"] for v in vs]
+        leader = self.form_leader.currentData() or (min(picked) if picked else None)
+        if leader is None:
+            return None, "tick the drones to fly in formation (the leader and its followers)"
+        followers = [s for s in picked if s != leader]
+        if not followers:
+            return None, "tick at least one drone besides the leader"
+        return (leader, followers, self.form_shape.currentData(), self.form_spacing.value(),
+                self.form_step.value()), ""
+
+    def start_formation(self):
+        plan, why = self._formation_plan()
+        if plan is None:
+            self._log(f"Formation: {why}", "warning")
+            return
+        leader, followers, shape, spacing, step = plan
+        offs = formation_geo.slots(shape, len(followers), spacing, step)
+        bad = formation_geo.slot_conflicts(offs, self.min_h.value(), self.min_v.value())
+        if bad:
+            self._log(f"Formation not started: two slots closer than the separation limits "
+                      f"({bad[0][2]} m apart, {bad[0][3]} m in height). More spacing or height.", "error")
+            return
+        lines = "\n".join(f"  Drone {f}: {self.thread.engine._slot_text(o)}" for f, o in zip(followers, offs))
+        if QMessageBox.question(
+                self, "Start formation",
+                f"{formation_geo.SHAPE_NAMES[shape]} behind drone {leader}.\n\n{lines}\n\n"
+                "Each follower switches to FOLLOW and holds its place by itself; fly the leader as "
+                f"usual. Tip: {formation_geo.ACCEL_LIMIT_NOTE}.\n\nStart?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._form_stopping = False
+        self._log(f"Starting formation {formation_geo.SHAPE_NAMES[shape]}: leader {leader}, "
+                  f"followers {', '.join(map(str, followers))} ...", "info")
+        self.thread.submit("formation", None, "Start formation", self.thread.engine.formation_start,
+                           leader, followers, shape, spacing, step, self.form_relay.isChecked(),
+                           self.min_h.value(), self.min_v.value())
+
+    def stop_formation(self, why="by the operator"):
+        if not self.thread.engine.formation_active():
+            if why == "by the operator":
+                self._log("No formation is flying", "info")
+            return
+        self._form_stopping = True
+        self.thread.submit("formation", None, "Stop formation", self.thread.engine.formation_stop, why)
+
+    def _formation_tick(self, snap, alarms):
+        """Leader list, status line, and the automatic stops."""
+        ids = [v["sysid"] for v in snap["vehicles"] if v.get("interface") == "copter"]
+        have = [self.form_leader.itemData(i) for i in range(1, self.form_leader.count())]
+        if ids != have:
+            cur = self.form_leader.currentData()
+            self.form_leader.blockSignals(True)
+            while self.form_leader.count() > 1:
+                self.form_leader.removeItem(1)
+            for s in ids:
+                self.form_leader.addItem(f"D{s}", s)
+            self.form_leader.setCurrentIndex(max(0, self.form_leader.findData(cur)))
+            self.form_leader.blockSignals(False)
+        f = snap.get("formation")
+        if f is None:
+            self._form_stopping = False
+            self.form_status.setText("Not flying. Take off first, then Start formation.")
+            return
+        bits = []
+        for s, st in sorted(f["followers"].items()):
+            if not st["following"]:
+                bits.append(f"D{s}: {st['mode'] or '?'}")
+            elif st["error"] is None:
+                bits.append(f"D{s}: -")
+            else:
+                bits.append(f"D{s} {st['error'][0]:.1f} m off")
+        self.form_status.setText(f"{f['name']} · leader D{f['leader']} · " + " · ".join(bits))
+        if self._form_stopping:
+            return
+        lead = self._vehicle(f["leader"]) or {}
+        members = {f["leader"], *f["followers"]}
+        if lead.get("link_state") == "lost":
+            self._log(f"Formation: leader D{f['leader']} LOST - stopping, followers hold", "error")
+            self.stop_formation(f"leader {f['leader']} lost")
+            return
+        for a in alarms:
+            if a["kind"] == "separation" and set(a["sysids"]) & members:
+                pair = " and ".join(f"D{s}" for s in a["sysids"])
+                self._log(f"Formation: separation alarm ({pair}) - stopping, followers hold", "error")
+                self.stop_formation(f"separation alarm {pair}")
+                return
+
     def write_rtl_altitudes(self):
         vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
         if not vs:

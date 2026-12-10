@@ -41,6 +41,7 @@ from pymavlink import mavutil
 
 import mavlink_bridge
 from mcast_link import MulticastLink
+import swarm_formation as formation_geo
 from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
                             describe_heartbeat, expand_takeoff_legs,
                             is_autopilot_heartbeat, vehicle_family)
@@ -389,6 +390,17 @@ class SwarmLink:
         except (ValueError, OSError):    # closed under us, or the disk is full
             self._tlog_fh = None
 
+    def send_raw(self, buf, target=0):
+        """Pass an already-packed MAVLink message on (the formation relay
+        forwards the leader's own position frames, its system ID intact).
+        target: the drone it is for, so a DDL radios link sends it to that
+        drone's radio only."""
+        with self.lock:
+            m = self.master
+            if isinstance(m, MulticastLink):
+                m._target = target
+            m.write(bytes(buf))
+
     def send(self, fn):
         with self.lock:
             # pymavlink's serial write swallows a write error (printing
@@ -528,6 +540,9 @@ class SwarmEngine:
         # IDs a garbled heartbeat was reported for: see _on_heartbeat.
         self._odd_hb = {}
         self._link_req_t = {}                # link id -> last paced stream request
+        # Formation flight: None, or {"leader", "followers": {sysid: offset},
+        # "shape", "spacing", "height_step", "relay", "relayed", "t0"}.
+        self._formation = None
         self._malformed_warned = set()
 
     # ---------------------------------------------------------------- links
@@ -595,7 +610,8 @@ class SwarmEngine:
                           "vehicles": n, "rate": round(lk.rate, 1),
                           "rx_age": (now - lk.last_rx) if lk.last_rx else None,
                           "error": lk.error})
-        return {"vehicles": sorted(vs, key=lambda v: v["sysid"]), "links": links}
+        return {"vehicles": sorted(vs, key=lambda v: v["sysid"]), "links": links,
+                "formation": self._formation_status({v["sysid"]: v for v in vs})}
 
     def events_since(self, seq):
         return [e for e in list(self.events) if e["seq"] > seq]
@@ -666,6 +682,9 @@ class SwarmEngine:
             v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7,
                      alt_rel=msg.relative_alt / 1000.0, alt_amsl=msg.alt / 1000.0,
                      heading=msg.hdg / 100.0 if msg.hdg != 65535 else v.get("heading"))
+            f = self._formation
+            if f and f["relay"] and sid == f["leader"]:
+                self._relay_leader(msg, f)
         elif t == "VFR_HUD":
             v.update(gs=msg.groundspeed, climb=msg.climb, throttle=msg.throttle,
                      airspeed=msg.airspeed)
@@ -1385,6 +1404,150 @@ class SwarmEngine:
         if v.get("landed") is not None and v["landed"] != 0:
             return v["landed"] == MAV.MAV_LANDED_STATE_ON_GROUND
         return (v.get("alt_rel") or 0) < 1.0
+
+    # ------------------------------------------------------------ formation
+    # Followers fly in ArduCopter's FOLLOW mode, holding an offset from the
+    # leader by themselves (swarm_formation.py). The leader's position has
+    # to reach each follower's flight controller: over the DDLmesh drone to
+    # drone if the air units pass each other's MAVLink on, and in any case
+    # relayed by the GCS (relay=True), at FORMATION_LEADER_HZ.
+    FORMATION_LEADER_HZ = 10
+    FORMATION_MIN_ALT_M = 3.0          # everyone airborne before it starts
+    FORMATION_JOIN_S = 4.0             # a follower not in FOLLOW after this has left
+
+    def formation_active(self):
+        return self._formation is not None
+
+    def formation_start(self, leader, followers, shape, spacing, height_step,
+                        relay=True, min_h=10.0, min_v=3.0):
+        """Set up and start a formation. Refuses (changing nothing) unless
+        every drone is a commandable copter, armed and in the air, and the
+        shape keeps the separation limits."""
+        if self._formation is not None:
+            raise ValueError("a formation is already flying - stop it first")
+        followers = [int(f) for f in followers if int(f) != int(leader)]
+        if not followers:
+            raise ValueError("select at least one drone besides the leader")
+        if shape not in formation_geo.SHAPE_NAMES:
+            raise ValueError(f"unknown shape {shape}")
+        offsets = formation_geo.slots(shape, len(followers), spacing, height_step)
+        bad = formation_geo.slot_conflicts(offsets, min_h, min_v)
+        if bad:
+            i, j, h, vv = bad[0]
+            name = lambda k: "the leader" if k == 0 else f"follower {k}"   # noqa: E731
+            raise ValueError(f"this shape puts {name(i)} and {name(j)} {h} m apart and {vv} m in "
+                             f"height - inside the {min_h:g} m / {min_v:g} m separation limits. "
+                             "Use more spacing or a bigger height step.")
+        for s in [leader] + followers:
+            v, _ = self._target(s)
+            if not v.get("armed") or (v.get("alt_rel") or 0.0) < self.FORMATION_MIN_ALT_M:
+                raise ValueError(f"Drone {s} is not flying yet - take off every drone first "
+                                 f"(at least {self.FORMATION_MIN_ALT_M:g} m)")
+        slots = dict(zip(followers, offsets))
+        # 1. every follower's FOLL_* parameters
+        for f, off in slots.items():
+            for name, value in formation_geo.follow_params(leader, off):
+                r = self.param_set(f, name, value)
+                if not r["accepted"]:
+                    raise ValueError(f"Drone {f}: could not set {name} = {value:g} ({r['result']}) "
+                                     "- formation not started")
+        # 2. the leader's position, often enough to follow, and the relay
+        lv, _ = self._target(leader)
+        self._request_stream(lv, MAV.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+                             int(1e6 / self.FORMATION_LEADER_HZ))
+        self._formation = {"leader": int(leader), "followers": slots, "shape": shape,
+                           "spacing": float(spacing), "height_step": float(height_step),
+                           "relay": bool(relay), "relayed": 0, "t0": time.time(), "left": set()}
+        # 3. followers into FOLLOW
+        refused = []
+        for f in followers:
+            r = self.set_mode(f, formation_geo.COPTER_FOLLOW, urgent=True)
+            if not r.get("accepted"):
+                refused.append(f"drone {f}: {r.get('reason') or r.get('result')}")
+        if refused:
+            self.formation_stop("a follower refused FOLLOW")
+            raise ValueError("FOLLOW refused (" + "; ".join(refused) + ") - formation stopped, "
+                             "followers holding")
+        desc = ", ".join(f"{f} ({self._slot_text(o)})" for f, o in slots.items())
+        self._event(None, "notice", f"Formation {formation_geo.SHAPE_NAMES[shape]}: leader {leader}, "
+                                    f"followers {desc}. Leader's position relayed by the GCS: "
+                                    f"{'yes' if relay else 'no (mesh only)'}.")
+        return {"accepted": True, "result": f"formation {formation_geo.SHAPE_NAMES[shape]} flying"}
+
+    @staticmethod
+    def _slot_text(off):
+        fw, rt, up = off
+        bits = []
+        if fw:
+            bits.append(f"{abs(fw):g} m {'ahead' if fw > 0 else 'behind'}")
+        if rt:
+            bits.append(f"{abs(rt):g} m {'right' if rt > 0 else 'left'}")
+        bits.append(f"+{up:g} m")
+        return ", ".join(bits)
+
+    def formation_stop(self, why=""):
+        """Followers BRAKE (hold where they are); the relay stops. RTL ALL /
+        LAND ALL work as always, with or without a formation."""
+        f, self._formation = self._formation, None
+        if f is None:
+            return {"accepted": True, "result": "no formation flying"}
+        held, failed = [], []
+        for s in f["followers"]:
+            try:
+                r = self.set_mode(s, formation_geo.STOP_MODE, urgent=True)
+                (held if r.get("accepted") else failed).append(s)
+            except ValueError:
+                failed.append(s)
+        try:
+            lv, _ = self._target(f["leader"])
+            self._request_stream(lv, MAV.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+                                 STREAM_INTERVALS_US[MAV.MAVLINK_MSG_ID_GLOBAL_POSITION_INT])
+        except ValueError:
+            pass
+        self._event(None, "error" if failed else "notice",
+                    "Formation stopped" + (f" ({why})" if why else "") +
+                    (f": followers {', '.join(map(str, held))} holding" if held else "") +
+                    (f"; NOT confirmed for {', '.join(map(str, failed))} - check them" if failed else ""))
+        return {"accepted": not failed, "result": "formation stopped" + (f" ({why})" if why else "")}
+
+    def _relay_leader(self, msg, f):
+        buf = msg.get_msgbuf()
+        for s in f["followers"]:
+            with self._vlock:
+                v = self.vehicles.get(s)
+                lid = v["link_id"] if v else None
+            lk = self.links.get(lid)
+            if lk is None:
+                continue
+            try:
+                lk.send_raw(buf, s)
+                f["relayed"] += 1
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def _formation_status(self, vs):
+        f = self._formation
+        if f is None:
+            return None
+        lv = vs.get(f["leader"], {})
+        out = {"shape": f["shape"], "name": formation_geo.SHAPE_NAMES[f["shape"]],
+               "leader": f["leader"], "relay": f["relay"], "relayed": f["relayed"],
+               "spacing": f["spacing"], "height_step": f["height_step"], "followers": {}}
+        now = time.time()
+        for s, off in f["followers"].items():
+            fv = vs.get(s, {})
+            err = None
+            if lv.get("lat") is not None and fv.get("lat") is not None:
+                err = formation_geo.slot_error((lv["lat"], lv["lon"], lv.get("alt_rel"), lv.get("heading")),
+                                               (fv["lat"], fv["lon"], fv.get("alt_rel")), off)
+            mode = fv.get("mode")
+            following = mode == formation_geo.COPTER_FOLLOW
+            if not following and now - f["t0"] > self.FORMATION_JOIN_S and s not in f["left"]:
+                f["left"].add(s)
+                self._event(s, "warning", f"Drone {s} left the formation (now in {mode}) - "
+                                          "the others keep following the leader")
+            out["followers"][s] = {"offset": off, "error": err, "mode": mode, "following": following}
+        return out
 
     def mission_start(self, sysid):
         """Start the mission on a drone that is armed on the ground.
