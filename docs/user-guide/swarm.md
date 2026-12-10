@@ -121,6 +121,9 @@ works like a video call: **only the camera pictures fill the window**.
   saved); opening it starts them again. Cameras, layout and spacing are remembered
   (`GCS_Project/swarm_cameras.json`).
 - Every MT11 needs **its own IP** on the network: all of them come as `192.168.144.25`.
+- A camera that is off, or switched on but not streaming yet, is given up after about 2 s and
+  shows the reason under **Waiting** (e.g. "192.168.1.21:8554 accepts the connection but does not
+  answer"); it does not hold up the other cameras, and the window stays responsive.
 
 ## Try it on your PC with simulated drones
 

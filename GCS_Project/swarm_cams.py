@@ -29,18 +29,20 @@ own, like the Swarm window itself.
   * Settings (cameras, layout, spacing) are kept in swarm_cameras.json next
     to this file (or the path in SWARM_CAMS_CONFIG).
 
-Video is decoded by the GCS's own CameraThread (gcs_frontend_pyqt6), one per
-camera, so every source the main camera view supports works here too.
+Video: one StreamThread per camera (below): OpenCV / FFmpeg with a 5 s open
+and read timeout, frames shrunk off the GUI thread. RTSP, HTTP, files and USB
+cameras work; GStreamer pipelines are the main camera view's (CameraThread).
 """
 
 import ipaddress
 import json
 import math
 import os
+import sys
 import time
 
-from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QPushButton, QTableWidget, QVBoxLayout,
@@ -293,6 +295,7 @@ class CamSlot(QObject):
     def _on_finished(self):
         if self.sender() is not self.thread:
             return
+        _retire(self.thread)                     # still exiting: keep it until it has
         self.thread = None
         self._recording = False
         self.image = None
@@ -308,14 +311,177 @@ class CamSlot(QObject):
 
 # A stopped camera thread may still be inside FFmpeg's connect for a while;
 # keep it referenced until it really ends, or Qt aborts on its destruction.
+# A stopped or finished camera thread may still be running for a moment
+# (finished is emitted from the thread just BEFORE it exits; a stopped one
+# may still be inside FFmpeg's open). Dropping the last reference then
+# destroys a running QThread, which aborts the whole program - on Windows the
+# camera window showed "Not Responding" while that crash happened. So every
+# thread is kept here and released only once it has really ended.
 _RETIRED = []
 
 
 def _retire(th):
-    if not th.isRunning():
-        return
-    _RETIRED.append(th)
-    th.finished.connect(lambda t=th: _RETIRED.remove(t) if t in _RETIRED else None)
+    if th is not None and th not in _RETIRED:
+        _RETIRED.append(th)
+
+
+def _purge_retired():
+    _RETIRED[:] = [t for t in _RETIRED if t.isRunning()]
+
+
+# --------------------------------------------------------- capture thread
+def rtsp_probe(url, timeout=2.0):
+    """(True, '') if an RTSP server answers at url, else (False, why).
+
+    OpenCV opens FFmpeg streams ONE AT A TIME across the whole program, so a
+    pod that accepts the connection but never answers held every other
+    camera for its full open timeout (five such pods: ~25 s before the last
+    gave up, and a working camera waited behind them). This check needs no
+    lock: each camera asks its own server 'OPTIONS' and expects 'RTSP/1.0'
+    back within a couple of seconds; only then is FFmpeg asked to open it."""
+    import socket
+    import urllib.parse
+    u = urllib.parse.urlsplit(url)
+    host, port = u.hostname, u.port or 554
+    if not host:
+        return False, "no host in the address"
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as so:
+            so.settimeout(timeout)
+            so.sendall((f"OPTIONS {url} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: HIT-GCS\r\n\r\n").encode())
+            reply = so.recv(64)
+    except socket.timeout:
+        return False, f"{host}:{port} accepts the connection but does not answer (is the video started?)"
+    except OSError as e:
+        return False, f"no answer from {host}:{port} ({e.strerror or e})"
+    if not reply.startswith(b"RTSP/"):
+        return False, f"{host}:{port} answered, but not as an RTSP camera"
+    return True, ""
+
+
+class StreamThread(QThread):
+    """Reads one camera for the camera screen. Like the main screen's
+    CameraThread (same signals, photo, recording), but built for many
+    cameras at once on a radio network (bench, 2026-12-10: the window went
+    "Not Responding" with five pods configured and none streaming):
+      * an rtsp:// camera is first asked OPTIONS by its own thread
+        (rtsp_probe): a pod that is off, or connected but silent, is given up
+        in ~2 s without queueing behind the others for OpenCV's one-at-a-time
+        FFmpeg open;
+      * the stream is opened with an empty VideoCapture and open(), with
+        a 5 s open and read timeout;
+      * FFmpeg is asked for directly, so Windows does not also probe Media
+        Foundation for an rtsp:// address;
+      * frames are shrunk here (at most MAX_W wide) and passed on at most
+        MAX_FPS a second, so several 1080p feeds do not load the GUI thread.
+    """
+    frame_ready = pyqtSignal(QImage)
+    status = pyqtSignal(str)
+
+    TIMEOUT_MS = 5000          # FFmpeg open / read, once the camera has answered
+    MAX_W = 1280
+    MAX_FPS = 20.0
+
+    def __init__(self, spec):
+        super().__init__()
+        self.spec = spec
+        self.running = True
+        self.recording = False
+        self._snap = None
+        self._rec_start = None
+        self._rec_stop = False
+
+    def stop(self):
+        self.running = False
+
+    def request_snapshot(self, path):
+        self._snap = path
+
+    def request_recording_start(self, path):
+        self._rec_start = path
+
+    def request_recording_stop(self):
+        self._rec_stop = True
+
+    def _open(self, cv2):
+        kind, val = self.spec.get("kind"), self.spec.get("value")
+        cap = cv2.VideoCapture()
+        if kind == "usb":
+            api = cv2.CAP_DSHOW if (sys.platform == "win32" and hasattr(cv2, "CAP_DSHOW")) else cv2.CAP_ANY
+            return cap if cap.open(int(val), api) else None
+        url = str(val)
+        if url.lower().startswith("rtsp://"):
+            ok, why = rtsp_probe(url)
+            if not ok:
+                self.why = why
+                return None
+            if not self.running:
+                return None
+            # RTSP over TCP: a lost UDP packet smears H.265 until the next key frame.
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+        try:
+            ok = cap.open(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.TIMEOUT_MS,
+                                                cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.TIMEOUT_MS])
+        except (cv2.error, TypeError, AttributeError, SystemError):
+            ok = cap.open(url, cv2.CAP_FFMPEG)       # an OpenCV without open() parameters
+        return cap if ok else None
+
+    def run(self):
+        try:
+            import cv2
+        except ImportError:
+            self.status.emit("OpenCV is not installed: pip install opencv-python")
+            return
+        self.why = ""
+        cap = self._open(cv2)
+        if cap is None:
+            self.status.emit(self.why or f"no video within {self.TIMEOUT_MS // 1000} s "
+                                         "(is the camera on, and its address right?)")
+            return
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+        writer, fails, last_emit = None, 0, 0.0
+        min_dt = 1.0 / self.MAX_FPS
+        while self.running:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                fails += 1
+                if fails >= 3:                       # each read waits up to TIMEOUT_MS
+                    self.status.emit("video stopped")
+                    break
+                continue
+            fails = 0
+            h, w = frame.shape[:2]
+            if self._snap:
+                cv2.imwrite(self._snap, frame)
+                self.status.emit(f"Photo saved: {os.path.basename(self._snap)}")
+                self._snap = None
+            if self._rec_start and writer is None:
+                writer = cv2.VideoWriter(self._rec_start, cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (w, h))
+                self._rec_start, self.recording = None, True
+                self.status.emit("Recording...")
+            if self._rec_stop:
+                self._rec_stop = False
+                if writer is not None:
+                    writer.release()
+                    writer, self.recording = None, False
+                    self.status.emit("Recording saved")
+            if writer is not None:
+                writer.write(frame)
+            now = time.time()
+            if now - last_emit < min_dt:
+                continue
+            last_emit = now
+            if w > self.MAX_W:
+                frame = cv2.resize(frame, (self.MAX_W, int(h * self.MAX_W / w)), interpolation=cv2.INTER_AREA)
+                h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self.frame_ready.emit(QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888).copy())
+        if writer is not None:
+            writer.release()
+        cap.release()
 
 
 # ------------------------------------------------------------------- tiles
@@ -544,7 +710,7 @@ class SwarmCamWindow(QMainWindow):
         self.sw = swarm_window
         self.g = g = swarm_window.g
         self.config_path = config_path or CONFIG_PATH
-        self.factory = thread_factory or (lambda spec: g.CameraThread(spec["value"], spec))
+        self.factory = thread_factory or StreamThread
         self.setWindowTitle("HIT - Swarm Cameras")
         self.setWindowIcon(g.app_icon())
         self.setWindowFlags(g.SUBWINDOW_FLAGS)
@@ -882,6 +1048,7 @@ class SwarmCamWindow(QMainWindow):
         if now - getattr(self, "_slow_t", 0) < 1.0:
             return
         self._slow_t = now
+        _purge_retired()
         for s in self.slots:
             s.tick(now)
         for tile in self.tiles.values():

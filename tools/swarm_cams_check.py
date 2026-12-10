@@ -347,11 +347,11 @@ def main():
         import cv2
         import numpy as np
         path = os.path.join(OUT, "test_clip.avi")
-        vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), 15, (320, 180))
-        for i in range(150):
-            f = np.zeros((180, 320, 3), np.uint8)
+        vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), 15, (1920, 1080))
+        for i in range(90):
+            f = np.zeros((1080, 1920, 3), np.uint8)
             f[:, :, 1] = 80
-            cv2.putText(f, f"REAL {i}", (60, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2)
+            cv2.putText(f, f"REAL {i}", (700, 560), cv2.FONT_HERSHEY_SIMPLEX, 4, (255, 255, 255), 6)
             vw.write(f)
         vw.release()
         swarm_cams.SwarmCamWindow.__init__ = orig             # the real CameraThread again
@@ -361,10 +361,59 @@ def main():
         real.show()
         ok = wait_for(lambda: len(real.tiles) == 1, 15)
         img = real.slots[0].image
-        check("10. a real video file, decoded by the GCS's CameraThread, appears in the grid",
-              ok and img is not None and img.width() == 320, real.slots[0].message or real.slots[0].state)
+        check("10. a real 1920x1080 video file appears; frames shrunk to 1280 wide off the GUI thread",
+              ok and img is not None and img.width() == 1280, (real.slots[0].message or real.slots[0].state,
+                                                               img.width() if img is not None else None))
         real.grab().save(os.path.join(OUT, "06_real_file.png"))
         real.shutdown()
+        # 10b. the bench case: five pods that accept the connection and
+        # then send nothing. The window must stay responsive.
+        import socket
+        import threading
+        socks = []
+        for _ in range(5):
+            so = socket.socket()
+            so.bind(("127.0.0.1", 0))
+            so.listen(10)
+            socks.append(so)
+            threading.Thread(target=lambda so=so: [so.accept() for _ in range(20)], daemon=True).start()
+        silent = swarm_cams.SwarmCamWindow(sw, config_path=os.path.join(OUT, "silent.json"))
+        silent.apply_cameras([{"name": f"Pod {i + 1}", "address": f"rtsp://127.0.0.1:{so.getsockname()[1]}/video1",
+                               "enabled": True, "drone": 0} for i, so in enumerate(socks)])
+        silent.resize(900, 560)
+        gaps, last = [0.0], [time.time()]
+
+        def tick():
+            now = time.time()
+            gaps[0] = max(gaps[0], now - last[0])
+            last[0] = now
+        tm = QTimer()
+        tm.timeout.connect(tick)
+        tm.start(50)
+        silent.show()
+        t0 = time.time()
+        seen = {}
+
+        def all_gave_up():
+            for s in silent.slots:
+                if s.state == "no feed":
+                    seen[s.cfg["name"]] = s.message
+            return len(seen) == len(silent.slots)
+        done = wait_for(all_gave_up, 15)
+        took = time.time() - t0
+        pump(3)
+        tm.stop()
+        msgs = set(seen.values())
+        check("10b. five pods that connect but send nothing: the window stays responsive",
+              gaps[0] < 0.5, f"longest GUI pause {gaps[0] * 1000:.0f} ms")
+        check("10b. ... all five give up together within ~2 s (not one after another) and say why",
+              done and took < 5 and all("does not answer" in m for m in msgs),
+              (f"{took:.1f} s", msgs))
+        silent.shutdown()
+        wait_for(lambda: not any(t.isRunning() for t in swarm_cams._RETIRED), 12)
+        swarm_cams._purge_retired()
+        check("10b. stopped threads are kept until they have ended, then released",
+              not swarm_cams._RETIRED, len(swarm_cams._RETIRED))
     except ImportError as e:
         check("10. real video through CameraThread (needs OpenCV)", False, e)
     # 11 ----------------------------------------------------------------
