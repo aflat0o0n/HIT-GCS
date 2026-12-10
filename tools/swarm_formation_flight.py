@@ -15,9 +15,8 @@ GCS, records what each drone really does.
      parameter is on the followers (read back), both followers in FOLLOW,
      each within a few metres of its slot.
   5. The leader flies a 120 m square (Auto, 5 m/s). With the shape turning
-     with the leader: on the straight legs the followers hold their slots
-     (within 3 m), and the time to re-form after each 90 deg turn is
-     reported. With the shape fixed to the compass (option off): close all
+     with the leader: once re-formed the followers hold their slots (within
+     3 m), and each 90 deg turn is re-formed within 25 s (SITL: ~18 s). With the shape fixed to the compass (option off): close all
      the way round, turns included.
   6. Stop formation: followers in BRAKE, holding.
   7. Line formation again; the leader's radio goes silent: the GCS sees
@@ -280,7 +279,9 @@ def main():
                 if turn_t is not None and worst < 5.0 and spread < 10:
                     reform.append(round(now_t - turn_t, 1))
                     turn_t = None
-                if hist and now_t - hist[0][0] >= 7.5 and spread < 5 and (V(1).get("gs") or 0) > 4.0:
+                # settled: heading steady AND the followers have re-formed since the last turn
+                if (turn_t is None and hist and now_t - hist[0][0] >= 7.5 and spread < 5
+                        and (V(1).get("gs") or 0) > 4.0):
                     steady.append(worst)
             if any(q >= len(wps) for _, q in ref[1].reached):
                 break
@@ -295,8 +296,9 @@ def main():
     shot("square_turning_v", "V that turns with the leader, after a 120 m square.")
     check("5. the leader flew a 120 m square at 5 m/s with the V behind it, followers in FOLLOW all the way",
           ok and all(ref[s].s["mode"] == "FOLLOW" for s in (2, 3)), sorted({q for _, q in ref[1].reached}))
-    check("5. on the straight legs (heading steady 8 s) the followers held their slots: 90 % within 3 m",
-          steady and pct(steady, 0.9) < 3.0,
+    check("5. turning V: once re-formed after a turn the followers hold their slots (90 % within 3 m), "
+          "and each 90 deg turn is re-formed within 25 s",
+          steady and pct(steady, 0.9) < 3.0 and len(reform) >= 3 and max(reform) <= 25.0,
           f"steady: median {pct(steady, 0.5):.1f} m, 90 % {pct(steady, 0.9):.1f} m ({len(steady)} samples); "
           f"after each 90 deg turn re-formed (< 5 m) in {reform} s; worst during turns {max(allv):.1f} m")
     leg_errors_turning = {"steady": steady, "reform_s": reform, "all": allv}
