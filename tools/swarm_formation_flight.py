@@ -14,8 +14,11 @@ GCS, records what each drone really does.
   4. Start formation: V, 15 m, +5 m per follower, leader D1. Every FOLL_*
      parameter is on the followers (read back), both followers in FOLLOW,
      each within a few metres of its slot.
-  5. The leader flies a square mission (Auto, 5 m/s): the followers keep
-     the V through the legs and turns (error measured all the way round).
+  5. The leader flies a 120 m square (Auto, 5 m/s). With the shape turning
+     with the leader: on the straight legs the followers hold their slots
+     (within 3 m), and the time to re-form after each 90 deg turn is
+     reported. With the shape fixed to the compass (option off): close all
+     the way round, turns included.
   6. Stop formation: followers in BRAKE, holding.
   7. Line formation again; the leader's radio goes silent: the GCS sees
      the leader LOST, stops the formation by itself, followers hold.
@@ -243,43 +246,81 @@ def main():
         r = eng.param_set(1, name, val, tries=1)
         if r["accepted"]:
             break
-    h = spc.HOMES[1]
-    e0, n0 = LOC.en(*h)
-    square = [(e0, n0 + 70), (e0 + 70, n0 + 70), (e0 + 70, n0), (e0, n0)]
-    wps = []
-    for e, n in square:
-        lat, lon = LOC.ll(e, n)
-        wps.append({"lat": lat, "lon": lon, "alt": 20, "command": 16, "frame": 3})
-    up = eng.mission_upload(1, wps)
-    check("5. square mission uploaded to the leader", up.get("accepted"), up.get("result"))
-    eng.action(1, "auto")
-    ok = wait_for(lambda: ref[1].s["mode"] == "AUTO", 15)
-    check("5. leader in AUTO", ok, ref[1].s["mode"])
-    samples, turn_samples = [], []
-    t_end = time.time() + 170
-    last_wp = len(wps)
-    while time.time() < t_end:
-        pump(1)
-        watch()
-        e = errs()
+    LEG = 120.0
+
+    def fly_square(clockwise):
+        """The leader flies a LEG x LEG square from where it is. Returns
+        (steady errors, (turn, seconds to re-form) list, all errors)."""
         lv = V(1)
-        if len(e) == 2:
-            turning = abs((lv.get("gs") or 0)) < 3.5
-            (turn_samples if turning else samples).append(max(x[0] for x in e.values()))
-        if any(q >= last_wp for _, q in ref[1].reached):
-            break
-        if len(samples) == 40:
-            sw.map_view.page().runJavaScript("window.swarm && swarm.fit();")
-    done = any(q >= last_wp for _, q in ref[1].reached)
-    pump(4)
-    shot("square_done", "The leader has flown the square; the V is still behind it.")
-    srt = sorted(samples)
-    p90 = srt[int(0.9 * (len(srt) - 1))] if srt else None
-    check("5. the leader finished the square", done, sorted({q for _, q in ref[1].reached}))
-    check("5. on the legs the followers stayed in their slots (90 % of the time within 6 m)",
-          p90 is not None and p90 < 6.0 and all(ref[s].s["mode"] == "FOLLOW" for s in (2, 3)),
-          f"legs: median {srt[len(srt) // 2]:.1f} m, 90 % {p90:.1f} m, worst {srt[-1]:.1f} m; "
-          f"turns worst {max(turn_samples):.1f} m" if srt and turn_samples else (len(samples), len(turn_samples)))
+        e0, n0 = LOC.en(lv["lat"], lv["lon"])
+        d = 1 if clockwise else -1
+        corners = [(e0, n0 + LEG), (e0 + d * LEG, n0 + LEG), (e0 + d * LEG, n0), (e0, n0)]
+        wps = [dict(zip(("lat", "lon"), LOC.ll(e, n)), alt=20, command=16, frame=3) for e, n in corners]
+        up = eng.mission_upload(1, wps)
+        ref[1].reached.clear()
+        eng.action(1, "auto")
+        wait_for(lambda: ref[1].s["mode"] == "AUTO", 15)
+        steady, everything, reform = [], [], []
+        hist, turn_t = [], None
+        t_end = time.time() + 4 * LEG / 5 + 90
+        while time.time() < t_end:
+            pump(0.5)
+            watch()
+            e = errs()
+            hdg = V(1).get("heading") or 0.0
+            now_t = time.time()
+            hist.append((now_t, hdg))
+            hist[:] = [(t, h) for t, h in hist if now_t - t <= 8.0]
+            spread = max(abs(((h - hdg + 180) % 360) - 180) for _, h in hist)
+            if spread > 20 and turn_t is None:
+                turn_t = now_t
+            if len(e) == 2:
+                worst = max(x[0] for x in e.values())
+                everything.append(worst)
+                if turn_t is not None and worst < 5.0 and spread < 10:
+                    reform.append(round(now_t - turn_t, 1))
+                    turn_t = None
+                if hist and now_t - hist[0][0] >= 7.5 and spread < 5 and (V(1).get("gs") or 0) > 4.0:
+                    steady.append(worst)
+            if any(q >= len(wps) for _, q in ref[1].reached):
+                break
+        done = any(q >= len(wps) for _, q in ref[1].reached)
+        return up.get("accepted") and done, steady, reform, everything
+
+    def pct(xs, q):
+        xs = sorted(xs)
+        return xs[int(q * (len(xs) - 1))] if xs else float("nan")
+    ok, steady, reform, allv = fly_square(True)
+    pump(3)
+    shot("square_turning_v", "V that turns with the leader, after a 120 m square.")
+    check("5. the leader flew a 120 m square at 5 m/s with the V behind it, followers in FOLLOW all the way",
+          ok and all(ref[s].s["mode"] == "FOLLOW" for s in (2, 3)), sorted({q for _, q in ref[1].reached}))
+    check("5. on the straight legs (heading steady 8 s) the followers held their slots: 90 % within 3 m",
+          steady and pct(steady, 0.9) < 3.0,
+          f"steady: median {pct(steady, 0.5):.1f} m, 90 % {pct(steady, 0.9):.1f} m ({len(steady)} samples); "
+          f"after each 90 deg turn re-formed (< 5 m) in {reform} s; worst during turns {max(allv):.1f} m")
+    leg_errors_turning = {"steady": steady, "reform_s": reform, "all": allv}
+    # the same square with the shape fixed to the compass
+    eng.action(1, "hold")
+    sw.stop_formation("changing the shape's orientation")
+    wait_for(lambda: not eng.formation_active(), 20)
+    sw.form_turns.setChecked(False)
+    sw.start_formation()
+    ok = wait_for(lambda: eng.formation_active() and all(ref[s].s["mode"] == "FOLLOW" for s in (2, 3)), 60)
+    wait_for(lambda: len(errs()) == 2 and all(e[0] < 3.0 for e in errs().values()), 60)
+    foll = {s: eng.param_get(s, "FOLL_OFS_TYPE") for s in (2, 3)}
+    check("5. 'Shape turns with the leader' off: FOLL_OFS_TYPE 0 on the followers, V formed again",
+          ok and all(v == 0 for v in foll.values()), foll)
+    ok, steady2, reform2, allv2 = fly_square(False)
+    pump(3)
+    shot("square_fixed_v", "V with a fixed compass orientation, after the same square flown the other way.")
+    check("5. fixed orientation: the followers stay close all the way round, turns included "
+          "(90 % within 4 m, worst under 12 m)",
+          ok and allv2 and pct(allv2, 0.9) < 4.0 and max(allv2) < 12.0,
+          f"median {pct(allv2, 0.5):.1f} m, 90 % {pct(allv2, 0.9):.1f} m, worst {max(allv2):.1f} m "
+          f"({len(allv2)} samples)")
+    sw.form_turns.setChecked(True)
+    samples, turn_samples = leg_errors_turning, {"all": allv2}
     # 6 -----------------------------------------------------------------
     phase("6. Stop formation")
     eng.action(1, "hold")

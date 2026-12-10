@@ -1356,6 +1356,13 @@ class SwarmWindow(QMainWindow):
                                    "Off: only what the radios pass drone to drone (DDLmesh)")
         self.form_relay.setStyleSheet(f"color:{g.TEXT}; font-size:11px;")
         b.addWidget(self.form_relay)
+        self.form_turns = QCheckBox("Shape turns with the leader")
+        self.form_turns.setChecked(True)
+        self.form_turns.setToolTip("On: the shape stays behind the leader as it turns (after a sharp turn "
+                                   "the followers need some seconds to swing round). Off: the shape keeps its "
+                                   "compass orientation (ahead = north) - steadier for missions with corners")
+        self.form_turns.setStyleSheet(f"color:{g.TEXT}; font-size:11px;")
+        b.addWidget(self.form_turns)
         r = QHBoxLayout()
         self.form_start_btn = self._btn("Start formation", self.start_formation,
                                         tip="The ticked drones (in the air) follow the leader in this shape")
@@ -1411,7 +1418,7 @@ class SwarmWindow(QMainWindow):
                   f"followers {', '.join(map(str, followers))} ...", "info")
         self.thread.submit("formation", None, "Start formation", self.thread.engine.formation_start,
                            leader, followers, shape, spacing, step, self.form_relay.isChecked(),
-                           self.min_h.value(), self.min_v.value())
+                           self.min_h.value(), self.min_v.value(), self.form_turns.isChecked())
 
     def stop_formation(self, why="by the operator"):
         if not self.thread.engine.formation_active():

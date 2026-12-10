@@ -140,6 +140,13 @@ flowchart TD
 
 ## 6. Formation flight loop
 
+> **Built (2026-12-10) differently from the loop below:** the followers fly in ArduCopter's own
+> FOLLOW mode, so the loop runs on each flight controller, not in the GCS. The GCS writes the
+> `FOLL_*` parameters, relays the leader's position (the DDLmesh may also pass it drone to drone),
+> watches each follower's distance from its slot, and stops the formation (followers BRAKE) when the
+> leader is lost or a separation alarm involves it. See `GCS/swarm_formation.py` and the user guide.
+
+
 The GCS-centralised version: the GCS recomputes every follower's target several times a second from the leader's position. (The onboard alternative runs the same loop on each drone's companion computer.)
 
 ```mermaid

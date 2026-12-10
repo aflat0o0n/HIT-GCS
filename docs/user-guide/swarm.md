@@ -92,6 +92,43 @@ Hold means **Brake** (stop and hold position). RTL means **RTL**. Each command
 uses that drone's own
 firmware mode numbers.
 
+## Formation flight
+
+The **FORMATION** section (right-hand panel) flies the ticked drones in a shape around a
+**leader**. The followers fly in ArduCopter's own **FOLLOW** mode: each flight controller holds
+its place relative to the leader by itself, using the leader's position (and speed). The GCS sets
+it up, keeps the leader's position coming, watches, and stops it.
+
+1. **Take off first** (Guided, Arm, Takeoff: staggered heights). A formation is refused while any
+   drone is on the ground.
+2. Tick the drones, choose:
+   - **Shape**: V, Line behind, Side by side, Echelon right / left, Grid;
+   - **Leader**: auto (the lowest ticked drone) or a drone;
+   - **Spacing** (between neighbours, default 15 m) and **height** (each follower this much higher
+     than the one before, default 5 m). A shape that would put two drones inside the separation
+     limits is refused before anything is sent;
+   - **Relay leader position via the GCS** (on): the GCS also sends the leader's position to every
+     follower, so the formation works even if the radios do not pass it drone to drone;
+   - **Shape turns with the leader** (on): the shape stays behind the leader as it turns. After a
+     sharp turn the followers need some seconds to swing round. **Off**: the shape keeps its
+     compass orientation (ahead = north): steadier for missions with corners (surveys).
+3. **Start formation** (one confirmation listing each follower's place). The GCS writes each
+   follower's `FOLL_*` parameters (and checks them), asks the leader for its position 10 times a
+   second, and switches the followers to FOLLOW.
+4. **Fly the leader as usual**: its own mission (Auto), Guided, or RC. Keep it slow (about 5 m/s or
+   less) with gentle turns: in a turn the outer drones must fly faster.
+5. The status line shows how far each follower is from its place (`D2 0.8 m off`).
+6. **Stop formation**: followers BRAKE and hold where they are. **RTL ALL / LAND ALL** work at any
+   time, formation or not.
+
+The GCS stops the formation by itself (followers hold) when the **leader is LOST** or a
+**separation alarm** involves a formation drone. A follower that leaves FOLLOW (its fail-safe, an
+RC pilot) is reported; the others carry on.
+
+In the simulator (three ArduCopter SITL drones, `tools/swarm_formation_flight.py`): the V forms
+in about 8 s; on straight legs the followers hold their places within about a metre; after a 90°
+turn a turning V re-forms within seconds, a compass-fixed V stays close all the way round.
+
 ## Camera screen (Cams)
 
 **Cams** at the top right of the Swarm window opens the camera screen, a window of its own. It

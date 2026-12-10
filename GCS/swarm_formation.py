@@ -40,6 +40,7 @@ STOP_MODE = "BRAKE"          # followers hold where they are when the formation 
 
 # Follow-mode settings that are the same for every follower.
 FOLL_OFS_TYPE_RELATIVE = 1   # offsets turn with the leader's heading
+FOLL_OFS_TYPE_NED = 0        # offsets fixed to the compass: forward = north, right = east
 FOLL_ALT_TYPE_RELATIVE = 1   # heights above home (drones launched from one field)
 FOLL_YAW_SAME_AS_LEAD = 2    # follower points where the leader points
 DIST_MAX_M = 150.0           # a leader further away than this is not followed
@@ -92,14 +93,19 @@ def slot_conflicts(offsets, min_h, min_v):
     return bad
 
 
-def follow_params(leader_sysid, offset):
+def follow_params(leader_sysid, offset, turns=True):
     """[(name, value)] for one follower, in the order they must be written
-    (FOLL_ENABLE first: the other FOLL_* parameters exist only once it is 1)."""
+    (FOLL_ENABLE first: the other FOLL_* parameters exist only once it is 1).
+    turns: the shape turns with the leader's heading (a V stays behind it);
+    False: the shape keeps its compass orientation (forward = north), so the
+    followers do not swing round the leader at every corner (SITL: after a
+    90 deg turn a rotating V needed ~10-15 s to re-form; on straight legs
+    both hold their slots within a metre)."""
     fw, rt, up = offset
     return [
         ("FOLL_ENABLE", 1),
         ("FOLL_SYSID", int(leader_sysid)),
-        ("FOLL_OFS_TYPE", FOLL_OFS_TYPE_RELATIVE),
+        ("FOLL_OFS_TYPE", FOLL_OFS_TYPE_RELATIVE if turns else FOLL_OFS_TYPE_NED),
         ("FOLL_OFS_X", float(fw)),
         ("FOLL_OFS_Y", float(rt)),
         ("FOLL_OFS_Z", float(-up)),            # ArduPilot: positive = BELOW the leader
@@ -111,7 +117,8 @@ def follow_params(leader_sysid, offset):
 
 def slot_position(leader, offset):
     """Where a follower should be: (lat, lon, height above home) from the
-    leader's (lat, lon, alt_rel, heading_deg) and the follower's offset."""
+    leader's (lat, lon, alt_rel, heading_deg) and the follower's offset.
+    Pass heading 0 for a shape that keeps its compass orientation."""
     lat, lon, alt, hdg = leader
     fw, rt, up = offset
     h = math.radians(hdg or 0.0)

@@ -466,6 +466,23 @@ Test results at the time of writing:
     only answer a client (Mission Planner UDPCI) never start. Fix on the bench: Air radios = the IP
     typed into Mission Planner's UDPCI. The 10 s silence hint now says exactly that when the list is
     empty and nothing was heard. Still to learn from the user: that IP (ground or air unit?).
+  - Formation flight (2026-12-10, user request): followers in ArduCopter FOLLOW mode (mode 23).
+    `GCS/swarm_formation.py` (no Qt): shapes v / line / abreast / echelon_right / echelon_left /
+    grid as (forward, right, up) offsets, follower k k x height step above the leader;
+    `slot_conflicts` (same rule as the separation alarm); `follow_params` (FOLL_ENABLE first, then
+    FOLL_SYSID, FOLL_OFS_TYPE 1 = turns with leader / 0 = compass-fixed, FOLL_OFS_X/Y, FOLL_OFS_Z =
+    -up (positive is BELOW), FOLL_ALT_TYPE 1, FOLL_YAW_BEHAVE 2, FOLL_DIST_MAX 150); `slot_error`.
+    Engine: `formation_start` (refused unless armed + airborne >= 3 m copters and a safe shape;
+    param_set each FOLL_* with confirmation; leader GLOBAL_POSITION_INT at 10 Hz; followers FOLLOW
+    urgent), `formation_stop` (BRAKE), `_relay_leader` (the leader's own GPI frame, sysid intact,
+    via SwarmLink.send_raw to each follower's link/radio), status in snapshot["formation"].
+    Window: FORMATION section after RETURN ALTITUDES; `_formation_tick` auto-stops on leader LOST or
+    a separation alarm with a formation drone. SITL findings: ArduCopter 4.7 SITL: WP_SPD 10 m/s,
+    WP_ACC 2.5, FOLL_POS_P 0.1. On straight legs a follower holds its slot within ~0.3 m at 3 and
+    5 m/s; the error comes from TURNS when the shape turns with the leader (slots swing 20-30 m round
+    the leader; 70 m legs never re-formed: median ~20 m). WP_ACC 5 or FOLL_POS_P 0.5 did not help.
+    Hence the "Shape turns with the leader" option (off = FOLL_OFS_TYPE 0). Test:
+    `tools/swarm_formation_flight.py`.
   - Swarm camera screen (2026-12-10, user request): `GCS_Project/swarm_cams.py`, opened by "Cams"
     at the top right of the Swarm window (`SwarmWindow.open_cameras`, closed by its shutdown).
     Camera SLOTS (not drones/radios): 5 by default (up to 12), each name + address (IPv4 = MT11

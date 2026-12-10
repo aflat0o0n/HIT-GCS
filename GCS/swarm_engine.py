@@ -1419,7 +1419,7 @@ class SwarmEngine:
         return self._formation is not None
 
     def formation_start(self, leader, followers, shape, spacing, height_step,
-                        relay=True, min_h=10.0, min_v=3.0):
+                        relay=True, min_h=10.0, min_v=3.0, turns=True):
         """Set up and start a formation. Refuses (changing nothing) unless
         every drone is a commandable copter, armed and in the air, and the
         shape keeps the separation limits."""
@@ -1446,7 +1446,7 @@ class SwarmEngine:
         slots = dict(zip(followers, offsets))
         # 1. every follower's FOLL_* parameters
         for f, off in slots.items():
-            for name, value in formation_geo.follow_params(leader, off):
+            for name, value in formation_geo.follow_params(leader, off, turns):
                 r = self.param_set(f, name, value)
                 if not r["accepted"]:
                     raise ValueError(f"Drone {f}: could not set {name} = {value:g} ({r['result']}) "
@@ -1457,7 +1457,8 @@ class SwarmEngine:
                              int(1e6 / self.FORMATION_LEADER_HZ))
         self._formation = {"leader": int(leader), "followers": slots, "shape": shape,
                            "spacing": float(spacing), "height_step": float(height_step),
-                           "relay": bool(relay), "relayed": 0, "t0": time.time(), "left": set()}
+                           "relay": bool(relay), "relayed": 0, "t0": time.time(), "left": set(),
+                           "turns": bool(turns)}
         # 3. followers into FOLLOW
         refused = []
         for f in followers:
@@ -1470,7 +1471,9 @@ class SwarmEngine:
                              "followers holding")
         desc = ", ".join(f"{f} ({self._slot_text(o)})" for f, o in slots.items())
         self._event(None, "notice", f"Formation {formation_geo.SHAPE_NAMES[shape]}: leader {leader}, "
-                                    f"followers {desc}. Leader's position relayed by the GCS: "
+                                    f"followers {desc}; the shape "
+                                    f"{'turns with the leader' if turns else 'keeps its compass orientation (ahead = north)'}. "
+                                    f"Leader's position relayed by the GCS: "
                                     f"{'yes' if relay else 'no (mesh only)'}.")
         return {"accepted": True, "result": f"formation {formation_geo.SHAPE_NAMES[shape]} flying"}
 
@@ -1532,13 +1535,15 @@ class SwarmEngine:
         lv = vs.get(f["leader"], {})
         out = {"shape": f["shape"], "name": formation_geo.SHAPE_NAMES[f["shape"]],
                "leader": f["leader"], "relay": f["relay"], "relayed": f["relayed"],
-               "spacing": f["spacing"], "height_step": f["height_step"], "followers": {}}
+               "spacing": f["spacing"], "height_step": f["height_step"], "turns": f.get("turns", True),
+               "followers": {}}
         now = time.time()
         for s, off in f["followers"].items():
             fv = vs.get(s, {})
             err = None
             if lv.get("lat") is not None and fv.get("lat") is not None:
-                err = formation_geo.slot_error((lv["lat"], lv["lon"], lv.get("alt_rel"), lv.get("heading")),
+                hdg = lv.get("heading") if f.get("turns", True) else 0.0
+                err = formation_geo.slot_error((lv["lat"], lv["lon"], lv.get("alt_rel"), hdg),
                                                (fv["lat"], fv["lon"], fv.get("alt_rel")), off)
             mode = fv.get("mode")
             following = mode == formation_geo.COPTER_FOLLOW
