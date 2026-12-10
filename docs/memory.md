@@ -166,6 +166,21 @@ pack (6S; not 4S) and take 50-200 W, which shortens flight time; the minis run f
 None of them can be powered from the FC. Allow ~30 s after power-on before drones appear. The
 `swarm_ddlmesh_flight.py` emulation used 25 +- 15 ms - slower than one real hop.
 
+**Camera hardware: UniPod MT11 (Reebot, SIYI-style SDK), from `GCS_Project/mt11_protocol.py`
+(transcribed from MT11_Manual_SDK.pdf), `mt11_ctl.py`, `temp/mt11_*.py` and the bench logs
+(2026-12-10 summary).** Quad-sensor pod: zoom (11x optical, 165x hybrid), wide (only reached by
+zooming below ~3.3x, never selectable), thermal 640x512, laser rangefinder; gimbal pitch -90..+30.
+**Two network addresses per pod:** main 192.168.144.25 (SDK control UDP/TCP 37260, main RTSP
+stream `rtsp://IP:8554/video1`) and sub 192.168.144.80 (second RTSP stream on 8554). Stream pairs
+(0x11): main zoom + sub thermal (default), main thermal + sub zoom, main zoom+thermal + sub thermal.
+**IP addresses cannot be set through the SDK**: only in the UniGCS app (three-dot menu -> Scan ->
+change / Reset / Reset All), and the pod must be REBOOTED afterwards or the secondary stream does
+not work. Firmware reads v0.0.0 for up to 30 s after power-on. Photo/record (0x0C) has no ACK.
+Plan given to the user for the DDLmesh network: pod of drone N main 192.168.1.2N, sub
+192.168.1.3N (/24, PC 192.168.1.6), checked against the DDL units' own IPs. The main screen's pod
+support (pod_thread / mt11_logger DEFAULT_IP, pod_stream_reachable) is still fixed to
+192.168.144.25.
+
 ---
 
 ## 1. What the `dev+copter` branch added
