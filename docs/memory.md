@@ -7,7 +7,7 @@ before changing this GCS that the code alone does not tell you. Read it
 together with [`PROJECT_CONTEXT.md`](../PROJECT_CONTEXT.md), which describes the
 architecture. **Add to this file whenever you learn something the hard way.**
 
-Last updated: 2026-11-24, branch `dev+copter`.
+Last updated: 2026-12-10, branch `dev+copter+1`.
 
 ---
 
@@ -40,6 +40,24 @@ drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
   battery fail-safe notes in readiness.
 
 Still to do when asked: staged takeoff (F2) and fanning out overlapping map markers (F5).
+
+**Paused, pick up here (2026-12-10).**
+- *DDLmesh radio link, not yet working on the bench.* Mission Planner connects with UDPCI (UDP
+  client) on port 1024; the GCS "DDL radios" link (port 1024 free, PC IP 192.168.1.6) received
+  nothing. Most likely the radios only answer a client that contacts them first: put the IP typed
+  into Mission Planner's UDPCI into Air radios, or use "UDP send to IP" with that IP and 1024.
+  Waiting on the user for: that IP (ground or air unit?), and/or a Wireshark capture (filter `udp`)
+  while Mission Planner connects. Also asked them to check each DDL unit's serial (TTL vs RS232
+  default, baud) and Ethernet destination (192.168.1.6:1024) settings in its web page.
+- *UniPod MT11 cameras, paused by the user ("look into UniPod later").* Plan given: renumber each
+  pod in the UniGCS app (three-dot -> Scan), then REBOOT the pod. Drone N: main IP 192.168.1.2N,
+  sub IP 192.168.1.3N, mask 255.255.255.0, gateway 192.168.1.6 or empty; first check the DDL units
+  do not use those numbers. Verify with `ping` and VLC `rtsp://192.168.1.21:8554/video1`. Then the
+  camera screen (Swarm -> Cams; Cam 1..5 default to 192.168.1.21..25) should show it by itself; a
+  sub stream is an extra camera entry with the .3N address. Not done yet, offered: a pod IP setting
+  for the MAIN screen's pod support (pod_thread / mt11_logger are fixed to 192.168.144.25 / .80),
+  and later per-drone gimbal / zoom control on the camera screen. Camera screen "Not Responding"
+  fix (StreamThread, rtsp_probe, _RETIRED) still to be confirmed on the user's Windows PC.
 2026-11-26: Apply fail-safe also sets the battery fail-safe (`battery_failsafe_plan`: RTL 3.5 V,
 land 3.3 V per cell; keeps fitting operator limits and mAh limits). All three real drones had
 `BATT_FS_LOW_ACT = 0`. Test: `tools/swarm_height_battery_check.py` 33/33.
