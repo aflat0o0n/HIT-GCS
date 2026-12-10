@@ -198,6 +198,8 @@ def main():
             break
         pump(3)
     check("3. armed", armed)
+    # Takeoff goes only to drones the GCS itself sees armed (heartbeat).
+    wait_for(lambda: all(V(s).get("armed") for s in DRONES), 10)
     sw.group("takeoff")
     ok = wait_for(lambda: all((ref[s].s["alt"] or 0) > 17 + 5 * (s - 1) for s in DRONES), 60)
     check("3. takeoff 20 / 25 / 30 m", ok, {s: ref[s].s["alt"] for s in DRONES})
