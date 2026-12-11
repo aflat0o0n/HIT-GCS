@@ -102,6 +102,11 @@ from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 import swarm_formation as formation_geo
 import swarm_spacing as spacing_geo
+# HOVER_TEST: TEMPORARY test feature (take off, hover, RTL) - remove in the
+# next build: delete swarm_hover_test.py and every line marked HOVER_TEST.
+HOVER_TEST = True                                   # HOVER_TEST
+if HOVER_TEST:                                      # HOVER_TEST
+    from swarm_hover_test import HoverTest          # HOVER_TEST
 
 # Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
 # worked out from the highest voltage seen. Fixed defaults, not settings: the
@@ -1002,6 +1007,9 @@ class SwarmWindow(QMainWindow):
                               "Every connected drone lands where it is (never locked)"))
         b.addLayout(r)
         lay.addWidget(box)
+        self._hover_test = HoverTest(self) if HOVER_TEST else None      # HOVER_TEST
+        if self._hover_test:                                            # HOVER_TEST
+            lay.addWidget(self._hover_test.build())                     # HOVER_TEST
 
         box, b = self._section("SAFETY LIMITS")
         self.min_h = self._spin(10, 1, 200, 1, " m")
@@ -1206,6 +1214,8 @@ class SwarmWindow(QMainWindow):
             self._log(f"Cleared: {k[0]} alarm, {drones}", "success")
         self._alarm_keys = now_alarms
         self._formation_tick(snap, alarms)
+        if getattr(self, "_hover_test", None):                          # HOVER_TEST
+            self._hover_test.tick(snap)                                 # HOVER_TEST
         if alarms:
             self.alarm_banner.setText("⚠  " + "   •   ".join(a["text"] for a in alarms[:4])
                                       + (f"   (+{len(alarms) - 4} more)" if len(alarms) > 4 else ""))
@@ -1250,7 +1260,8 @@ class SwarmWindow(QMainWindow):
     # ============================================================= commands
     def group(self, kind, everyone=False):
         """One command to the selected drones (or the whole fleet): checked
-        per drone, one confirmation listing who gets it and who does not."""
+        per drone, one confirmation listing who gets it and who does not.
+        Returns the drones it was sent to (None when nothing was sent)."""
         vs = self.snap["vehicles"]
         if not everyone:
             vs = [v for v in vs if self.cards.get(v["sysid"]) and self.cards[v["sysid"]].check.isChecked()]
@@ -1341,7 +1352,7 @@ class SwarmWindow(QMainWindow):
                                {s: alts[s] for s in send})
             self._log(f"Staged take-off: drones {staged[1]} and {staged[2]} stand {staged[0]:.1f} m "
                       "apart - one at a time, highest first", "info")
-            return
+            return send
         for sid in send:
             if kind == "arm":
                 self.thread.submit("cmd", sid, "Arm", eng.arm, sid, True)
@@ -1353,6 +1364,7 @@ class SwarmWindow(QMainWindow):
                 self.thread.submit("cmd", sid, label, eng.action, sid, kind)
         self._log(f"{label} sent to drone{'s' if len(send) > 1 else ''} "
                   + ", ".join(str(s) for s in send), "info")
+        return send
 
     # =========================================================== parameters
     # ============================================================ formation

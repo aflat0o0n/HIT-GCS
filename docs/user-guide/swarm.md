@@ -129,6 +129,25 @@ In the simulator (three ArduCopter SITL drones, `tools/swarm_formation_flight.py
 in about 8 s; on straight legs the followers hold their places within about a metre; after a 90°
 turn a turning V re-forms within seconds, a compass-fixed V stays close all the way round.
 
+## TEST: take off, hover, RTL (temporary)
+
+> **Temporary test feature: it will be removed in the next build.**
+
+The orange **TEST: TAKE OFF, HOVER, RTL** section (under WHOLE FLEET) does a take-off and return
+with no other input:
+
+1. Tick the drones, arm them, set the **Hover time** (10 s to 30 min, default 60 s).
+2. Press **Take off + RTL**. After one extra confirmation, the normal **Takeoff** runs, unchanged:
+   same heights and step, one at a time if the drones stand closer than 8 m, and the usual
+   confirmation.
+3. Once every drone is at its take-off height, the countdown starts (shown in the section).
+4. When it ends, the normal **RTL** goes to the test drones still in the air. They return at
+   their RTL heights and land at home.
+
+**Cancel** stops the countdown and sends no RTL; the drones keep hovering. RTL ALL / LAND ALL work
+at any time. Every log line of the test starts with **[TEST]**. The countdown runs in the GCS: if
+the GCS goes silent, the drones' own fail-safe (Apply fail-safe) brings them home instead.
+
 ## Keeping the drones apart (SPACING)
 
 Drones may stand close together on the ground. In the air they spread out and keep their distance,
