@@ -283,7 +283,9 @@ def main():
         evt = open(os.path.join(LOGS, ev[0]), encoding="utf-8").read()
         rows = list(csv.reader(open(os.path.join(LOGS, tel[0]), encoding="utf-8")))
         check("7. the events log holds the session from before the arm (Apply fail-safe) and after",
-              "Apply fail-safe sent" in evt and "Takeoff" in evt and "too close" in evt, len(evt))
+              # drones ~6 m apart on the ground now take off staged ("Staged take-off")
+              "Apply fail-safe sent" in evt and ("Takeoff" in evt or "take-off" in evt)
+              and "too close" in evt, len(evt))
         armed = {r[1] for r in rows[1:] if r[4] == "1"}
         check("7. telemetry: rows for drones 1, 2, 3, armed, with heights",
               armed == {"1", "2", "3"} and len(rows) > 10, (rows[0][:6], len(rows)))

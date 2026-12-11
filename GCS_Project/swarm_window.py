@@ -1424,12 +1424,12 @@ class SwarmWindow(QMainWindow):
             what = "waiting" if gd["set"] == "BRAKE" else "moved aside"
             bits.append(f"D{s} {what} for D{gd['other']}"
                         + (f", resumes {gd['prev']}" if gd["prev"] in spacing_geo.MISSION else ""))
-        if not self.keep_dist.isChecked():
-            bits.insert(0, "Keep distance OFF")
+        bits.insert(0, "Keep distance on" if self.keep_dist.isChecked() else "Keep distance OFF")
         if st.get("traffic_sent"):
             bits.append(f"traffic sent: {st['traffic_sent']}")
-        self.spacing_note.setText(" · ".join(bits) if bits else
-                                  "Keep distance on. Drones close on the ground take off one at a time.")
+        if len(bits) == 1 and self.keep_dist.isChecked():
+            bits.append("drones close on the ground take off one at a time")
+        self.spacing_note.setText(" · ".join(bits))
 
     def spread_out(self):
         vs = [v for v in self.snap["vehicles"]
