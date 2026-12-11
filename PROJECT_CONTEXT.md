@@ -59,6 +59,7 @@ HIT-integrated-GCS/
 └── GCS/                      # ===== BACKEND =====
     ├── mavlink_bridge.py     # 979 lines — THE MAVLINK ENGINE (class Bridge)
     ├── swarm_engine.py       # multi-drone MAVLink engine, no Qt (see §6.12)
+    ├── swarm_spacing.py      # keeping drones apart: give-way rules, spread-out, AVD params
     ├── GCS_backend_service.py# 480 lines — optional FastAPI REST + WebSocket
     ├── backend_inprocess.py  # starts FastAPI on a daemon thread
     ├── Drone_client.py       # Qt client that talks to the REST service over HTTP
@@ -865,6 +866,16 @@ Two layers:
   about 1280 logical px wide. `group(kind, everyone)` checks every drone first, asks one
   confirmation, never disarms an airborne drone, and staggers altitudes over the whole
   selection. Alarms clear only after `ALARM_HOLD_S` (3 s) clear.
+
+**Keeping the drones apart** (2026-12-11): rules in `GCS/swarm_spacing.py` (no Qt), engine
+`takeoff_staged` (automatic from `group("takeoff")` when two drones stand < 8 m apart: highest
+first), `spread_out` (line / grid), `spacing_tick` and `traffic_tick` (called by `SwarmThread`
+each loop with `spacing_cfg` set by the window), `apply_avoidance` (ArduPilot AVD_* / ADSB_TYPE).
+Keep distance makes ONE drone of a too-close pair give way: never RTL / LAND / AVOID_ADSB /
+pilot-flown / formation drones; a mission drone waits (BRAKE) and resumes, or moves aside when
+the other is flying at it; a Guided / Brake drone moves; tie -> higher ID. ADS-B traffic to the
+drones never reaches the drone it describes (`SwarmLink.heard`, `MulticastLink.radio_sids`).
+Window: SPACING section. Tests: `tools/swarm_spacing_check.py`, `tools/swarm_spacing_flight.py`.
 
 **Swarm missions on the Plan screen** (`GCS_Project/swarm_plan.py`): `SwarmPlanBar` sits in the
 Plan screen's mission list when the Swarm window has drones. One mission per drone

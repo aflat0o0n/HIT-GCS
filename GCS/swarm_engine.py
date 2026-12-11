@@ -42,6 +42,7 @@ from pymavlink import mavutil
 import mavlink_bridge
 from mcast_link import MulticastLink
 import swarm_formation as formation_geo
+import swarm_spacing as spacing_geo
 from mavlink_bridge import (ACK_TIMEOUT_S, GCS_SOURCE_SYSTEM, _harden_udp,
                             describe_heartbeat, expand_takeoff_legs,
                             is_autopilot_heartbeat, vehicle_family)
@@ -311,6 +312,12 @@ def fleet_alarms(vehicles, cfg, now=None):
     return alarms
 
 
+class _StagedFailed(Exception):
+    def __init__(self, sysid, why):
+        super().__init__(f"drone {sysid}: {why}")
+        self.sysid, self.why = sysid, why
+
+
 class SwarmLink:
     """One MAVLink connection that may carry any number of vehicles."""
 
@@ -329,6 +336,7 @@ class SwarmLink:
         self.rate = 0.0
         self.tlog = None             # where everything received is recorded
         self._tlog_fh = None
+        self.heard = set()           # every flight controller ever heard on this link
 
     def open(self):
         if self.connection.startswith("mcast:"):
@@ -544,6 +552,27 @@ class SwarmEngine:
         # "shape", "spacing", "height_step", "relay", "relayed", "t0"}.
         self._formation = None
         self._malformed_warned = set()
+        # Keeping the drones apart (swarm_spacing.py): drones the guard has
+        # stopped or moved {sysid: {"set", "prev", "t", "clear", "other"}},
+        # commands still running, the last command per drone, pairs it may
+        # not move (warned once), take-off heights still being climbed to,
+        # a staged take-off to stop (RTL / LAND / Disarm pressed).
+        self._guard = {}
+        self._guard_busy = set()
+        self._guard_last = {}
+        self._guard_warned = {}
+        self._guard_t = 0.0
+        self._guard_on = None
+        self._climb_to = {}
+        self._staged_stop = threading.Event()
+        self._staged_running = False
+        # ADS-B traffic for the drones' own avoidance: per link (and radio)
+        # when it was last sent, and routes already warned about.
+        self._traffic_t = {}
+        self._traffic_warned = set()
+        self._traffic_sent = 0
+        self._packer = MAV.MAVLink(None, srcSystem=GCS_SOURCE_SYSTEM, srcComponent=0)
+        self._pack_lock = threading.Lock()
 
     # ---------------------------------------------------------------- links
     def add_link(self, connection, baud=57600):
@@ -611,7 +640,8 @@ class SwarmEngine:
                           "rx_age": (now - lk.last_rx) if lk.last_rx else None,
                           "error": lk.error})
         return {"vehicles": sorted(vs, key=lambda v: v["sysid"]), "links": links,
-                "formation": self._formation_status({v["sysid"]: v for v in vs})}
+                "formation": self._formation_status({v["sysid"]: v for v in vs}),
+                "spacing": self.spacing_status()}
 
     def events_since(self, seq):
         return [e for e in list(self.events) if e["seq"] > seq]
@@ -661,6 +691,12 @@ class SwarmEngine:
                 return
             if time.time() < self._forgotten.get(sid, 0):
                 return
+            # Every drone ever heard on this link can hear what is sent on
+            # it: traffic about a drone is never sent where it can reach
+            # that drone itself (see traffic_tick).
+            heard = getattr(link, "heard", None)
+            if heard is not None:
+                heard.add(sid)
             self._on_heartbeat(link, msg, sid, comp)
             self._check_seq(link, msg, sid, comp)
             return
@@ -681,6 +717,7 @@ class SwarmEngine:
         if t == "GLOBAL_POSITION_INT":
             v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7,
                      alt_rel=msg.relative_alt / 1000.0, alt_amsl=msg.alt / 1000.0,
+                     vn=msg.vx / 100.0, ve=msg.vy / 100.0, pos_t=time.time(),
                      heading=msg.hdg / 100.0 if msg.hdg != 65535 else v.get("heading"))
             f = self._formation
             if f and f["relay"] and sid == f["leader"]:
@@ -1385,6 +1422,9 @@ class SwarmEngine:
 
     def action(self, sysid, kind):
         """'guided' / 'hold' / 'auto' / 'rtl' / 'land' for this airframe."""
+        if kind in ("rtl", "land"):
+            self.staged_stop(f"{kind.upper()} sent")
+            self._guard.pop(sysid, None)         # its own return/landing now, never resumed
         v, _ = self._target(sysid)
         if kind == "auto" and self._on_ground(v):
             if not v.get("armed"):
@@ -1554,6 +1594,429 @@ class SwarmEngine:
             out["followers"][s] = {"offset": off, "error": err, "mode": mode, "following": following}
         return out
 
+    # -------------------------------------------------------------- spacing
+    # Keeping the drones apart (rules in swarm_spacing.py):
+    #   takeoff_staged - one at a time when they stand close on the ground;
+    #   spread_out     - into a line / grid at a set spacing;
+    #   spacing_tick   - "Keep distance": the GCS makes one drone of a
+    #                    too-close pair give way (wait or move);
+    #   traffic_tick   - ADS-B traffic for each drone's own avoidance (AVD).
+    GUARD_HZ = 2.5
+    GUARD_COOL_S = 2.0          # one guard command per drone per this long
+    GUARD_CLEAR_S = 3.0         # clear this long before a waiting drone resumes
+    GUARD_CLEAR_MARGIN = 1.3    # "clear" = outside the limits x this (no flicker)
+    GUARD_HANDS_OFF_S = 3.0     # after this, a mode the guard did not set = someone took over
+
+    def goto(self, sysid, lat, lon, alt_rel):
+        """Fly one drone to a point (GUIDED, height above take-off). The
+        drone does not answer a position target, so it is sent twice."""
+        v, lk = self._target(sysid)
+        if v["mode"] != "GUIDED":
+            r = self.set_mode(sysid, "GUIDED", urgent=True)
+            if not r["accepted"]:
+                return {"accepted": False, "result": f"GUIDED {r['result']}",
+                        **({"reason": r["reason"]} if r.get("reason") else {})}
+        mask = 0b110111111000            # position only
+        for n in range(2):
+            lk.send(lambda mav: mav.set_position_target_global_int_send(
+                0, sysid, v["comp"], MAV.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, mask,
+                int(round(lat * 1e7)), int(round(lon * 1e7)), float(alt_rel),
+                0, 0, 0, 0, 0, 0, 0, 0))
+            if n == 0:
+                time.sleep(0.15)
+        return {"accepted": True, "result": f"going to {lat:.6f}, {lon:.6f} at {alt_rel:.0f} m"}
+
+    def staged_stop(self, why=""):
+        if self._staged_running and not self._staged_stop.is_set():
+            self._staged_stop.set()
+            self._event(None, "warning", "Staged take-off stopped" + (f" ({why})" if why else "")
+                        + ": drones not yet started stay on the ground")
+
+    STAGED_TAKEOFF_TRIES = 3
+
+    def takeoff_staged(self, alts):
+        """Take off one drone at a time, the one going HIGHEST first: no
+        drone ever climbs through a height another is already at. The next
+        starts once the last is STAGED_CLEAR_M up (or half its height) and
+        STAGED_GAP_S has passed. A drone that does not get up stops the
+        rest. RTL / LAND / Disarm stop it too."""
+        order = spacing_geo.staged_order(alts)
+        self._staged_stop.clear()
+        self._staged_running = True
+        started = []
+        try:
+            self._event(None, "notice", "Staged take-off (drones close together on the ground), "
+                                        "highest first: " + ", ".join(f"D{s} {alts[s]:g} m" for s in order))
+            for i, s in enumerate(order):
+                if self._staged_stop.is_set():
+                    break
+                st = self._state(s)
+                if not st.get("armed"):
+                    # Armed by the operator for this take-off, then disarmed
+                    # by its own auto-disarm (no take-off within ~10 s) while
+                    # waiting its turn: arm it again. Any other disarm
+                    # (the operator's Disarm) has stopped the sequence above.
+                    self._event(s, "info", f"Staged take-off: drone {s} disarmed itself while "
+                                           "waiting its turn - arming it again")
+                    r = self.arm(s, True)
+                    if not r.get("accepted"):
+                        raise _StagedFailed(s, f"arm {r.get('reason') or r.get('result')}")
+                # A take-off lost on the radio (no reply, and the drone still
+                # armed on the ground) is sent again: safe, as it is not
+                # climbing (SITL, 2 % loss: one lost take-off had stopped the
+                # whole sequence). A refusal is final.
+                for _ in range(self.STAGED_TAKEOFF_TRIES):
+                    r = self.takeoff(s, alts[s])
+                    st = self._state(s)
+                    if r.get("accepted") or r.get("result") != "TIMEOUT_NO_ACK" \
+                            or not st.get("armed") or (st.get("alt_rel") or 0.0) > 0.5:
+                        break
+                    self._event(s, "info", f"Staged take-off: no reply from drone {s} and it is still "
+                                           "on the ground - sending take-off again")
+                if not r.get("accepted"):
+                    raise _StagedFailed(s, r.get("reason") or r.get("result"))
+                started.append(s)
+                self._event(s, "info", f"Staged take-off: drone {s} climbing to {alts[s]:g} m")
+                if i == len(order) - 1:
+                    break
+                need = min(spacing_geo.STAGED_CLEAR_M, 0.5 * alts[s])
+                t0 = time.time()
+                while True:
+                    if self._staged_stop.is_set():
+                        break
+                    st = self._state(s)
+                    if (st.get("alt_rel") or 0.0) >= need and time.time() - t0 >= spacing_geo.STAGED_GAP_S:
+                        break
+                    if time.time() - t0 > spacing_geo.STAGED_TIMEOUT_S:
+                        raise _StagedFailed(s, f"not {need:g} m up after "
+                                               f"{spacing_geo.STAGED_TIMEOUT_S:g} s")
+                    if not st.get("armed") or st.get("mode") not in ("GUIDED", "AVOID_ADSB"):
+                        raise _StagedFailed(s, f"now {'disarmed' if not st.get('armed') else st.get('mode')}")
+                    time.sleep(0.2)
+            if self._staged_stop.is_set():
+                left = [s for s in order if s not in started]
+                return {"accepted": False,
+                        "result": f"stopped; took off {', '.join(map(str, started)) or 'none'}"
+                                  + (f", not started {', '.join(map(str, left))}" if left else "")}
+            return {"accepted": True, "result": "all took off, in order " + ", ".join(map(str, started))}
+        except _StagedFailed as e:
+            left = [s for s in order if s not in started and s != e.sysid]
+            self._event(e.sysid, "error", f"Staged take-off stopped at drone {e.sysid}: {e.why}"
+                        + (f" - drones {', '.join(map(str, left))} stay on the ground" if left else ""))
+            return {"accepted": False, "result": f"stopped at drone {e.sysid}: {e.why}"}
+        finally:
+            self._staged_running = False
+
+    def spread_out(self, sysids, spacing=spacing_geo.SPACING_M, pattern="line", min_v=3.0):
+        """Fly the given drones (all in the air, holding in GUIDED / BRAKE)
+        to stations in a line or grid, `spacing` apart, around their centre.
+        Each takes the nearest station (no paths crossing) and transits at
+        its own height, any two at least min_v + 1 m apart."""
+        if len(sysids) < 2:
+            raise ValueError("select at least two drones to spread out")
+        vs, form = [], self._formation_members()
+        for s in sysids:
+            v, _ = self._target(s)
+            if not v.get("armed") or (v.get("alt_rel") or 0.0) < self.FORMATION_MIN_ALT_M:
+                raise ValueError(f"Drone {s} is not flying yet - take off first "
+                                 f"(at least {self.FORMATION_MIN_ALT_M:g} m)")
+            if v.get("lat") is None:
+                raise ValueError(f"Drone {s}: no position yet")
+            c = spacing_geo.classify(v, form)
+            if c != "idle":
+                raise ValueError(f"Drone {s} is in {v.get('mode')} ({c}) - spread out only moves drones "
+                                 "holding in GUIDED or BRAKE. Hold them first (Hold), or deselect it.")
+            vs.append(v)
+        plan = spacing_geo.spread_plan(vs, spacing, pattern)
+        heights = spacing_geo.transit_heights({v["sysid"]: v["alt_rel"] for v in vs}, min_v)
+        out, failed = [], []
+        for v in vs:
+            s = v["sysid"]
+            self._guard.pop(s, None)
+            lat, lon = plan[s]
+            d = haversine_m(v["lat"], v["lon"], lat, lon)
+            r = self.goto(s, lat, lon, heights[s])
+            (out if r["accepted"] else failed).append(
+                f"D{s} {d:.0f} m at {heights[s]:g} m" if r["accepted"] else f"D{s}: {r['result']}")
+        self._event(None, "error" if failed else "notice",
+                    f"Spread out ({pattern}, {spacing:g} m): " + "; ".join(out + failed))
+        return {"accepted": not failed, "result": ("; ".join(failed) if failed else
+                                                   f"{len(out)} drones to their {pattern} stations")}
+
+    def _formation_members(self):
+        f = self._formation
+        return set(f["followers"]) | {f["leader"]} if f else set()
+
+    def _gap_signed(self, a, b):
+        """a's height above b, the trusted way (see height_gap)."""
+        dv, basis = height_gap(a, b)
+        if basis == "above take-off":
+            return (a.get("alt_rel") or 0.0) - (b.get("alt_rel") or 0.0)
+        return (a.get("alt_amsl") or 0.0) - (b.get("alt_amsl") or 0.0)
+
+    def spacing_status(self):
+        return {"enabled": bool(self._guard_on), "managing": {s: dict(g) for s, g in list(self._guard.items())},
+                "traffic_sent": self._traffic_sent, "staged": self._staged_running}
+
+    def spacing_tick(self, enabled, min_h, min_v, spacing=spacing_geo.SPACING_M, lost_after=5.0):
+        """Keep distance, called a few times a second (SwarmThread). For
+        every airborne pair inside the separation limits now or within
+        LOOKAHEAD_S, one drone gives way (swarm_spacing.give_way): a mission
+        drone waits (BRAKE) and resumes once clear, a holding drone moves out
+        of the way. Never touches a drone landing, returning, avoiding,
+        flown by a pilot, or in a formation; never a drone on the ground."""
+        now = time.time()
+        if now - self._guard_t < 1.0 / self.GUARD_HZ:
+            return
+        self._guard_t = now
+        if enabled != self._guard_on:
+            self._guard_on = enabled
+            if not enabled and self._guard:
+                self._event(None, "warning", "Keep distance OFF: drones " +
+                            ", ".join(map(str, sorted(self._guard))) + " stay where they are "
+                            "(a waiting mission is NOT resumed - resume it with Auto)")
+                self._guard.clear()
+            if not enabled:
+                return
+        if not enabled:
+            return
+        with self._vlock:
+            vs = {s: dict(v) for s, v in self.vehicles.items()}
+        form = self._formation_members()
+        air = [v for v in vs.values()
+               if v.get("lat") is not None and abs(v["lat"]) > 1e-6 and v.get("armed")
+               and (v.get("alt_rel") or 0.0) > spacing_geo.AIRBORNE_M
+               and link_state(v, now, lost_after) in ("ok", "stale")]
+        air.sort(key=lambda v: v["sysid"])
+        for v in air:                    # still taking off: it stops at its take-off height
+            c = self._climb_to.get(v["sysid"])
+            if c and now - c[1] < 60 and c[0] > (v.get("alt_rel") or 0.0):
+                v["climb_cap"] = c[0]
+        conflicts, near = {}, set()
+        for i, a in enumerate(air):
+            for b in air[i + 1:]:
+                dh, dz = spacing_geo.predicted_gaps(a, b, self._gap_signed(a, b))
+                if dh < min_h * self.GUARD_CLEAR_MARGIN and dz < min_v * self.GUARD_CLEAR_MARGIN:
+                    near.update((a["sysid"], b["sysid"]))
+                if not (dh < min_h and dz < min_v):
+                    continue
+                gw = spacing_geo.give_way(a, b, form)
+                pair = (a["sysid"], b["sysid"])
+                if gw is None:
+                    if now - self._guard_warned.get(pair, 0) > 30:
+                        self._guard_warned[pair] = now
+                        self._event(None, "warning",
+                                    f"Keep distance: drones {pair[0]} ({a.get('mode')}) and {pair[1]} "
+                                    f"({b.get('mode')}) are closing, and neither may be moved by the GCS "
+                                    "(landing, returning, avoiding, pilot-flown or in a formation) - "
+                                    "watch them")
+                    continue
+                sid, act, why = gw
+                me, other = (a, b) if sid == a["sysid"] else (b, a)
+                if act == "wait" and not spacing_geo.stopping_helps(
+                        me, other, self._gap_signed(me, other), min_h, min_v):
+                    act = "move"
+                    why += "; stopping would not clear it (the other is flying at it)"
+                if sid not in conflicts or conflicts[sid][1] == "wait":
+                    conflicts[sid] = (other, act, why, dh, dz)
+                # Last resort: already INSIDE the limits (not just heading
+                # there) - the drone with right of way stops too, if it is
+                # moving and may be commanded (a mission or Guided drone).
+                cdh = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+                if cdh < min_h and abs(self._gap_signed(a, b)) < min_v:
+                    ro = other
+                    rc = spacing_geo.classify(ro, form)
+                    moving = math.hypot(ro.get("ve") or 0.0, ro.get("vn") or 0.0) > spacing_geo.MOVING_MS
+                    if rc in ("mission", "idle") and moving and ro["sysid"] not in conflicts:
+                        conflicts[ro["sysid"]] = (me, "wait", f"D{ro['sysid']} stops too: drones "
+                                                  f"{pair[0]} and {pair[1]} are already inside the limits",
+                                                  cdh, abs(self._gap_signed(a, b)))
+        for sid, (other, act, why, dh, dz) in conflicts.items():
+            if sid in self._guard_busy or now - self._guard_last.get(sid, 0) < self.GUARD_COOL_S:
+                continue
+            me = vs[sid]
+            self._guard_last[sid] = now
+            self._guard_busy.add(sid)
+            threading.Thread(target=self._guard_act, daemon=True,
+                             args=(me, other, act, why, spacing, dh, dz)).start()
+        for sid, g in list(self._guard.items()):
+            v = vs.get(sid)
+            if v is None or not v.get("armed"):
+                self._guard.pop(sid, None)
+                continue
+            if sid in self._guard_busy:
+                continue
+            if v.get("mode") not in (g["set"], "AVOID_ADSB") and now - g["t"] > self.GUARD_HANDS_OFF_S:
+                self._guard.pop(sid, None)
+                self._event(sid, "info", f"Keep distance: drone {sid} is now in {v.get('mode')} "
+                                         "(changed by someone else) - the GCS no longer manages it")
+                continue
+            if sid in near:
+                g["clear"] = None
+                continue
+            if g["clear"] is None:
+                g["clear"] = now
+            if now - g["clear"] < self.GUARD_CLEAR_S:
+                continue
+            if g["prev"] in spacing_geo.MISSION:
+                self._guard_busy.add(sid)
+                self._guard_last[sid] = now
+                threading.Thread(target=self._guard_resume, args=(sid, g["prev"]), daemon=True).start()
+            else:
+                self._event(sid, "info", f"Keep distance: drone {sid} clear - holding there")
+            self._guard.pop(sid, None)
+
+    def _guard_act(self, me, other, act, why, spacing, dh, dz):
+        sid, oid = me["sysid"], other["sysid"]
+        prev = self._guard[sid]["prev"] if sid in self._guard else me.get("mode")
+        try:
+            where = f"{dh:.0f} m apart, {dz:.1f} m in height within {spacing_geo.LOOKAHEAD_S:g} s"
+            if act == "wait":
+                r = self.set_mode(sid, "BRAKE", urgent=True)
+                if r.get("accepted"):
+                    self._guard[sid] = {"set": "BRAKE", "prev": prev, "t": time.time(),
+                                        "clear": None, "other": oid}
+                    self._event(sid, "warning", f"Keep distance: {why} ({where}) - drone {sid} WAITS "
+                                                f"(BRAKE), resumes {prev} when clear")
+                else:
+                    self._event(sid, "error", f"Keep distance: drone {sid} did not take BRAKE "
+                                              f"({r.get('reason') or r.get('result')})")
+            else:
+                lat, lon = spacing_geo.away_point(me, other, spacing)
+                alt = me.get("alt_rel") or 0.0
+                climb = self._climb_to.get(sid)
+                if climb and time.time() - climb[1] < 60 and climb[0] > alt:
+                    alt = climb[0]               # still taking off: keep climbing to its height
+                r = self.goto(sid, lat, lon, alt)
+                if r.get("accepted"):
+                    self._guard[sid] = {"set": "GUIDED", "prev": prev, "t": time.time(),
+                                        "clear": None, "other": oid}
+                    d = haversine_m(me["lat"], me["lon"], lat, lon)
+                    self._event(sid, "warning", f"Keep distance: {why} ({where}) - drone {sid} MOVES "
+                                                f"{d:.0f} m out of the way"
+                                                + (f", then resumes {prev}" if prev in spacing_geo.MISSION else ""))
+                else:
+                    self._event(sid, "error", f"Keep distance: drone {sid} could not move "
+                                              f"({r.get('reason') or r.get('result')})")
+        except (ValueError, OSError) as e:
+            self._event(sid, "error", f"Keep distance: drone {sid}: {e}")
+        finally:
+            self._guard_busy.discard(sid)
+
+    def _guard_resume(self, sid, mode):
+        try:
+            r = self.set_mode(sid, mode, urgent=True)
+            if r.get("accepted"):
+                self._event(sid, "notice", f"Keep distance: drone {sid} clear - {mode} resumed")
+            else:
+                self._event(sid, "error", f"Keep distance: drone {sid} did not resume {mode} "
+                                          f"({r.get('reason') or r.get('result')}) - it is holding")
+        except (ValueError, OSError) as e:
+            self._event(sid, "error", f"Keep distance: drone {sid} did not resume {mode}: {e}")
+        finally:
+            self._guard_busy.discard(sid)
+
+    def apply_avoidance(self, sysid):
+        """Turn on the drone's own collision avoidance, drone-sized
+        (swarm_spacing.AVOIDANCE_PARAMS), and read back. Ground only."""
+        v, _ = self._target(sysid)
+        if v.get("armed"):
+            raise ValueError(f"Drone {sysid} is armed - disarm before changing its avoidance")
+        out = []
+        for name, value in spacing_geo.AVOIDANCE_PARAMS:
+            r = self.param_set(sysid, name, value)
+            if not r["accepted"]:
+                return {"accepted": False, "result": "; ".join(out + [f"{name}: {r['result']} "
+                                                                       "(this firmware may lack ADS-B avoidance)"])}
+            out.append(f"{name}={value:g}")
+            if name == "AVD_ENABLE":
+                time.sleep(0.5)          # the AVD_* parameters appear once it is enabled
+        return {"accepted": True, "result": "on-board avoidance on (" + ", ".join(out) + ")"}
+
+    @staticmethod
+    def _wants_traffic(v):
+        """Not near the ground, not landing at home (swarm_spacing)."""
+        if (v.get("alt_rel") or 0.0) < spacing_geo.TRAFFIC_MIN_ALT_M:
+            return False
+        if v.get("mode") in spacing_geo.LANDING:
+            h = v.get("home")
+            if v.get("mode") == "LAND" or h is None or v.get("lat") is None:
+                return False
+            if haversine_m(v["lat"], v["lon"], h[0], h[1]) < spacing_geo.TRAFFIC_HOME_M:
+                return False
+        return True
+
+    def traffic_tick(self, enabled=True, lost_after=5.0):
+        """Give every armed drone the others' positions as ADS-B traffic, for
+        its own collision avoidance (AVD). A drone must NEVER receive its own
+        position (SITL: it then avoids itself for ever), so traffic about a
+        drone goes only on a link - or, on a DDL radios link, to a radio -
+        on which that drone has never been heard. Two drones sharing one
+        radio link cannot be told about each other: keep distance covers
+        them, and this is said once in the log."""
+        if not enabled:
+            return
+        now = time.time()
+        with self._vlock:
+            vs = {s: dict(v) for s, v in self.vehicles.items()}
+        flying = {s: v for s, v in vs.items()
+                  if v.get("armed") and v.get("lat") is not None and abs(v["lat"]) > 1e-6
+                  and (v.get("alt_rel") or 0.0) > spacing_geo.AIRBORNE_M
+                  and link_state(v, now, lost_after) in ("ok", "stale")}
+        if not flying:
+            return
+        for lk in list(self.links.values()):
+            hz = spacing_geo.TRAFFIC_HZ if lk.rate >= self.SLOW_LINK_RATE else spacing_geo.TRAFFIC_HZ_SLOW
+            m = lk.master
+            if isinstance(m, MulticastLink):
+                routes = []
+                for ip, sids in list(m.radio_sids.items()):
+                    tgt = next((s for s in sids if m.sys_radio.get(s) == ip and s in vs), None)
+                    if tgt is not None:
+                        routes.append((f"{lk.id}:{ip}", set(sids), tgt, f"radio {ip}"))
+            else:
+                routes = [(str(lk.id), set(getattr(lk, "heard", ())), 0, f"link {lk.id}")]
+            for key, reach, tgt, name in routes:
+                rx = [s for s in reach if vs.get(s, {}).get("armed") and vs[s].get("link_id") == lk.id]
+                # Every drone on the route hears what is sent on it: if one of
+                # them must not get traffic now (taking off, landing), nothing.
+                if not rx or not all(self._wants_traffic(vs[s]) for s in rx) \
+                        or now - self._traffic_t.get(key, 0) < 1.0 / hz:
+                    continue
+                self._traffic_t[key] = now
+                held = sorted(s for s in reach if s in vs)
+                if len(held) > 1 and any(s in flying for s in held) \
+                        and (key, tuple(held)) not in self._traffic_warned:
+                    self._traffic_warned.add((key, tuple(held)))
+                    self._event(None, "info",
+                                f"On-board avoidance: drones {', '.join(map(str, held))} share {name}, "
+                                "so the GCS cannot send them each other's position (a drone must never "
+                                "get its own). Keep distance still protects them; drones on other "
+                                "links are sent.")
+                for o in flying.values():
+                    if o["sysid"] in reach:
+                        continue
+                    r = vs[rx[0]] if len(rx) == 1 else None
+                    same = bool(r and r.get("home") and o.get("home") and
+                                haversine_m(r["home"][0], r["home"][1], o["home"][0], o["home"][1])
+                                <= SAME_FIELD_M)
+                    alt = spacing_geo.traffic_alt_amsl(r, o, same) if r else (o.get("alt_amsl") or 0.0)
+                    hv = math.hypot(o.get("vn") or 0.0, o.get("ve") or 0.0)
+                    hdg = o.get("heading")
+                    msg = MAV.MAVLink_adsb_vehicle_message(
+                        spacing_geo.ICAO_BASE + o["sysid"], int(round(o["lat"] * 1e7)),
+                        int(round(o["lon"] * 1e7)), 1, int(alt * 1000),
+                        int((hdg or 0) * 100) % 36000, int(hv * 100),
+                        int((o.get("climb") or 0.0) * 100), f"HIT{o['sysid']}".encode(),
+                        14, 1, 0x1F, 0)
+                    try:
+                        with self._pack_lock:
+                            buf = msg.pack(self._packer)
+                        lk.send_raw(buf, tgt)
+                        self._traffic_sent += 1
+                    except (OSError, ValueError, AttributeError):
+                        pass
+
     def mission_start(self, sysid):
         """Start the mission on a drone that is armed on the ground.
 
@@ -1572,6 +2035,8 @@ class SwarmEngine:
         return r
 
     def arm(self, sysid, on=True):
+        if not on:
+            self.staged_stop("Disarm sent")
         # Arming an armed drone (or disarming a disarmed one) is accepted by
         # ArduPilot, so one resend is safe.
         r = self.command_long(sysid, MAV.MAV_CMD_COMPONENT_ARM_DISARM, [1 if on else 0], resends=1)
@@ -1588,6 +2053,7 @@ class SwarmEngine:
                 return {"accepted": False, "result": f"GUIDED {r['result']}",
                         **({"reason": r["reason"]} if r.get("reason") else {})}
         alt0 = v.get("alt_rel") or 0.0
+        self._climb_to[sysid] = (float(alt_m), time.time())
         # Not resent: a drone already climbing refuses a second takeoff, which
         # would turn a takeoff that worked into a FAILED. With no reply, the
         # drone climbing is the proof that it is taking off.

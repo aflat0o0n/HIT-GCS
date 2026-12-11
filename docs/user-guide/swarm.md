@@ -129,6 +129,84 @@ In the simulator (three ArduCopter SITL drones, `tools/swarm_formation_flight.py
 in about 8 s; on straight legs the followers hold their places within about a metre; after a 90°
 turn a turning V re-forms within seconds, a compass-fixed V stays close all the way round.
 
+## Keeping the drones apart (SPACING)
+
+Drones may stand close together on the ground. In the air they spread out and keep their distance,
+in four layers. The **SPACING** section (right-hand panel) holds the settings for all four.
+
+1. **Staggered take-off (automatic).** When any two selected drones stand closer than 8 m, Takeoff
+   sends them **one at a time, the highest-going drone first**. Each next drone starts once the one
+   before is 5 m up (and at least 3 s later). A lower drone therefore never climbs through a height
+   another drone is already at. The confirmation shows the order.
+   - RTL, LAND or Disarm stops the sequence; drones not yet started stay on the ground.
+   - A drone that does not get up stops the rest.
+   - A waiting drone that disarms itself (ArduCopter disarms after about 10 s on the ground) is
+     armed again just before its turn.
+2. **Spread out.** Tick the drones (in the air, holding in Guided or Brake) and choose **Spacing**
+   (10–15 m suggested) and **Line** or **Grid**. Each drone flies to the nearest place around the
+   group's centre, and no two paths cross. Each flies at its own height, raised where two are
+   closer in height than the Min vertical gap.
+3. **Keep distance (GCS, on by default).** When two drones in the air are inside the Min
+   horizontal **and** Min vertical gap, now or within the next 6 s (from their speeds), **one**
+   drone gives way:
+
+   | The drone is … | What keep distance does with it |
+   | --- | --- |
+   | landing, RTL / Smart RTL, avoiding (AVOID_ADSB), or a fail-safe | never moved |
+   | flown by a pilot (Loiter, Alt Hold, Stabilize, PosHold …) | never moved |
+   | in a formation (leader or follower) | never moved (the formation stops itself on a separation alarm) |
+   | on a mission (Auto, Circle) | **waits**: Brake, then resumes its mission once clear for 3 s. If stopping would not clear it (the other drone is flying at it, head-on), it **moves aside** instead and resumes afterwards. |
+   | holding (Guided, Brake) | **moves** out of the way to the spacing. If the other drone is flying through, it moves sideways out of that drone's track. |
+
+   Of the two drones, the one lower in this table gives way. For two drones of the same kind, the
+   **higher ID** gives way. A mission drone that waits and is still in the way then moves aside,
+   and resumes its mission afterwards. If two drones are already **inside** the limits, the one with
+   right of way also stops, if it is moving and may be commanded. If neither drone may be moved,
+   the log says so (watch them).
+   Changing a drone's mode yourself takes it back from keep distance. Each step is in the event
+   log, prefixed "Keep distance:".
+4. **On-board avoidance (ArduPilot AVD).** **On-board avoidance** (drones disarmed) turns on each
+   drone's own collision avoidance, sized for drones:
+   - warning 10 s / 20 m ahead;
+   - at 8 s / 10 m ahead (and within 4 m in height), the drone climbs or descends away by itself (the one above climbs, the
+     one below descends), then carries on.
+
+   While they fly, the GCS sends each drone the others' positions as ADS-B traffic (**Send drone
+   positions…**, on). This layer works even if the GCS is slow or the operator is busy.
+   **A drone is never sent its own position.** In the simulator, a drone that got its own position
+   avoided itself for ever. So traffic about a drone goes only on links (or DDL radios) on which
+   that drone has never been heard. Drones sharing one radio link cannot be told about each other;
+   the log says so once, and keep distance still covers them. One radio per drone (or the DDL
+   radios link) gives full coverage.
+
+   No traffic goes to a drone below 8 m, or landing near its home (LAND, or RTL within 15 m of
+   home). On a shared link, this applies to everyone on it. In the simulator, drones landing at
+   homes 3 m apart otherwise kept switching to AVOID_ADSB and back. Staged take-off, staggered RTL
+   heights and keep distance cover those phases.
+
+   After avoiding, a drone goes back to its mode: in **Auto** it carries on with its mission; in
+   **Guided** it **holds where it is** (its Guided target is dropped). In a head-on in the simulator
+   with keep distance off, the drones switched between AVOID_ADSB and Auto several times while
+   passing (at least 4.8 m apart). Treat this layer as the backstop; keep distance is the smooth
+   one.
+
+In the simulator (three drones standing 3 m apart, `tools/swarm_spacing_flight.py`):
+- **Staged take-off:** D3, D2, D1 in that order. Each left the ground with the one before 10 m up
+  or more.
+- **Spread out:** a 15 m line.
+- **A drone sent onto another:** it stepped back. The other was not moved.
+- **A mission through a hovering drone:** the hovering drone moved 17 m aside; the mission never
+  stopped.
+- **Two missions head-on at 5 m/s each:** the higher ID moved aside at once and resumed; closest
+  approach 12.9 m.
+- **On-board avoidance alone:** separated a head-on pair in height.
+- **Traffic routing:** each drone's own traffic list was checked. The drone alone on its link held
+  both others; the two sharing a link held only the first drone, never themselves or each other.
+- **Landing at homes 3 m apart:** no avoidance was triggered.
+
+**Keep mission speeds moderate (about 5 m/s) where drones' paths meet.** Keep distance acts about
+6 s ahead, and a drone needs a few seconds to stop and step aside.
+
 ## Camera screen (Cams)
 
 **Cams** at the top right of the Swarm window opens the camera screen, a window of its own. It

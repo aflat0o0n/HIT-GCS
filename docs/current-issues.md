@@ -105,9 +105,9 @@ GPS drift plus wind can move each drone 1-3 m. The alarm was right to fire then.
   already says 15 m.
 - Keep the 10 m / 3 m limits as they are.
 
-**Plan (GCS change, later):** an optional **staged takeoff**. Drone 1 climbs first, and each next drone
-starts only when the previous one has passed the vertical limit (3 m) above its own target layer. Until
-then, take off one drone at a time by hand: tick one card, press Takeoff, wait, tick the next.
+**Done (2026-12-11): staged take-off.** When any two drones stand closer than 8 m, Takeoff sends them
+one at a time, the highest-going drone first; each next one starts once the one before is 5 m up. See
+the user guide, "Keeping the drones apart". Placing drones 15 m apart is still the better field rule.
 
 ### F3: battery percentage vs voltage
 
@@ -175,7 +175,7 @@ is not a failure by itself, but it is a warning sign. Before the next flight:
    - download map tiles for the field.
 2. **GCS, safety first:** F1 (height comparison) and F3 (per-cell voltage alarm). **Done 2026-11-25**,
    tested in SITL; the existing swarm tests were re-run.
-3. **GCS, convenience:** staged takeoff (F2), then the marker fan-out (F5).
+3. **GCS, convenience:** staged takeoff (F2, done 2026-12-11), then the marker fan-out (F5).
 
 ## The setup
 

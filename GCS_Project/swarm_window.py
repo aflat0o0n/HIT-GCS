@@ -101,6 +101,7 @@ from swarm_engine import (ACTION_LABELS, ACTIONS, FAMILY_NAMES, INTERFACE_NAMES,
                           SwarmEngine, battery_failsafe_plan, cell_count, cell_volts,
                           not_in_swarm, fleet_alarms, haversine_m, prearm_warnings, stagger)
 import swarm_formation as formation_geo
+import swarm_spacing as spacing_geo
 
 # Low-battery alarm per cell (0.2 V lower is CRITICAL); the cell count is
 # worked out from the highest voltage seen. Fixed defaults, not settings: the
@@ -144,6 +145,10 @@ class SwarmThread(QThread):
         self._seq = 0
         self.running = True
         self.lost_after = 5.0
+        # Keep distance / traffic settings, set by the window each update
+        # (the window's widgets are not touched from this thread).
+        self.spacing_cfg = {"enabled": True, "min_h": 10.0, "min_v": 3.0, "spacing": 15.0,
+                            "traffic": True}
 
     def submit(self, job, sysid, label, fn, *args):
         fut = self.pool.submit(fn, *args)
@@ -164,6 +169,7 @@ class SwarmThread(QThread):
     def run(self):
         while self.running:
             try:
+                self._spacing()
                 self.fleet.emit(self.engine.snapshot(self.lost_after))
                 for e in self.engine.events_since(self._seq):
                     self._seq = e["seq"]
@@ -173,6 +179,17 @@ class SwarmThread(QThread):
             except queue.Empty:
                 pass
             self.msleep(POLL_MS)
+
+    def _spacing(self):
+        c = dict(self.spacing_cfg)
+        try:
+            self.engine.spacing_tick(c["enabled"], c["min_h"], c["min_v"], c["spacing"], self.lost_after)
+        except Exception as e:           # never let it stop the fleet updates
+            self.engine._event(None, "error", f"Keep distance: internal error {e!r}")
+        try:
+            self.engine.traffic_tick(c["traffic"], self.lost_after)
+        except Exception as e:
+            self.engine._event(None, "error", f"Traffic: internal error {e!r}")
 
     def stop(self):
         self.running = False
@@ -1012,6 +1029,7 @@ class SwarmWindow(QMainWindow):
                               tip="RTL_ALT_M, one per drone"))
         lay.addWidget(box)
 
+        lay.addWidget(self._build_spacing_box())
         lay.addWidget(self._build_formation_box())
 
         box, b = self._section("SWARM READINESS")
@@ -1130,6 +1148,10 @@ class SwarmWindow(QMainWindow):
     def _on_fleet(self, snap):
         self.snap = snap
         self.thread.lost_after = self.lost_s.value()
+        self.thread.spacing_cfg = {"enabled": self.keep_dist.isChecked(), "min_h": self.min_h.value(),
+                                   "min_v": self.min_v.value(), "spacing": self.spread_spacing.value(),
+                                   "traffic": self.send_traffic.isChecked()}
+        self._spacing_status(snap.get("spacing"))
         vs = snap["vehicles"]
         self._refresh_link_chips(snap["links"])
         for v in vs:
@@ -1295,6 +1317,17 @@ class SwarmWindow(QMainWindow):
             else:
                 return
         else:
+            staged = None
+            if kind == "takeoff" and len(ready) > 1:
+                d, a, b = spacing_geo.closest_ground_pair(
+                    [v for v in (self._vehicle(s) for s in ready) if v and v.get("lat") is not None])
+                if d is not None and d < spacing_geo.STAGED_GROUND_M:
+                    staged = (d, a, b)
+                    order = spacing_geo.staged_order({s: alts[s] for s in ready})
+                    text += (f"\n\nDrones {a} and {b} stand {d:.1f} m apart (closer than "
+                             f"{spacing_geo.STAGED_GROUND_M:g} m): they take off ONE AT A TIME, highest "
+                             f"first - {' → '.join(f'D{s}' for s in order)}. Each starts once the one "
+                             f"before is {spacing_geo.STAGED_CLEAR_M:g} m up. RTL / LAND stops the rest.")
             danger = kind in ("rtl", "land", "disarm")
             reply = QMessageBox.question(
                 self, f"Swarm {label}", text + "\n\nSend?",
@@ -1303,6 +1336,12 @@ class SwarmWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
         eng = self.thread.engine
+        if kind == "takeoff" and staged:
+            self.thread.submit("staged", None, "Staged take-off", eng.takeoff_staged,
+                               {s: alts[s] for s in send})
+            self._log(f"Staged take-off: drones {staged[1]} and {staged[2]} stand {staged[0]:.1f} m "
+                      "apart - one at a time, highest first", "info")
+            return
         for sid in send:
             if kind == "arm":
                 self.thread.submit("cmd", sid, "Arm", eng.arm, sid, True)
@@ -1317,6 +1356,127 @@ class SwarmWindow(QMainWindow):
 
     # =========================================================== parameters
     # ============================================================ formation
+    # ============================================================== spacing
+    def _build_spacing_box(self):
+        """Keeping the drones apart (swarm_spacing.py): keep distance by the
+        GCS, spread out into a line / grid, and the drones' own avoidance."""
+        g = self.g
+        box, b = self._section("SPACING")
+        self.keep_dist = QCheckBox("Keep distance (GCS makes one drone give way)")
+        self.keep_dist.setChecked(True)
+        self.keep_dist.setToolTip(
+            "When two airborne drones are (or within 3 s will be) inside the Min horizontal AND Min "
+            "vertical gap, one gives way:\n"
+            "  • landing / RTL / avoiding / pilot-flown (Loiter, Alt Hold ...) / formation: never moved\n"
+            "  • on a mission (Auto): WAITS (Brake), resumes the mission when clear\n"
+            "  • holding (Guided, Brake): MOVES out of the way, to the spacing below\n"
+            "  • same priority: the higher drone ID gives way")
+        self.keep_dist.setStyleSheet(f"color:{g.TEXT}; font-size:11px;")
+        b.addWidget(self.keep_dist)
+        self.spread_spacing = self._spin(15, 5, 100, 1, " m")
+        self.spread_pattern = SafeCombo()
+        self.spread_pattern.addItem("Line", "line")
+        self.spread_pattern.addItem("Grid", "grid")
+        self.spread_pattern.setStyleSheet(self.main_app._combo_style())
+        tip = ("Spread out: distance between neighbours (10-15 m suggested). Also how far keep "
+               "distance moves a drone out of the way")
+        r = QHBoxLayout()
+        r.setSpacing(4)
+        lab = QLabel("Spacing")
+        lab.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        lab.setToolTip(tip)
+        self.spread_spacing.setToolTip(tip)
+        self._fit_width(self.spread_spacing, 64)
+        r.addWidget(lab, stretch=1)
+        r.addWidget(self.spread_spacing)
+        r.addWidget(self.spread_pattern, stretch=1)
+        b.addLayout(r)
+        r = QHBoxLayout()
+        r.setSpacing(4)
+        r.addWidget(self._btn("Spread out", self.spread_out,
+                              tip="The ticked drones (in the air, holding) fly to a line / grid at this "
+                                  "spacing around their centre, each to its nearest place, at its own height"))
+        r.addWidget(self._btn("On-board avoidance", self.apply_avoidance,
+                              tip="Turn on each drone's own collision avoidance (ArduPilot AVD, "
+                                  "drone-sized: climb or descend away from a drone 8 s ahead). Disarmed only"))
+        b.addLayout(r)
+        self.send_traffic = QCheckBox("Send drone positions for on-board avoidance")
+        self.send_traffic.setChecked(True)
+        self.send_traffic.setToolTip(
+            "Each flying drone is sent the others' positions (as ADS-B traffic) for its own avoidance. "
+            "Never its own position: drones sharing one radio link are not told about each other "
+            "(keep distance covers them)")
+        self.send_traffic.setStyleSheet(f"color:{g.TEXT}; font-size:11px;")
+        b.addWidget(self.send_traffic)
+        self.spacing_note = QLabel("")
+        self.spacing_note.setWordWrap(True)
+        self.spacing_note.setStyleSheet(f"color:{g.TEXT_MUTED}; font-size:11px;")
+        b.addWidget(self.spacing_note)
+        return box
+
+    def _spacing_status(self, st):
+        if st is None:
+            return
+        bits = []
+        if st.get("staged"):
+            bits.append("staged take-off running")
+        for s, gd in sorted(st.get("managing", {}).items()):
+            what = "waiting" if gd["set"] == "BRAKE" else "moved aside"
+            bits.append(f"D{s} {what} for D{gd['other']}"
+                        + (f", resumes {gd['prev']}" if gd["prev"] in spacing_geo.MISSION else ""))
+        if not self.keep_dist.isChecked():
+            bits.insert(0, "Keep distance OFF")
+        if st.get("traffic_sent"):
+            bits.append(f"traffic sent: {st['traffic_sent']}")
+        self.spacing_note.setText(" · ".join(bits) if bits else
+                                  "Keep distance on. Drones close on the ground take off one at a time.")
+
+    def spread_out(self):
+        vs = [v for v in self.snap["vehicles"]
+              if self.cards.get(v["sysid"]) and self.cards[v["sysid"]].check.isChecked()]
+        if len(vs) < 2:
+            self._log("Spread out: tick at least two drones (in the air)", "warning")
+            return
+        pattern, spacing = self.spread_pattern.currentData(), self.spread_spacing.value()
+        if spacing < self.min_h.value():
+            self._log(f"Spread out: spacing {spacing:g} m is under the Min horizontal gap "
+                      f"{self.min_h.value():g} m - the drones would alarm at their places", "warning")
+            return
+        if QMessageBox.question(
+                self, "Spread out",
+                f"Drones {', '.join(str(v['sysid']) for v in vs)} fly to a {pattern} {spacing:g} m apart, "
+                "around where they are now, each to its nearest place, at its own height (raised where "
+                f"two are within {self.min_v.value():g} m in height).\n\nOnly drones holding in Guided or "
+                "Brake are moved. Send?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self.thread.submit("spacing", None, f"Spread out ({pattern})", self.thread.engine.spread_out,
+                           [v["sysid"] for v in vs], spacing, pattern, self.min_v.value())
+
+    def apply_avoidance(self):
+        vs = [v for v in self.snap["vehicles"] if v["link_state"] == "ok" and v["interface"]]
+        armed = [v["sysid"] for v in vs if v["armed"]]
+        if armed:
+            self._log("On-board avoidance: disarm first - armed: " + ", ".join(map(str, armed)), "warning")
+            return
+        if not vs:
+            self._log("On-board avoidance: no live drones", "warning")
+            return
+        names = ", ".join(f"{n}={v:g}" for n, v in spacing_geo.AVOIDANCE_PARAMS)
+        if QMessageBox.question(
+                self, "On-board avoidance",
+                "Every live drone gets ArduPilot's own collision avoidance, sized for drones: "
+                "warned 10 s / 20 m ahead, and 8 s / 10 m ahead it climbs or descends away from the other "
+                "drone by itself (the one above climbs), then carries on.\n\n"
+                f"{names}\n\nThe GCS sends each drone the others' positions while they fly. Apply?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        for v in vs:
+            self.thread.submit("param", v["sysid"], "On-board avoidance",
+                               self.thread.engine.apply_avoidance, v["sysid"])
+
     def _build_formation_box(self):
         """Formation flight: the ticked drones follow a leader in a shape,
         each in ArduCopter's FOLLOW mode (swarm_formation.py). Take off

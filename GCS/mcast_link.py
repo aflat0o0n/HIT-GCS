@@ -166,6 +166,7 @@ class MulticastLink:
         self._pending = collections.deque()
         self.learned = []                        # radios heard (when no fixed list)
         self.sys_radio = {}                      # system id -> radio ip
+        self.radio_sids = {}                     # radio ip -> every system id ever heard from it
         self._ignored = set()
         self.bytes_in = self.bytes_out = 0
         if self._join_error:
@@ -211,6 +212,7 @@ class MulticastLink:
             if not self.radios and ip not in self.learned:
                 self.learned.append(ip)
                 self.note(f"multicast link: radio {ip} is sending MAVLink")
+            self.radio_sids.setdefault(ip, set()).add(sid)
             old = self.sys_radio.get(sid)
             if old is None:
                 self.note(f"multicast link: system ID {sid} comes from radio {ip}")

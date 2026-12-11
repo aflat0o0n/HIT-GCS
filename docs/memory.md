@@ -41,6 +41,12 @@ drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
 
 Still to do when asked: staged takeoff (F2) and fanning out overlapping map markers (F5).
 
+**Done 2026-12-11: keeping the drones apart** (staged take-off, spread out, keep distance with a
+right-of-way order, ArduPilot AVD fed with traffic). Details in section 1 ("Keeping the drones
+apart") and the user guide. On real drones: Apply "On-board avoidance" while disarmed; keep mission
+speeds about 5 m/s where paths meet; one radio per drone (or the DDL radios link) lets every drone
+get every other's position.
+
 **Paused, pick up here (2026-12-10).**
 - *DDLmesh radio link, not yet working on the bench.* Mission Planner connects with UDPCI (UDP
   client) on port 1024; the GCS "DDL radios" link (port 1024 free, PC IP 192.168.1.6) received
@@ -246,6 +252,8 @@ Test results at the time of writing:
 - `tools/swarm_ddlmesh_flight.py`: 22/22 (3 ArduCopter SITL drones, full mission over an EMULATED DDLmesh network: AB air unit per drone multicasting to 224.0.0.1:1024 from its own IP, serial stream cut into datagrams wherever it falls (~107 split messages per drone), 25 +- 15 ms mesh latency, 1 % loss each way, ground node echoing 5 % + status packets; GCS on the Swarm window's multicast link. One link, air unit per drone named, ground node ignored, readiness OK, upload 2.6 s + read-back identical, Arm/Auto/all waypoints/RTL ALL, landed 0.0 m from home; no ID conflict, separation alarm or LINK LOST; 0 addressed messages at another drone's unit; .tlog saved. Radio figures are assumptions, not DDLmesh specs).
 - `tools/swarm_mcast_link_check.py`: 20/20 (no SITL, no GUI: DDL radios link, multicast AND radios sending straight to the PC; messages split over 2 packets from 2 radios interleaved all arrive (a shared parser keeps 1 of 80); stale half message dropped; unlisted ground radio ignored; command only to its drone's radio; end to end on loopback multicast: 2 air radios + echoing ground radio, both drones on one link, no conflict, Arm drone 2 ACCEPTED, only radio 2 got it).
 - `tools/swarm_formation_flight.py`: 21/21 (3 ArduCopter SITL drones, shared UDP link, 2 % loss: refused on the ground and for a too-tight shape; V formed in ~8 s, FOLL_* read back; 120 m square at 5 m/s: turning V settled median 0.5 m / 90 % 1.4 m, each 90 deg turn re-formed in ~18 s (worst ~47 m mid-turn); compass-fixed V median 0.5 m, 90 % 1.3 m, worst 2.9 m all the way round; Stop -> BRAKE; leader radio silent -> auto stop in ~3.6 s, followers BRAKE; RTL ALL home; no separation alarm). Regression after it: swarm_check 27/27, swarm_ddlmesh_flight 22/22, swarm_cams_check 29/29, swarm_udp_link_check 14/14, wheel + spin width PASS.
+- `tools/swarm_spacing_check.py`: 43/43 (no SITL, no GUI: give-way for every mode pair, away points, stations / no crossing paths, transit heights, staged order, look-ahead incl. take-off cap; ADS-B routing never sends a drone its own position: own link, shared link, DDL radio, two drones behind one radio; no traffic low or landing at home; keep distance through the engine with fake commands: move / wait / head-on move / last-resort brake / resume / never RTL-LAND-LOITER-AVOID-formation-ground).
+- `tools/swarm_spacing_flight.py`: 37/37 (3 ArduCopter SITL drones standing 3 m apart; D1 alone on link A, D2+D3 sharing link B, 2 % loss; AVD params read back; staged take-off D3 -> D2 -> D1 (D1 auto-disarmed while waiting and was re-armed); each drone's own ADS-B list: D1 holds 2+3, D2/D3 hold only 1; spread out line 15 m (15.0 / 15.2 m); D2 sent onto D1 -> D2 steps back, D1 untouched; a mission through a hovering drone -> it moves 17 m aside, mission never stops; two missions head-on -> D2 moves aside at once and resumes, closest 12.9 m; keep distance off -> AVOID_ADSB separates them (>= 4.8 m) and both missions finish; RTL ALL at homes 3 m apart with no AVOID_ADSB; no internal errors).
 - `tools/swarm_cams_check.py`: 29/29 (camera screen, incl. five silent pods: window responsive, all give up in 2 s; Cams button, only pictures in the window, 5 cameras, live ones shown / others under Waiting, pin = big + others in the bottom-right corner, hover controls and auto-hiding settings bar, feeds coming and going re-arrange it, 6 layouts + 3 spacings, set-up saved, photo/record, switch off, close stops streams, a real file through CameraThread).
 - `tools/swarm_udp_link_check.py`: 14/14 (now also the multicast page) (Swarm link bar: UDP listen with Listen IP, UDP send to IP; defaults shown + "default" button; bad addresses refused; a simulated mesh node relaying 2 drones via send-to-IP and 1 via listen-on-127.0.0.1; 1280 px window stays 1280 with two links).
 - `tools/swarm_lora_link_check.py`: 28/28 (no SITL; LoRa-like link, 3 drones on own IDs never flagged, also with restarts every ~15 s, damaged / re-framed repeats, swapped frames, link stalls; corrupt heartbeats ignored; real duplicates still caught: clean link 1-23 s, LoRa 46-73 s; <= 12 stream requests a minute on LoRa).
@@ -484,6 +492,42 @@ Test results at the time of writing:
     the leader; 70 m legs never re-formed: median ~20 m). WP_ACC 5 or FOLL_POS_P 0.5 did not help.
     Hence the "Shape turns with the leader" option (off = FOLL_OFS_TYPE 0). Test:
     `tools/swarm_formation_flight.py`.
+  - Keeping the drones apart (2026-12-11, user request: "maintain distance ... even if they are
+    placed close on the ground"; "implement every possible logic to be on the safe side"). Rules in
+    `GCS/swarm_spacing.py` (no Qt): `classify` (emergency RTL/SMART_RTL/LAND/AVOID_ADSB/THROW; pilot
+    modes; formation = FOLLOW or member; mission AUTO/CIRCLE; idle GUIDED/BRAKE; anything else
+    unknown = never moved), `give_way` (rank: idle gives way to mission; tie -> higher ID; only
+    mission ('wait') and idle ('move') can act; None = alarm only), `away_point` (other holding:
+    radially away to spacing+2; other moving > 1 m/s: sideways out of its track on the mover's side;
+    on the track / same spot: by ID), `predicted_gaps` (closest gaps within LOOKAHEAD_S 6 s, minima
+    taken separately = conservative), `stopping_helps` (30 s horizon: if the other's path runs
+    through the mover's spot, wait -> move), `stations` / `assign` (min total distance = no crossings;
+    exhaustive <= 7) / `spread_plan` / `transit_heights` (>= min_v+1 apart, climb only),
+    `staged_order` (highest first), `AVOIDANCE_PARAMS`, `traffic_alt_amsl`, TRAFFIC_MIN_ALT_M 8,
+    TRAFFIC_HOME_M 15. Engine: `goto` (GUIDED + SET_POSITION_TARGET_GLOBAL_INT rel-alt, sent twice),
+    `takeoff_staged` (re-arms a drone that auto-disarmed while waiting; RTL/LAND/Disarm -> `staged_stop`),
+    `spread_out` (idle airborne drones only), `spacing_tick` (2.5 Hz from SwarmThread; GUARD_COOL_S 2,
+    clear 3 s with x1.3 hysteresis, hands-off after the mode is changed by someone else; last resort:
+    already inside the limits -> the moving right-of-way drone brakes too), `apply_avoidance`
+    (disarmed only), `traffic_tick` (ADSB_VEHICLE from 254, ICAO 0xA00000+sysid, emitter 14, flags
+    0x1F). TRAFFIC SAFETY RULE: a drone must never receive its own position (SITL: it avoids itself
+    for ever, even with ADSB_ICAO_ID and a reboot), so `SwarmLink.heard` = every FC ever heard on a link,
+    `MulticastLink.radio_sids` = per radio; traffic about X never goes on a route X was ever heard on;
+    a route where any armed drone is < 8 m or landing near home gets nothing. Window: SPACING section
+    (Keep distance, Spacing + Line/Grid, Spread out, On-board avoidance, Send drone positions, status);
+    group('takeoff') goes staged when `closest_ground_pair` < 8 m. SITL findings: 3 s look-ahead
+    with BRAKE-first let two head-on missions get to 0.6 m (the right-of-way drone kept coming); fixed
+    by stopping_helps + 6 s + cooldown 2 s -> 12.9 m. AVD head-on (keep distance off) toggled
+    AVOID_ADSB/AUTO ~9 times while passing, min ~7 m 3-D; AVD recovery into GUIDED HOLDS (target lost).
+    Landing at homes 3 m apart with traffic on: AVOID_ADSB/RTL ping-pong -> the near-home exclusion.
+    ArduPilot does NOT forward ADS-B to other links; read a drone's own list with SET_MESSAGE_INTERVAL
+    246. AVD values: F 10 m / 4 m / 8 s, W 20 m / 6 m / 10 s (F_DIST_Z must stay under the 5 m
+    take-off step, or stacked hovering drones "avoid" each other). Head-on AVD alone: min 3.5 m 3-D
+    with F 8/4/5, 4.8 m with 10/4/8. Vertical look-ahead stops a taking-off drone at its take-off
+    height (`climb_cap` from `_climb_to`): without it keep distance moved D3 aside during a staged
+    take-off. Staged take-off resends a take-off lost on the radio (TIMEOUT_NO_ACK, still armed on
+    the ground; STAGED_TAKEOFF_TRIES 3): one lost take-off had stopped the sequence.
+    Tests: `tools/swarm_spacing_check.py` 43/43 (no SITL), `tools/swarm_spacing_flight.py` 37/37.
   - Swarm camera screen (2026-12-10, user request): `GCS_Project/swarm_cams.py`, opened by "Cams"
     at the top right of the Swarm window (`SwarmWindow.open_cameras`, closed by its shutdown).
     Camera SLOTS (not drones/radios): 5 by default (up to 12), each name + address (IPv4 = MT11

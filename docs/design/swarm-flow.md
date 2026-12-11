@@ -184,6 +184,27 @@ flowchart TD
 
 *The watchdog checks separation between every pair of drones, plus link and battery for each drone. Alarms reach the operator; aircraft-side fail-safes still act on their own.*
 
+> **Built (2026-12-11): keeping the drones apart.** On top of the alarm, four layers (rules in
+> `GCS/swarm_spacing.py`, engine `takeoff_staged` / `spread_out` / `spacing_tick` / `traffic_tick`):
+> staged take-off when drones stand closer than 8 m (highest first); spread out into a line / grid;
+> **keep distance**: about 2.5 times a second, every airborne pair inside the limits now or within
+> 6 s gets ONE drone to give way. Landing / returning / avoiding / pilot-flown / formation drones are
+> never moved. A mission drone waits (Brake) and resumes, or moves aside if the other is flying at
+> it. A holding drone moves out of the way. Same priority: the higher ID gives way. Plus ArduPilot's
+> own AVD on each drone, fed ADS-B traffic by the GCS only where it can never reach the drone it
+> describes, and not near the ground or landing at home.
+
+```mermaid
+flowchart TD
+  A["Two airborne drones inside 10 m / 3 m<br/>now or within 6 s"] --> B{"Either may be commanded?<br/>(not RTL / LAND / AVOID / pilot / formation)"}
+  B -- "no" --> W["Warn: watch them"]
+  B -- "yes" --> C{"Lower priority gives way<br/>holding < mission; tie: higher ID"}
+  C --> D{"Giving way: mission drone?"}
+  D -- "yes, and stopping clears it" --> E["BRAKE, resume AUTO when clear 3 s"]
+  D -- "no / the other is flying at it" --> F["GUIDED: move aside to the spacing<br/>(sideways out of a moving drone's track)"]
+  F --> G["Mission drone: resume AUTO when clear 3 s"]
+```
+
 ## 8. Build order
 
 | Phase | What it delivers |
