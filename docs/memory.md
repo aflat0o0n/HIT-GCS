@@ -533,7 +533,8 @@ Test results at the time of writing:
     swarm_lora_link_check 28/28, swarm_mcast_link_check 20/20, swarm_ack_check 10/10,
     swarm_dup_id_check 7/7, swarm_setid_check 15/15, swarm_stream_check 5/5, swarm_radio_diag_check
     8/8, swarm_copter_only_check 14/14, swarm_height_battery_check 39/39 (its drones stand 6 m
-    apart, so their take-off is now staged: the test accepts "take-off"), wheel + spin width PASS.
+    apart, so their take-off is now staged: the test accepts "take-off"), swarm_plan_check 17/17,
+    swarm_mission_flight 21/21 (no keep-distance action in either), wheel + spin width PASS.
     Container needs: arduplane + quadplane_gcs.parm (copter_only), `pip install pyserial` (radio_diag).
   - Swarm camera screen (2026-12-10, user request): `GCS_Project/swarm_cams.py`, opened by "Cams"
     at the top right of the Swarm window (`SwarmWindow.open_cameras`, closed by its shutdown).
