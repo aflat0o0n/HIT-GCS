@@ -1,7 +1,7 @@
 """
 swarm_hover_test.py - TEMPORARY TEST FEATURE: take off, hover, RTL.
 
-    *** REMOVE IN THE NEXT BUILD (user request, 2026-12-11) ***
+    *** TO BE REMOVED - but only when the user says so (2026-12-11) ***
 
 To remove: delete this file and every line marked "HOVER_TEST" in
 swarm_window.py (the flag, the import, three hooks). Nothing else uses it.

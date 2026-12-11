@@ -41,15 +41,17 @@ drones on one ESP32-S3 ground station (COM3, 115200), an ESP32 DevKit per drone,
 
 Still to do when asked: staged takeoff (F2) and fanning out overlapping map markers (F5).
 
-**TEMPORARY FEATURE - REMOVE IN THE NEXT BUILD (user request 2026-12-11): "TEST: take off, hover,
-RTL"** in the Swarm window (orange dashed section under WHOLE FLEET). Adjustable hover time (default
+**TEMPORARY FEATURE "TEST: take off, hover, RTL" (user request 2026-12-11). DO NOT REMOVE IT until
+the user explicitly says to remove it ("I will tell you, then you remove it; otherwise not").** It
+is flagged in the UI as "removed in the next build", but removal waits for the user's word. in the Swarm window (orange dashed section under WHOLE FLEET). Adjustable hover time (default
 60 s); uses the normal Takeoff unchanged (same heights, staged take-off, confirmation), starts the
 countdown once every drone that took off is at its take-off height (or 120 s after Takeoff), then
 sends the normal RTL to the test drones still in the air. Cancel = no RTL. Log lines start with
 [TEST]. Code: `GCS_Project/swarm_hover_test.py` + lines marked `HOVER_TEST` in `swarm_window.py`
 (flag `HOVER_TEST = True`, import, 3 hooks); `group()` now also returns the drones it sent to
-(return value only - keep or drop). Test: `tools/swarm_hover_test_check.py` 11/11. TO REMOVE:
-delete both files, every `HOVER_TEST` line, and this paragraph and the user-guide section.
+(return value only - keep or drop). Test: `tools/swarm_hover_test_check.py` 11/11. TO REMOVE (only
+when the user asks): delete both files, every `HOVER_TEST` line, this paragraph and the user-guide
+section.
 
 **Done 2026-12-11: keeping the drones apart** (staged take-off, spread out, keep distance with a
 right-of-way order, ArduPilot AVD fed with traffic). Details in section 1 ("Keeping the drones
